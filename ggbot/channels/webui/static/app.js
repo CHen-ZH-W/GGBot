@@ -1,0 +1,2283 @@
+/* ggbot Research — White/Clean Research Workbench JS */
+/* ================================================================ */
+
+// ── State ──────────────────────────────────────────────────────
+const STORAGE_KEY = 'ggbot_chats';
+const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+
+let ws = null;
+let reconnectTimer = null;
+let currentChatId = null;
+let currentPage = 'chats';
+const chats = new Map(); // chat_id → { messages[], label }
+let renamingChatId = '';
+let drawerOpen = false;
+let inputComposing = false;
+let paperCollections = [];
+let currentPaperCollectionId = '';
+let renamingPaperCollectionId = '';
+let paperCollectionClickTimer = null;
+let watcherDashboard = { monitor_tasks: [], daily_tasks: [], reports: [], report_schedules: [], runs: [] };
+let workflowDashboard = { templates: [], runs: [] };
+let activeWorkflowTemplateId = '';
+const expandedPaperCollectionIds = new Set();
+const papersById = new Map();
+let renderQueued = false;
+const pendingRender = { forceScroll: false };
+const streamIdleTimers = new Map();
+const AUTO_SYNC_INTERVAL_MS = 15000;
+let paperAutoSyncInFlight = false;
+let watcherAutoSyncInFlight = false;
+let workflowAutoSyncInFlight = false;
+let lastPaperCollectionsSignature = '';
+let lastPapersListSignature = '';
+let lastWatcherDashboardSignature = '';
+let lastWorkflowDashboardSignature = '';
+
+// ── DOM refs ───────────────────────────────────────────────────
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => document.querySelectorAll(s);
+
+const dom = {
+  chatList: $('#chatList'),
+  messages: $('#messages'),
+  inputBox: $('#inputBox'),
+  sendBtn: $('#sendBtn'),
+  newChatBtn: $('#newChatBtn'),
+  connStatus: $('#connStatus'),
+  pageTitle: $('#pageTitle'),
+  drawer: $('#drawer'),
+  drawerBody: $('#drawerBody'),
+  drawerClose: $('#drawerClose'),
+  drawerBackdrop: $('#drawerBackdrop'),
+  papersListView: $('#papersListView'),
+  paperReaderView: $('#paperReaderView'),
+  paperReaderBackBtn: $('#paperReaderBackBtn'),
+  paperReaderTitle: $('#paperReaderTitle'),
+  paperReaderMeta: $('#paperReaderMeta'),
+  paperReaderBody: $('#paperReaderBody'),
+  papersTable: $('#papersTable'),
+  paperDirectoryTree: $('#paperDirectoryTree'),
+  paperBreadcrumbs: $('#paperBreadcrumbs'),
+  papersTagFilter: $('#papersTagFilter'),
+  papersRefreshBtn: $('#papersRefreshBtn'),
+  paperImportForm: $('#paperImportForm'),
+  paperImportFile: $('#paperImportFile'),
+  paperImportFileName: $('#paperImportFileName'),
+  paperImportTitle: $('#paperImportTitle'),
+  paperImportAuthors: $('#paperImportAuthors'),
+  paperImportTags: $('#paperImportTags'),
+  paperImportStatus: $('#paperImportStatus'),
+  newCollectionName: $('#newCollectionName'),
+  createCollectionBtn: $('#createCollectionBtn'),
+  collectionActions: $('#collectionActions'),
+  collectionParentSelect: $('#collectionParentSelect'),
+  moveCollectionBtn: $('#moveCollectionBtn'),
+  deleteCollectionBtn: $('#deleteCollectionBtn'),
+  watcherRefreshBtn: $('#watcherRefreshBtn'),
+  watcherBadge: $('#watcherBadge'),
+  monitorFormStatus: $('#monitorFormStatus'),
+  monitorTaskCards: $('#monitorTaskCards'),
+  dailyTaskForm: $('#dailyTaskForm'),
+  dailyTaskTitle: $('#dailyTaskTitle'),
+  dailyTaskList: $('#dailyTaskList'),
+  watcherReportCards: $('#watcherReportCards'),
+  reportScheduleSummary: $('#reportScheduleSummary'),
+  reportGenerateStatus: $('#reportGenerateStatus'),
+  workflowRefreshBtn: $('#workflowRefreshBtn'),
+  workflowStatus: $('#workflowStatus'),
+  workflowCatalogView: $('#workflowCatalogView'),
+  workflowTemplateList: $('#workflowTemplateList'),
+  deepResearchView: $('#deepResearchView'),
+  workflowBackBtn: $('#workflowBackBtn'),
+  deepResearchForm: $('#deepResearchForm'),
+  deepResearchObjective: $('#deepResearchObjective'),
+  deepResearchMode: $('#deepResearchMode'),
+  deepResearchCollection: $('#deepResearchCollection'),
+  workflowRunCards: $('#workflowRunCards'),
+  modelSelect: $('#modelSelect'),
+};
+
+// ── Helpers ────────────────────────────────────────────────────
+function genId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+function escapeHtml(t) { const d = document.createElement('div'); d.textContent = t; return d.innerHTML; }
+function dataSignature(value) {
+  try {
+    return JSON.stringify(value);
+  } catch (e) {
+    return '';
+  }
+}
+
+function saveLocal() {
+  const ids = [];
+  for (const [id, chat] of chats) {
+    if ((chat.messages || []).length > 0) ids.push({ id, label: chat.label, sessionKey: chat.sessionKey || chatSessionKey(id) });
+  }
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(ids));
+}
+
+function loadLocal() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch (e) { return []; }
+}
+
+function setConnStatus(ok) {
+  dom.connStatus.className = 'conn-status ' + (ok ? 'connected' : 'disconnected');
+}
+
+function chatSessionKey(chatId) {
+  return 'webui:' + chatId;
+}
+
+function chatMessageCount(chat) {
+  return (chat && chat.messages ? chat.messages : [])
+    .filter(m => m.role !== 'progress' && m.role !== 'activity').length;
+}
+
+function sanitizeChatTitle(title) {
+  return String(title || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+
+function fallbackChatTitle(id) {
+  return 'Chat ' + String(id || '').slice(0, 8);
+}
+
+function captureScrollState() {
+  const el = dom.messages;
+  const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  return {
+    distanceFromBottom,
+    nearBottom: distanceFromBottom < 96,
+  };
+}
+
+function restoreScrollState(state, forceScroll) {
+  const el = dom.messages;
+  if (forceScroll || state.nearBottom) {
+    el.scrollTop = el.scrollHeight;
+    return;
+  }
+  el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - state.distanceFromBottom);
+}
+
+function scheduleRender(opts = {}) {
+  pendingRender.forceScroll = pendingRender.forceScroll || !!opts.forceScroll;
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    const forceScroll = pendingRender.forceScroll;
+    pendingRender.forceScroll = false;
+    renderQueued = false;
+    renderMessages({ forceScroll });
+  });
+}
+
+function autoResizeInput() {
+  dom.inputBox.style.height = 'auto';
+  dom.inputBox.style.height = Math.min(dom.inputBox.scrollHeight, 200) + 'px';
+}
+
+// ── Markdown renderer (safe) ───────────────────────────────────
+function renderMarkdown(text) {
+  if (!text) return '';
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const blocks = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    const fence = line.match(/^```([A-Za-z0-9_-]+)?\s*$/);
+    if (fence) {
+      const lang = fence[1] || '';
+      const code = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+        code.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push('<pre><code data-lang="' + escapeHtml(lang) + '">' + escapeHtml(code.join('\n')) + '</code></pre>');
+      continue;
+    }
+
+    if (/^\|.+\|$/.test(line) && i + 1 < lines.length && /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(lines[i + 1])) {
+      const rows = [line];
+      i += 2;
+      while (i < lines.length && /^\|.+\|$/.test(lines[i])) {
+        rows.push(lines[i]);
+        i++;
+      }
+      blocks.push(renderMarkdownTable(rows));
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    if (heading) {
+      const level = heading[1].length;
+      blocks.push('<h' + level + '>' + renderInlineMarkdown(heading[2].trim()) + '</h' + level + '>');
+      i++;
+      continue;
+    }
+
+    if (/^\s*>\s?/.test(line)) {
+      const quoted = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoted.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      blocks.push('<blockquote>' + renderInlineMarkdown(quoted.join('\n')) + '</blockquote>');
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, '')) + '</li>');
+        i++;
+      }
+      blocks.push('<ul>' + items.join('') + '</ul>');
+      continue;
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>');
+        i++;
+      }
+      blocks.push('<ol>' + items.join('') + '</ol>');
+      continue;
+    }
+
+    if (/^---+$/.test(line.trim())) {
+      blocks.push('<hr>');
+      i++;
+      continue;
+    }
+
+    const para = [line];
+    i++;
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^```/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !/^\s*(>|[-*+]|\d+\.)\s+/.test(lines[i]) &&
+      !(/^\|.+\|$/.test(lines[i]) && i + 1 < lines.length && /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(lines[i + 1]))
+    ) {
+      para.push(lines[i]);
+      i++;
+    }
+    blocks.push('<p>' + renderInlineMarkdown(para.join('\n')) + '</p>');
+  }
+
+  return blocks.join('\n').replace(/\[(\d+(?:,\d+)*)\]/g, (_, ids) => {
+    const idList = ids.split(',').map(n => n.trim());
+    return idList.map(id =>
+      '<span class="citation-tag" data-cite="' + id + '">[' + id + ']</span>'
+    ).join('');
+  });
+}
+
+// ── Page Navigation ───────────────────────────────────────────
+function switchPage(page, opts = {}) {
+  currentPage = page;
+  $$('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+  $$('.page').forEach(p => {
+    p.classList.toggle('page-active', p.id === 'page-' + page);
+  });
+  const titles = { chats: 'Chats', papers: 'Papers', watcher: 'Watcher', workflows: 'Workflows' };
+  dom.pageTitle.textContent = titles[page] || page;
+  if (page === 'chats' && opts.home) {
+    showChatHome({ save: opts.save !== false });
+  } else if (page === 'papers') {
+    closePaperReader();
+    loadPaperLibrary();
+  } else if (page === 'watcher') {
+    loadWatcherDashboard();
+  } else if (page === 'workflows') {
+    activeWorkflowTemplateId = '';
+    loadWorkflowDashboard();
+  }
+}
+
+$$('.nav-btn').forEach(btn => {
+  btn.addEventListener('click', () => switchPage(btn.dataset.page, { home: btn.dataset.page === 'chats' }));
+});
+
+// ── Drawer ────────────────────────────────────────────────────
+function openDrawer(content) {
+  dom.drawerBody.innerHTML = content;
+  dom.drawer.classList.add('open');
+  drawerOpen = true;
+  if (!dom.drawerBackdrop) {
+    const bd = document.createElement('div');
+    bd.id = 'drawerBackdrop';
+    bd.className = 'drawer-backdrop show';
+    bd.addEventListener('click', closeDrawer);
+    document.body.appendChild(bd);
+    dom.drawerBackdrop = bd;
+  } else {
+    dom.drawerBackdrop.classList.add('show');
+  }
+}
+
+function closeDrawer() {
+  dom.drawer.classList.remove('open');
+  drawerOpen = false;
+  if (dom.drawerBackdrop) dom.drawerBackdrop.classList.remove('show');
+}
+
+dom.drawerClose.addEventListener('click', closeDrawer);
+
+// ── Chat List / Sidebar ──────────────────────────────────────
+function removeChatLocal(id) {
+  if (renamingChatId === id) renamingChatId = '';
+  chats.delete(id);
+  const el = document.querySelector('.chat-item[data-id="' + id + '"]');
+  if (el) el.remove();
+  if (currentChatId === id) {
+    showChatHome();
+  }
+  saveLocal();
+}
+
+async function deleteChat(id) {
+  const item = document.querySelector('.chat-item[data-id="' + id + '"]');
+  if (item) item.classList.add('deleting');
+  const chat = chats.get(id);
+  const sessionKey = chat && chat.sessionKey ? chat.sessionKey : chatSessionKey(id);
+  try {
+    const resp = await fetch('/api/sessions/' + encodeURIComponent(sessionKey), { method: 'DELETE' });
+    if (!resp.ok) throw new Error('Server refused deletion');
+    removeChatLocal(id);
+  } catch (e) {
+    if (item) item.classList.remove('deleting');
+    console.warn('Failed to delete chat:', e);
+    if (currentChatId === id) {
+      appendMessage('error', 'Delete failed: ' + (e.message || e), id, { forceScroll: true });
+    }
+  }
+}
+
+function addChatItem(id, label, msgCount) {
+  const chat = chats.get(id);
+  if (chat) chat.label = sanitizeChatTitle(label) || fallbackChatTitle(id);
+  let div = document.querySelector('.chat-item[data-id="' + id + '"]');
+  if (!div) {
+    div = document.createElement('div');
+    div.dataset.id = id;
+    dom.chatList.appendChild(div);
+  }
+  const displayLabel = chat && chat.label ? chat.label : (sanitizeChatTitle(label) || fallbackChatTitle(id));
+  const count = msgCount === undefined ? chatMessageCount(chat) : msgCount;
+  div.className = 'chat-item' + (id === currentChatId ? ' active' : '');
+  div.innerHTML = '';
+  if (renamingChatId === id) {
+    const input = document.createElement('input');
+    input.className = 'chat-title-input';
+    input.value = displayLabel;
+    input.setAttribute('aria-label', 'Rename chat');
+    input.addEventListener('click', e => e.stopPropagation());
+    input.addEventListener('dblclick', e => e.stopPropagation());
+    input.addEventListener('keydown', e => handleChatRenameKey(e, id));
+    input.addEventListener('blur', () => commitChatRename(id, input.value));
+    div.appendChild(input);
+  } else {
+    const title = document.createElement('span');
+    title.className = 'chat-title';
+    title.textContent = displayLabel;
+    title.title = displayLabel;
+    div.appendChild(title);
+  }
+  const countSpan = document.createElement('span');
+  countSpan.className = 'count';
+  countSpan.textContent = count || 0;
+  div.appendChild(countSpan);
+  const delBtn = document.createElement('span');
+  delBtn.className = 'del-btn';
+  delBtn.textContent = '×';
+  delBtn.title = 'Delete chat';
+  delBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    deleteChat(id);
+  });
+  div.appendChild(delBtn);
+  div.onclick = (e) => {
+    if (e.detail > 1 || renamingChatId === id) return;
+    switchChat(id);
+  };
+  div.ondblclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    beginChatRename(id);
+  };
+}
+
+function switchChat(id) {
+  if (currentPage !== 'chats') {
+    switchPage('chats');
+  }
+  currentChatId = id;
+  $$('.chat-item').forEach(el => el.classList.toggle('active', el.dataset.id === id));
+  renderMessages({ forceScroll: true });
+  saveLocal();
+}
+
+function showChatHome(opts = {}) {
+  currentChatId = null;
+  $$('.chat-item').forEach(el => el.classList.remove('active'));
+  renderMessages({ forceScroll: true });
+  if (opts.save !== false) saveLocal();
+}
+
+function setChatTitle(id, title, opts = {}) {
+  const chat = chats.get(id);
+  if (!chat) return;
+  const clean = sanitizeChatTitle(title) || fallbackChatTitle(id);
+  if (chat.label === clean && opts.render !== true) return;
+  chat.label = clean;
+  addChatItem(id, clean);
+  if (opts.save !== false) saveLocal();
+}
+
+function beginChatRename(id) {
+  const chat = chats.get(id);
+  if (!chat) return;
+  renamingChatId = id;
+  addChatItem(id, chat.label);
+  requestAnimationFrame(() => {
+    const input = document.querySelector('.chat-item[data-id="' + id + '"] .chat-title-input');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  });
+}
+
+function handleChatRenameKey(event, id) {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    event.currentTarget.blur();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    renamingChatId = '';
+    const chat = chats.get(id);
+    if (chat) addChatItem(id, chat.label);
+  }
+}
+
+async function commitChatRename(id, value) {
+  if (renamingChatId !== id) return;
+  renamingChatId = '';
+  const chat = chats.get(id);
+  if (!chat) return;
+  const previous = chat.label || fallbackChatTitle(id);
+  const title = sanitizeChatTitle(value);
+  if (!title || title === previous) {
+    addChatItem(id, previous);
+    return;
+  }
+  setChatTitle(id, title);
+  const sessionKey = chat.sessionKey || chatSessionKey(id);
+  try {
+    const resp = await fetch('/api/sessions/' + encodeURIComponent(sessionKey), {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Rename failed');
+    chat.sessionKey = data.session_key || sessionKey;
+    setChatTitle(id, data.title || title);
+  } catch (e) {
+    console.warn('Failed to rename chat:', e);
+    setChatTitle(id, previous);
+  }
+}
+
+// ── Messages ──────────────────────────────────────────────────
+function activityInfo(text, tool) {
+  const raw = (tool || text || '').trim();
+  let names = [];
+  const toolMatch = text && text.match(/^Executing tools:\s*(.+)$/i);
+  if (toolMatch) {
+    names = toolMatch[1].split(',').map(s => s.trim()).filter(Boolean);
+  } else if (tool) {
+    names = String(tool).split(',').map(s => s.trim()).filter(Boolean);
+  }
+
+  const lowerNames = names.map(n => n.toLowerCase());
+  let kind = 'work';
+  let label = 'Working';
+  if (lowerNames.some(n => n.startsWith('mcp_') || n.includes('mcp'))) {
+    kind = 'mcp';
+    label = 'MCP';
+  } else if (lowerNames.some(n => n.startsWith('skill_') || n.includes('skill'))) {
+    kind = 'skill';
+    label = 'Skill';
+  } else if (lowerNames.some(n => n.startsWith('paper_') || n.startsWith('watcher_') || n.includes('research'))) {
+    kind = 'research';
+    label = 'Research';
+  } else if (names.length) {
+    kind = 'tool';
+    label = 'Tool';
+  }
+
+  let display = raw || 'Working';
+  if (toolMatch && names.length) display = names.join(', ');
+  if (!toolMatch && tool && names.length) display = names.join(', ');
+  return { kind, label, display };
+}
+
+function renderActivity(m) {
+  const info = activityInfo(m.text || '', m.tool || '');
+  const label = m.done ? info.label + ' done' : info.label;
+  return (
+    '<div class="activity-line ' + info.kind + '">' +
+      '<span class="activity-label">' + escapeHtml(label) + '</span>' +
+      '<span class="activity-text">' + escapeHtml(info.display) + '</span>' +
+    '</div>'
+  );
+}
+
+function renderMessages(opts = {}) {
+  const scrollState = captureScrollState();
+  dom.messages.innerHTML = '';
+  const chat = chats.get(currentChatId);
+  if (!chat) {
+    renderEmptyChatState();
+    return;
+  }
+  chat.messages.forEach(m => {
+    const div = document.createElement('div');
+    div.className = 'msg ' + m.role + (m.streaming ? ' streaming' : '');
+    let html = '';
+
+    if (m.reasoning) {
+      html += '<div class="reasoning" onclick="this.classList.toggle(\'collapsed\')\">' + escapeHtml(m.reasoning) + '</div>';
+    }
+    if (m.tool && m.role !== 'activity') {
+      html += '<div class="tool">🔧 ' + escapeHtml(m.tool) + '</div>';
+    }
+    if (m.role === 'activity') {
+      html += renderActivity(m);
+    } else if (m.role === 'assistant' || m.role === 'user') {
+      html += '<div class="markdown">' + renderMarkdown(m.text || '') + '</div>';
+    } else {
+      html += escapeHtml(m.text || '');
+    }
+    if (m.streaming && m.text) html += '<span class="cursor"></span>';
+    div.innerHTML = html;
+
+    // Citation click handlers
+    div.querySelectorAll('.citation-tag').forEach(tag => {
+      tag.addEventListener('click', () => openDrawer(
+        '<h3>Citation [' + tag.dataset.cite + ']</h3>' +
+        '<p class="chunk-text">Citation details will appear here.</p>'
+      ));
+    });
+
+    dom.messages.appendChild(div);
+  });
+  restoreScrollState(scrollState, !!opts.forceScroll);
+}
+
+function renderEmptyChatState() {
+  dom.messages.innerHTML = (
+    '<div class="empty-chat-state">' +
+      '<h2>What are we researching today?</h2>' +
+      '<p>Ask a question, search your library, or drop in a paper. The chat will be created when you send.</p>' +
+    '</div>'
+  );
+}
+
+function ensureChat(chatId) {
+  let chat = chats.get(chatId);
+  if (!chat) {
+    chat = { messages: [], label: 'Chat ' + (chats.size + 1) };
+    chats.set(chatId, chat);
+    addChatItem(chatId, chat.label, 0);
+    saveLocal();
+  }
+  return chat;
+}
+
+function appendMessage(role, text, chatId, opts = {}) {
+  const chat = ensureChat(chatId);
+  const msg = { role, text, ...opts };
+  chat.messages.push(msg);
+  if (chatId === currentChatId) scheduleRender({ forceScroll: opts.forceScroll || role === 'user' });
+  // Update sidebar count
+  const item = document.querySelector('.chat-item[data-id="' + chatId + '"]');
+  if (item) {
+    const count = chatMessageCount(chat);
+    const countEl = item.querySelector('.count');
+    if (countEl) countEl.textContent = count;
+  }
+  saveLocal();
+}
+
+function mergeStreamText(current, incoming) {
+  current = current || '';
+  incoming = incoming || '';
+  if (!incoming) return current;
+  if (!current) return incoming;
+  if (incoming.startsWith(current)) return incoming;
+  if (current.endsWith(incoming)) return current;
+  const max = Math.min(current.length, incoming.length);
+  for (let i = max; i > 0; i--) {
+    if (current.endsWith(incoming.slice(0, i))) {
+      return current + incoming.slice(i);
+    }
+  }
+  return current + incoming;
+}
+
+function updateDelta(text, chatId) {
+  const chat = ensureChat(chatId);
+  const last = chat.messages[chat.messages.length - 1];
+  if (last && last.role === 'assistant' && last.streaming) {
+    last.text = mergeStreamText(last.text, text);
+  } else if (last && last.role === 'assistant' && last.done && (last.text || '').includes(text || '')) {
+    return;
+  } else {
+    chat.messages.push({ role: 'assistant', text, streaming: true });
+  }
+  scheduleStreamIdleSettle(chatId);
+  if (chatId === currentChatId) scheduleRender();
+}
+
+function scheduleStreamIdleSettle(chatId) {
+  if (streamIdleTimers.has(chatId)) clearTimeout(streamIdleTimers.get(chatId));
+  streamIdleTimers.set(chatId, setTimeout(() => {
+    streamIdleTimers.delete(chatId);
+    settleStreamingMessage(chatId);
+  }, 1200));
+}
+
+function settleStreamingMessage(chatId) {
+  const chat = chats.get(chatId);
+  if (!chat) return;
+  let changed = false;
+  chat.messages.forEach(m => {
+    if (m.role === 'assistant' && m.streaming) {
+      m.streaming = false;
+      m.done = true;
+      changed = true;
+    }
+  });
+  if (changed && chatId === currentChatId) scheduleRender();
+  if (changed) saveLocal();
+}
+
+function finalizeMessage(text, chatId) {
+  if (streamIdleTimers.has(chatId)) {
+    clearTimeout(streamIdleTimers.get(chatId));
+    streamIdleTimers.delete(chatId);
+  }
+  const chat = chats.get(chatId);
+  if (!chat) return;
+  chat.messages = chat.messages.filter(m => m.role !== 'progress');
+  const last = chat.messages[chat.messages.length - 1];
+  if (last && last.role === 'assistant' && last.streaming) {
+    if (text) {
+      last.text = (text.startsWith(last.text || '') || text.length >= (last.text || '').length)
+        ? text
+        : mergeStreamText(last.text, text);
+    }
+    last.streaming = false;
+    last.done = true;
+  } else if (last && last.role === 'assistant' && last.text === text) {
+    last.streaming = false;
+    last.done = true;
+  } else {
+    chat.messages.forEach(m => {
+      if (m.role === 'assistant' && m.streaming) {
+        m.streaming = false;
+        m.done = true;
+      }
+    });
+    if (text) chat.messages.push({ role: 'assistant', text, done: true });
+  }
+  if (chatId === currentChatId) scheduleRender();
+  saveLocal();
+}
+
+function showProgress(text, chatId) {
+  if (!text || /^Iteration \d+ complete$/i.test(text.trim())) return;
+  const chat = ensureChat(chatId);
+  const last = chat.messages[chat.messages.length - 1];
+  if (last && (last.role === 'progress' || last.role === 'activity') && last.text === text) {
+    last.text = text;
+  } else {
+    chat.messages.push({ role: 'activity', text });
+  }
+  if (chatId === currentChatId) scheduleRender();
+}
+
+// ── WebSocket ─────────────────────────────────────────────────
+function connect() {
+  if (ws) { try { ws.close(); } catch (e) { /* ignore */ } }
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => {
+    setConnStatus(true);
+    dom.sendBtn.disabled = false;
+    clearTimeout(reconnectTimer);
+    for (const id of chats.keys()) {
+      ws.send(JSON.stringify({ type: 'attach', chat_id: id }));
+    }
+    loadServerSessions();
+  };
+  ws.onmessage = (ev) => {
+    const data = JSON.parse(ev.data);
+    const cid = data.chat_id;
+    if (!cid) return;
+    switch (data.type) {
+      case 'delta':
+        updateDelta(data.text, cid);
+        break;
+      case 'message':
+        if (data.done) finalizeMessage(data.text, cid);
+        else appendMessage('assistant', data.text, cid);
+        break;
+      case 'progress':
+        showProgress(data.text, cid);
+        break;
+      case 'activity':
+        showProgress(data.text, cid);
+        break;
+      case 'title':
+        setChatTitle(cid, data.title);
+        break;
+      case 'error':
+        appendMessage('error', '⚠ ' + data.text, cid, { forceScroll: true });
+        break;
+    }
+  };
+  ws.onclose = ws.onerror = () => {
+    setConnStatus(false);
+    dom.sendBtn.disabled = true;
+    reconnectTimer = setTimeout(connect, 2000);
+  };
+}
+
+function sendMessage() {
+  const text = dom.inputBox.value.trim();
+  if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const cid = currentChatId || genId();
+  if (!chats.has(cid)) ensureChat(cid);
+  if (cid !== currentChatId) switchChat(cid);
+  appendMessage('user', text, cid);
+  ws.send(JSON.stringify({ type: 'chat', chat_id: cid, text }));
+  dom.inputBox.value = '';
+  autoResizeInput();
+}
+
+// ── Server Sessions ───────────────────────────────────────────
+async function loadServerSessions() {
+  try {
+    const resp = await fetch('/api/sessions');
+    const data = await resp.json();
+    if (!data.sessions) return;
+    for (const s of data.sessions) {
+      const label = sanitizeChatTitle(s.title) || fallbackChatTitle(s.chat_id);
+      if (!chats.has(s.chat_id)) {
+        chats.set(s.chat_id, { messages: [], label, sessionKey: s.session_key });
+        addChatItem(s.chat_id, label, s.message_count);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'attach', chat_id: s.chat_id }));
+        }
+      } else {
+        const chat = chats.get(s.chat_id);
+        chat.sessionKey = s.session_key;
+        setChatTitle(s.chat_id, label, { save: false, render: true });
+        addChatItem(s.chat_id, label, s.message_count);
+      }
+    }
+    const serverIds = new Set(data.sessions.map(s => s.chat_id));
+    for (const [id, chat] of chats) {
+      if (!serverIds.has(id)) removeChatLocal(id);
+    }
+    saveLocal();
+    for (const s of data.sessions) {
+      if (s.message_count > 0 && chats.has(s.chat_id)) {
+        loadChatMessages(s.session_key, s.chat_id);
+      }
+    }
+  } catch (e) { console.warn('Failed to load server sessions:', e); }
+}
+
+async function loadChatMessages(sessionKey, chatId) {
+  try {
+    const resp = await fetch('/api/sessions/' + encodeURIComponent(sessionKey) + '/messages');
+    const data = await resp.json();
+    const chat = chats.get(chatId);
+    if (!chat || !data.messages) return;
+    chat.sessionKey = sessionKey;
+    chat.messages = data.messages.map(m => ({
+      role: m.role === 'tool' ? 'activity' : m.role,
+      text: m.role === 'tool' ? 'Tool result' : (m.content || ''),
+      tool: m.tool || null,
+      done: true,
+    }));
+    addChatItem(chatId, chat.label, chatMessageCount(chat));
+    if (chatId === currentChatId) renderMessages({ forceScroll: true });
+  } catch (e) { console.warn('Failed to load messages for', chatId, e); }
+}
+
+// ── Papers Page ───────────────────────────────────────────────
+function getPaperFilters() {
+  return {
+    collectionId: currentPaperCollectionId,
+    tag: dom.papersTagFilter ? dom.papersTagFilter.value.trim() : '',
+  };
+}
+
+function setPaperImportStatus(text, kind) {
+  if (!dom.paperImportStatus) return;
+  dom.paperImportStatus.textContent = text || '';
+  dom.paperImportStatus.className = 'paper-import-status' + (kind ? ' ' + kind : '');
+}
+
+function collectionById(collectionId) {
+  return paperCollections.find(collection => collection.collection_id === collectionId) || null;
+}
+
+function collectionChildren(parentId) {
+  return paperCollections
+    .filter(collection => (collection.parent_id || '') === (parentId || ''))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function orderedPaperCollections() {
+  const ordered = [];
+  const appendChildren = (parentId, depth) => {
+    collectionChildren(parentId).forEach(collection => {
+      ordered.push({ collection, depth });
+      appendChildren(collection.collection_id, depth + 1);
+    });
+  };
+  appendChildren('', 0);
+  return ordered;
+}
+
+function collectionOptionLabel(collection, depth) {
+  return '\u00a0\u00a0'.repeat(depth) + (depth ? '↳ ' : '') + collection.name;
+}
+
+function renderCollectionOptions(selectedId, blockedIds, includeUnclassified) {
+  const unclassified = includeUnclassified
+    ? '<option value=""' + (!selectedId ? ' selected' : '') + '>Unclassified</option>'
+    : '';
+  return unclassified + orderedPaperCollections()
+    .filter(({ collection }) => !blockedIds || !blockedIds.has(collection.collection_id))
+    .map(({ collection, depth }) =>
+      '<option value="' + escapeHtml(collection.collection_id) + '"' +
+      (collection.collection_id === selectedId ? ' selected' : '') +
+      ' title="' + escapeHtml(collection.path) + '">' +
+      escapeHtml(collectionOptionLabel(collection, depth)) + '</option>'
+    ).join('');
+}
+
+function collectionAncestorIds(collectionId) {
+  const result = [];
+  const seen = new Set();
+  let current = collectionById(collectionId);
+  while (current && !seen.has(current.collection_id)) {
+    seen.add(current.collection_id);
+    result.unshift(current.collection_id);
+    current = current.parent_id ? collectionById(current.parent_id) : null;
+  }
+  return result;
+}
+
+function collectionDescendantIds(collectionId) {
+  const result = new Set();
+  const pending = [collectionId];
+  while (pending.length) {
+    const parentId = pending.pop();
+    collectionChildren(parentId).forEach(child => {
+      if (result.has(child.collection_id)) return;
+      result.add(child.collection_id);
+      pending.push(child.collection_id);
+    });
+  }
+  return result;
+}
+
+function renderPaperDirectoryTree() {
+  if (!dom.paperDirectoryTree) return;
+  let html = '<div class="paper-directory-row' + (!currentPaperCollectionId ? ' active' : '') + '">';
+  html += '<span class="paper-directory-caret"></span>';
+  html += '<button class="paper-directory-button" onclick="selectPaperCollection(\'\')">';
+  html += '<span class="paper-directory-name">All Papers</span>';
+  html += '</button></div>';
+
+  const renderNodes = (parentId, depth) => {
+    collectionChildren(parentId).forEach(collection => {
+      const children = collectionChildren(collection.collection_id);
+      const expanded = expandedPaperCollectionIds.has(collection.collection_id);
+      html += '<div class="paper-directory-row' + (currentPaperCollectionId === collection.collection_id ? ' active' : '') + '" style="padding-left:' + (depth * 14) + 'px">';
+      if (children.length) {
+        html += '<button class="paper-directory-caret" title="' + (expanded ? 'Collapse' : 'Expand') + '" onclick="event.stopPropagation();togglePaperCollection(\'' + escapeJs(collection.collection_id) + '\')">' + (expanded ? '▾' : '▸') + '</button>';
+      } else {
+        html += '<span class="paper-directory-caret"></span>';
+      }
+      if (renamingPaperCollectionId === collection.collection_id) {
+        html += '<div class="paper-directory-button">';
+        html += '<input class="paper-directory-rename" value="' + escapeHtml(collection.name) + '" aria-label="Rename directory" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onkeydown="handleCollectionRenameKey(event, \'' + escapeJs(collection.collection_id) + '\')" onblur="commitCollectionRename(\'' + escapeJs(collection.collection_id) + '\', this.value)">';
+        html += '</div>';
+      } else {
+        html += '<button class="paper-directory-button" onclick="handlePaperCollectionClick(event, \'' + escapeJs(collection.collection_id) + '\')" ondblclick="event.preventDefault();event.stopPropagation();beginCollectionRename(\'' + escapeJs(collection.collection_id) + '\')">';
+        html += '<span class="paper-directory-name" title="' + escapeHtml(collection.path) + '">' + escapeHtml(collection.name) + '</span>';
+        html += '<span class="paper-directory-count">' + (collection.total_paper_count || 0) + '</span>';
+        html += '</button>';
+      }
+      html += '</div>';
+      if (children.length && expanded) renderNodes(collection.collection_id, depth + 1);
+    });
+  };
+  renderNodes('', 0);
+  dom.paperDirectoryTree.innerHTML = html;
+}
+
+function renderPaperBreadcrumbs() {
+  if (!dom.paperBreadcrumbs) return;
+  const ids = collectionAncestorIds(currentPaperCollectionId);
+  let html = '<button onclick="selectPaperCollection(\'\')">All Papers</button>';
+  ids.forEach((collectionId, index) => {
+    const collection = collectionById(collectionId);
+    if (!collection) return;
+    html += '<span class="paper-breadcrumb-separator">/</span>';
+    if (index === ids.length - 1) {
+      html += '<span class="current">' + escapeHtml(collection.name) + '</span>';
+    } else {
+      html += '<button onclick="selectPaperCollection(\'' + escapeJs(collectionId) + '\')">' + escapeHtml(collection.name) + '</button>';
+    }
+  });
+  dom.paperBreadcrumbs.innerHTML = html;
+}
+
+function renderCollectionActions() {
+  if (!dom.collectionActions || !dom.collectionParentSelect) return;
+  const current = collectionById(currentPaperCollectionId);
+  dom.collectionActions.classList.toggle('hidden', !current);
+  if (!current) return;
+  const blocked = collectionDescendantIds(current.collection_id);
+  blocked.add(current.collection_id);
+  let html = '<option value="">Root</option>';
+  html += renderCollectionOptions(current.parent_id || '', blocked);
+  dom.collectionParentSelect.innerHTML = html;
+  dom.collectionParentSelect.value = current.parent_id || '';
+}
+
+function renderPaperCollections() {
+  collectionAncestorIds(currentPaperCollectionId).forEach(collectionId => {
+    const collection = collectionById(collectionId);
+    if (collection && collection.parent_id) expandedPaperCollectionIds.add(collection.parent_id);
+  });
+  renderPaperDirectoryTree();
+  renderPaperBreadcrumbs();
+  renderCollectionActions();
+}
+
+async function loadPaperLibrary() {
+  await loadPaperCollections();
+  await loadPapersList();
+}
+
+function paperListRequest(collection, tag) {
+  const filters = getPaperFilters();
+  const params = new URLSearchParams();
+  if (collection || filters.collectionId) {
+    params.set('collection_id', collection || filters.collectionId);
+    params.set('include_descendants', 'true');
+  }
+  if (tag || filters.tag) params.set('tag', tag || filters.tag);
+  const query = params.toString();
+  return {
+    url: '/api/research/papers?' + query,
+    signatureKey: query,
+  };
+}
+
+function paperListSignature(signatureKey, papers) {
+  return dataSignature({ signatureKey, papers });
+}
+
+async function loadPaperCollections(selectedId) {
+  if (!dom.paperDirectoryTree) return;
+  try {
+    const resp = await fetch('/api/research/papers/collections');
+    const data = await resp.json();
+    paperCollections = data.collections || [];
+    lastPaperCollectionsSignature = dataSignature(paperCollections);
+    if (selectedId !== undefined) currentPaperCollectionId = selectedId || '';
+    if (currentPaperCollectionId && !collectionById(currentPaperCollectionId)) {
+      currentPaperCollectionId = '';
+    }
+    if (!expandedPaperCollectionIds.size) {
+      paperCollections.forEach(collection => {
+        if (collection.parent_id === null) expandedPaperCollectionIds.add(collection.collection_id);
+      });
+    }
+    renderPaperCollections();
+    renderWorkflowCollectionOptions(dom.deepResearchCollection ? dom.deepResearchCollection.value : '');
+  } catch (e) {
+    console.warn('Failed to load paper collections', e);
+  }
+}
+
+function togglePaperCollection(collectionId) {
+  if (expandedPaperCollectionIds.has(collectionId)) {
+    expandedPaperCollectionIds.delete(collectionId);
+  } else {
+    expandedPaperCollectionIds.add(collectionId);
+  }
+  renderPaperDirectoryTree();
+}
+
+async function selectPaperCollection(collectionId) {
+  currentPaperCollectionId = collectionId || '';
+  renderPaperCollections();
+  await loadPapersList();
+}
+
+function handlePaperCollectionClick(event, collectionId) {
+  if (event.detail > 1) return;
+  clearTimeout(paperCollectionClickTimer);
+  paperCollectionClickTimer = setTimeout(() => {
+    paperCollectionClickTimer = null;
+    selectPaperCollection(collectionId);
+  }, 220);
+}
+
+async function createPaperCollection() {
+  const name = (dom.newCollectionName.value || '').trim();
+  if (!name) return;
+  try {
+    const resp = await fetch('/api/research/papers/collections', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        parent_id: currentPaperCollectionId || null,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Create failed');
+    dom.newCollectionName.value = '';
+    if (currentPaperCollectionId) expandedPaperCollectionIds.add(currentPaperCollectionId);
+    await loadPaperCollections(data.collection_id);
+    await loadPapersList();
+    setPaperImportStatus('Directory created: ' + data.path, 'ok');
+  } catch (e) {
+    setPaperImportStatus('Directory create failed: ' + e.message, 'error');
+  }
+}
+
+function beginCollectionRename(collectionId) {
+  const current = collectionById(collectionId);
+  if (!current) return;
+  clearTimeout(paperCollectionClickTimer);
+  paperCollectionClickTimer = null;
+  renamingPaperCollectionId = collectionId;
+  renderPaperDirectoryTree();
+  requestAnimationFrame(() => {
+    const input = dom.paperDirectoryTree.querySelector('.paper-directory-rename');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  });
+}
+
+function handleCollectionRenameKey(event, collectionId) {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    event.currentTarget.blur();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    renamingPaperCollectionId = '';
+    renderPaperDirectoryTree();
+  }
+}
+
+async function commitCollectionRename(collectionId, value) {
+  if (renamingPaperCollectionId !== collectionId) return;
+  renamingPaperCollectionId = '';
+  const current = collectionById(collectionId);
+  const name = (value || '').trim();
+  if (!current || !name || name === current.name) {
+    renderPaperDirectoryTree();
+    return;
+  }
+  await updatePaperCollection(collectionId, { name }, 'Directory renamed.', currentPaperCollectionId);
+}
+
+async function moveCurrentCollection() {
+  const current = collectionById(currentPaperCollectionId);
+  if (!current || !dom.collectionParentSelect) return;
+  const parentId = dom.collectionParentSelect.value || null;
+  if ((current.parent_id || null) === parentId) return;
+  await updateCurrentCollection({ parent_id: parentId }, 'Directory moved.');
+}
+
+async function deleteCurrentCollection() {
+  const current = collectionById(currentPaperCollectionId);
+  if (!current) return;
+  const paperCount = current.total_paper_count || 0;
+  const prompt = paperCount
+    ? 'Delete "' + current.path + '"? Papers will stay in the library and move to All Papers.'
+    : 'Delete "' + current.path + '"?';
+  if (!window.confirm(prompt)) return;
+  if (dom.deleteCollectionBtn) dom.deleteCollectionBtn.disabled = true;
+  try {
+    const resp = await fetch('/api/research/papers/collections/' + encodeURIComponent(current.collection_id), {
+      method: 'DELETE',
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Delete failed');
+    currentPaperCollectionId = '';
+    await loadPaperCollections('');
+    await loadPapersList();
+    const moved = data.paper_count ? ' Moved ' + data.paper_count + ' paper(s) to All Papers.' : '';
+    setPaperImportStatus('Directory deleted.' + moved, 'ok');
+  } catch (e) {
+    setPaperImportStatus('Directory delete failed: ' + e.message, 'error');
+  } finally {
+    if (dom.deleteCollectionBtn) dom.deleteCollectionBtn.disabled = false;
+  }
+}
+
+async function updateCurrentCollection(changes, successMessage) {
+  await updatePaperCollection(
+    currentPaperCollectionId,
+    changes,
+    successMessage,
+    currentPaperCollectionId,
+  );
+}
+
+async function updatePaperCollection(collectionId, changes, successMessage, selectedId) {
+  try {
+    const resp = await fetch('/api/research/papers/collections/' + encodeURIComponent(collectionId), {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(changes),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Update failed');
+    await loadPaperCollections(selectedId);
+    await loadPapersList();
+    setPaperImportStatus(successMessage, 'ok');
+  } catch (e) {
+    setPaperImportStatus('Directory update failed: ' + e.message, 'error');
+  }
+}
+
+async function importPaperFile(e) {
+  e.preventDefault();
+  const file = dom.paperImportFile.files[0];
+  if (!file) {
+    setPaperImportStatus('Choose a PDF or Markdown file first.', 'error');
+    return;
+  }
+  const lower = file.name.toLowerCase();
+  if (!(lower.endsWith('.pdf') || lower.endsWith('.md') || lower.endsWith('.markdown'))) {
+    setPaperImportStatus('Only PDF and Markdown files can be imported.', 'error');
+    return;
+  }
+  const filters = getPaperFilters();
+  const form = new FormData();
+  form.append('file', file);
+  form.append('title', dom.paperImportTitle.value || '');
+  form.append('authors', dom.paperImportAuthors.value || '');
+  form.append('tags', dom.paperImportTags.value || '');
+  form.append('rag_background', 'true');
+  if (filters.collectionId) {
+    form.append('collection_id', filters.collectionId);
+  }
+  const submit = dom.paperImportForm.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  setPaperImportStatus('Importing ' + file.name + '...', '');
+  try {
+    const resp = await fetch('/api/research/papers/import', { method: 'POST', body: form });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Import failed');
+    dom.paperImportForm.reset();
+    dom.paperImportFileName.textContent = 'PDF or Markdown';
+    const visibleNow = showImportedPaperInCurrentView(data);
+    refreshPapersAfterImport();
+    const chunks = data.rag && data.rag.indexed
+      ? ', indexed ' + data.rag.chunk_count + ' chunks'
+      : data.rag && data.rag.indexing ? ', indexing in background' : '';
+    const hidden = visibleNow ? '' : ' (hidden by current filters)';
+    setPaperImportStatus('Imported: ' + data.title + chunks + hidden, 'ok');
+  } catch (err) {
+    setPaperImportStatus('Import failed: ' + err.message, 'error');
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+function showImportedPaperInCurrentView(paper) {
+  if (!paper || !paper.paper_id || !paperMatchesCurrentPaperFilters(paper)) {
+    return false;
+  }
+  const current = Array.from(papersById.values()).filter(p => p.paper_id !== paper.paper_id);
+  renderPapersTable([paper, ...current]);
+  return true;
+}
+
+function paperMatchesCurrentPaperFilters(paper) {
+  const filters = getPaperFilters();
+  if (filters.collectionId) {
+    const allowed = collectionDescendantIds(filters.collectionId);
+    allowed.add(filters.collectionId);
+    if (!allowed.has(paper.collection_id || '')) return false;
+  }
+  if (filters.tag && !(paper.tags || []).includes(filters.tag)) {
+    return false;
+  }
+  return true;
+}
+
+function refreshPapersAfterImport() {
+  loadPaperCollections()
+    .then(() => loadPapersList())
+    .catch(() => setPaperImportStatus('Imported, but background update failed. Use the update button to reload papers.', 'error'));
+}
+
+async function loadPapersList(collection, tag) {
+  try {
+    const request = paperListRequest(collection, tag);
+    const resp = await fetch(request.url);
+    const data = await resp.json();
+    const papers = data.papers || [];
+    lastPapersListSignature = paperListSignature(request.signatureKey, papers);
+    renderPapersTable(papers);
+  } catch (e) {
+    dom.papersTable.innerHTML = '<p style="color:#6b7280">Failed to load papers. Paper store may not be available.</p>';
+  }
+}
+
+async function syncPaperLibraryIfChanged() {
+  if (paperAutoSyncInFlight || currentPage !== 'papers' || !dom.papersTable || renamingPaperCollectionId) return;
+  paperAutoSyncInFlight = true;
+  try {
+    const request = paperListRequest();
+    const [collectionsResp, papersResp] = await Promise.all([
+      fetch('/api/research/papers/collections'),
+      fetch(request.url),
+    ]);
+    const collectionsData = await collectionsResp.json();
+    const papersData = await papersResp.json();
+    const nextCollections = collectionsData.collections || [];
+    const nextPapers = papersData.papers || [];
+    const nextCollectionsSignature = dataSignature(nextCollections);
+    const nextPapersSignature = paperListSignature(request.signatureKey, nextPapers);
+    if (
+      nextCollectionsSignature === lastPaperCollectionsSignature &&
+      nextPapersSignature === lastPapersListSignature
+    ) {
+      return;
+    }
+    const selectedCollectionRemoved = Boolean(
+      currentPaperCollectionId &&
+      !nextCollections.some(collection => collection.collection_id === currentPaperCollectionId),
+    );
+    paperCollections = nextCollections;
+    lastPaperCollectionsSignature = nextCollectionsSignature;
+    lastPapersListSignature = nextPapersSignature;
+    if (selectedCollectionRemoved) {
+      currentPaperCollectionId = '';
+    }
+    if (!expandedPaperCollectionIds.size) {
+      paperCollections.forEach(collection => {
+        if (collection.parent_id === null) expandedPaperCollectionIds.add(collection.collection_id);
+      });
+    }
+    renderPaperCollections();
+    renderWorkflowCollectionOptions(dom.deepResearchCollection ? dom.deepResearchCollection.value : '');
+    if (selectedCollectionRemoved) {
+      await loadPapersList();
+      return;
+    }
+    renderPapersTable(nextPapers);
+  } catch (e) {
+    console.warn('Paper library auto sync failed', e);
+  } finally {
+    paperAutoSyncInFlight = false;
+  }
+}
+
+function renderPapersTable(papers) {
+  papersById.clear();
+  papers.forEach(paper => papersById.set(paper.paper_id, paper));
+  if (!papers.length) {
+    dom.papersTable.innerHTML = '<p style="color:#6b7280;padding:24px;text-align:center">No papers yet. Ingest a paper via chat or API.</p>';
+    return;
+  }
+  let html = '<table><thead><tr><th>Title</th><th>Year</th><th>Authors</th><th>Collection</th><th>Tags</th><th class="actions-col"></th></tr></thead><tbody>';
+  papers.forEach(p => {
+    const tags = (p.tags || []).map(t => '<span class="tag-badge">' + escapeHtml(t) + '</span>').join('');
+    const collectionOptions = renderCollectionOptions(p.collection_id || '', null, true);
+    html += '<tr onclick="showPaperContent(\'' + escapeJs(p.paper_id) + '\')">';
+    html += '<td>' + renderPaperTitle(p) + '</td>';
+    html += '<td>' + renderPaperYear(p) + '</td>';
+    html += '<td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml((p.authors || []).slice(0, 3).join(', ') || '-') + '</td>';
+    html += '<td><select class="paper-collection-select" title="Move to collection" onclick="event.stopPropagation()" onchange="movePaper(event, \'' + escapeJs(p.paper_id) + '\', this.value)">' + collectionOptions + '</select></td>';
+    html += '<td class="paper-tags-cell" data-paper-id="' + escapeHtml(p.paper_id) + '"><div class="paper-tags-view"><span class="paper-tags">' + (tags || '<span class="muted">No tags</span>') + '</span><button class="icon-btn edit-icon" title="Edit tags" aria-label="Edit tags" onclick="event.stopPropagation(); editPaperTags(\'' + escapeJs(p.paper_id) + '\')"></button></div></td>';
+    html += '<td class="actions-col"><button class="icon-btn danger-icon trash-icon" title="Delete paper" onclick="event.stopPropagation(); deletePaper(\'' + escapeJs(p.paper_id) + '\')" aria-label="Delete paper"></button></td>';
+    html += '</tr>';
+  });
+  html += '</tbody></table>';
+  dom.papersTable.innerHTML = html;
+}
+
+function renderPaperTitle(paper) {
+  const rag = paper.extra && paper.extra.rag_status;
+  let badge = '';
+  if (rag && rag.indexing) {
+    badge = '<span class="paper-index-badge">Indexing</span>';
+  } else if (rag && rag.status === 'failed') {
+    badge = '<span class="paper-index-badge failed">Index failed</span>';
+  }
+  return '<strong>' + escapeHtml(paper.title || 'Untitled') + '</strong>' + badge;
+}
+
+function renderPaperYear(paper) {
+  if (paper.year) return escapeHtml(String(paper.year));
+  const status = paper.extra && paper.extra.year_status;
+  const label = status === 'needs_review' ? 'Needs year' : 'Unknown';
+  return '<span class="paper-year-missing" title="Publication year not detected">' + label + '</span>';
+}
+
+async function updatePaperMetadata(paperId, changes) {
+  const resp = await fetch('/api/research/papers/' + encodeURIComponent(paperId), {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(changes),
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.detail || 'Update failed');
+  return data;
+}
+
+async function movePaper(event, paperId, collection) {
+  event.stopPropagation();
+  const select = event.currentTarget;
+  select.disabled = true;
+  try {
+    await updatePaperMetadata(paperId, { collection_id: collection });
+    await loadPaperCollections();
+    await loadPapersList();
+    const target = collectionById(collection);
+    setPaperImportStatus('Paper moved to ' + (target ? target.path : 'Unclassified') + '.', 'ok');
+  } catch (e) {
+    setPaperImportStatus('Move failed: ' + e.message, 'error');
+    await loadPapersList();
+  } finally {
+    select.disabled = false;
+  }
+}
+
+function editPaperTags(paperId) {
+  const cell = document.querySelector('.paper-tags-cell[data-paper-id="' + CSS.escape(paperId) + '"]');
+  if (!cell) return;
+  const paper = papersById.get(paperId);
+  const tags = paper ? paper.tags || [] : [];
+  const editor = document.createElement('div');
+  editor.className = 'tag-editor';
+  editor.addEventListener('click', event => event.stopPropagation());
+
+  const editorTop = document.createElement('div');
+  editorTop.className = 'tag-editor-top';
+  const chips = document.createElement('div');
+  chips.className = 'tag-editor-chips';
+  tags.forEach(tag => {
+    const chip = document.createElement('span');
+    chip.className = 'tag-edit-chip';
+    chip.append(document.createTextNode(tag));
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'tag-remove-btn';
+    remove.textContent = '×';
+    remove.title = 'Remove ' + tag;
+    remove.setAttribute('aria-label', 'Remove ' + tag);
+    remove.addEventListener('click', () => changePaperTags(
+      paperId,
+      tags.filter(item => item !== tag),
+    ));
+    chip.append(remove);
+    chips.append(chip);
+  });
+  const done = document.createElement('button');
+  done.type = 'button';
+  done.className = 'tag-done-btn';
+  done.textContent = '✓';
+  done.title = 'Done editing tags';
+  done.setAttribute('aria-label', 'Done editing tags');
+  done.addEventListener('click', () => loadPapersList());
+  editorTop.append(chips, done);
+
+  const addRow = document.createElement('div');
+  addRow.className = 'tag-add-row';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.placeholder = 'Add tag';
+  input.setAttribute('aria-label', 'New tag');
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'tag-add-btn';
+  add.textContent = '+';
+  add.title = 'Add tag';
+  add.setAttribute('aria-label', 'Add tag');
+  const addTag = () => {
+    const tag = input.value.trim();
+    if (!tag || tags.includes(tag)) return;
+    changePaperTags(paperId, [...tags, tag]);
+  };
+  add.addEventListener('click', addTag);
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addTag();
+    }
+    if (e.key === 'Escape') loadPapersList();
+  });
+  addRow.append(input, add);
+  editor.append(editorTop, addRow);
+  cell.replaceChildren(editor);
+  input.focus();
+}
+
+async function changePaperTags(paperId, tags) {
+  const editor = document.querySelector('.paper-tags-cell[data-paper-id="' + CSS.escape(paperId) + '"] .tag-editor');
+  if (editor) editor.classList.add('saving');
+  try {
+    const updated = await updatePaperMetadata(paperId, { tags });
+    papersById.set(paperId, updated);
+    setPaperImportStatus('Tags updated.', 'ok');
+    const activeFilter = dom.papersTagFilter ? dom.papersTagFilter.value.trim() : '';
+    if (activeFilter && !updated.tags.includes(activeFilter)) {
+      await loadPapersList();
+    } else {
+      editPaperTags(paperId);
+    }
+  } catch (e) {
+    setPaperImportStatus('Tag update failed: ' + e.message, 'error');
+    if (editor) editor.classList.remove('saving');
+  }
+}
+
+function escapeJs(value) {
+  return String(value || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function renderPaperMarkdown(text) {
+  const lines = (text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const blocks = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    const fence = line.match(/^```(\w+)?\s*$/);
+    if (fence) {
+      const lang = fence[1] || '';
+      const code = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+        code.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push('<pre class="md-code"><code data-lang="' + escapeHtml(lang) + '">' + escapeHtml(code.join('\n')) + '</code></pre>');
+      continue;
+    }
+
+    if (/^\|.+\|$/.test(line) && i + 1 < lines.length && /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(lines[i + 1])) {
+      const rows = [line];
+      i += 2;
+      while (i < lines.length && /^\|.+\|$/.test(lines[i])) {
+        rows.push(lines[i]);
+        i++;
+      }
+      blocks.push(renderMarkdownTable(rows));
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    if (heading) {
+      const level = Math.min(heading[1].length + 1, 6);
+      blocks.push('<h' + level + '>' + renderInlineMarkdown(heading[2].trim()) + '</h' + level + '>');
+      i++;
+      continue;
+    }
+
+    if (/^\s*>\s?/.test(line)) {
+      const quoted = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoted.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      blocks.push('<blockquote>' + renderInlineMarkdown(quoted.join('\n')) + '</blockquote>');
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, '')) + '</li>');
+        i++;
+      }
+      blocks.push('<ul>' + items.join('') + '</ul>');
+      continue;
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>');
+        i++;
+      }
+      blocks.push('<ol>' + items.join('') + '</ol>');
+      continue;
+    }
+
+    if (/^---+$/.test(line.trim())) {
+      blocks.push('<hr>');
+      i++;
+      continue;
+    }
+
+    const para = [line];
+    i++;
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^```/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !/^\s*(>|[-*+]|\d+\.)\s+/.test(lines[i]) &&
+      !(/^\|.+\|$/.test(lines[i]) && i + 1 < lines.length && /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(lines[i + 1]))
+    ) {
+      para.push(lines[i]);
+      i++;
+    }
+    blocks.push('<p>' + renderInlineMarkdown(para.join('\n')) + '</p>');
+  }
+  return blocks.join('\n');
+}
+
+function renderMarkdownTable(rows) {
+  const split = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
+  const header = split(rows[0]);
+  const body = rows.slice(1).map(split);
+  return '<div class="md-table-wrap"><table><thead><tr>' +
+    header.map(cell => '<th>' + renderInlineMarkdown(cell) + '</th>').join('') +
+    '</tr></thead><tbody>' +
+    body.map(row => '<tr>' + row.map(cell => '<td>' + renderInlineMarkdown(cell) + '</td>').join('') + '</tr>').join('') +
+    '</tbody></table></div>';
+}
+
+function renderInlineMarkdown(text) {
+  let html = escapeHtml(text || '');
+  html = html.replace(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+|data:image\/[^)\s]+)\)/g, '<img src="$2" alt="$1">');
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  html = html.replace(/\n/g, '<br>');
+  return html;
+}
+
+function showPaperContent(paperId) {
+  fetch('/api/research/papers/' + encodeURIComponent(paperId) + '/content')
+    .then(r => r.json())
+    .then(data => {
+      const p = data.paper || {};
+      openPaperReader(p, data);
+    })
+    .catch(() => setPaperImportStatus('Failed to load paper content.', 'error'));
+}
+
+function openPaperReader(paper, data) {
+  const content = data.content || '';
+  const chunkCount = data.chunk_count || 0;
+  const fileType = (data.file_type || '').toLowerCase();
+  const fileUrl = data.file_url || '';
+  const isPdf = fileType === 'pdf' && fileUrl;
+  dom.papersListView.classList.add('hidden');
+  dom.paperReaderView.classList.remove('hidden');
+  dom.paperReaderView.classList.toggle('pdf-mode', !!isPdf);
+  dom.paperReaderTitle.textContent = paper.title || 'Untitled';
+  const meta = [];
+  if (paper.authors && paper.authors.length) meta.push(paper.authors.join(', '));
+  if (paper.year) meta.push(String(paper.year));
+  if (paper.venue) meta.push(paper.venue);
+  if (paper.collection) meta.push(paper.collection);
+  if (chunkCount) meta.push(chunkCount + ' chunks');
+  dom.paperReaderMeta.textContent = meta.join(' · ');
+
+  let html = '';
+  if (paper.arxiv_id || paper.doi || paper.tags && paper.tags.length) {
+    html += '<div class="paper-reader-facts">';
+    if (paper.arxiv_id) html += '<span>arXiv: ' + escapeHtml(paper.arxiv_id) + '</span>';
+    if (paper.doi) html += '<span>DOI: ' + escapeHtml(paper.doi) + '</span>';
+    (paper.tags || []).forEach(tag => { html += '<span>' + escapeHtml(tag) + '</span>'; });
+    html += '</div>';
+  }
+  if (paper.notes_summary) {
+    html += '<section><h3>Notes</h3><p>' + escapeHtml(paper.notes_summary) + '</p></section>';
+  }
+  if (isPdf) {
+    html += '<iframe class="paper-pdf-frame" src="' + escapeHtml(fileUrl) + '#view=FitH"></iframe>';
+  } else if (content) {
+    html += '<section class="md-doc">' + renderPaperMarkdown(content) + '</section>';
+  } else {
+    html += '<p class="empty-note">No readable content is available for this paper.</p>';
+  }
+  dom.paperReaderBody.innerHTML = html;
+  dom.paperReaderView.scrollTop = 0;
+}
+
+function closePaperReader() {
+  if (!dom.papersListView || !dom.paperReaderView) return;
+  dom.paperReaderView.classList.add('hidden');
+  dom.papersListView.classList.remove('hidden');
+}
+
+async function deletePaper(paperId) {
+  if (!paperId) return;
+  if (!confirm('Delete this paper from the library?')) return;
+  try {
+    const resp = await fetch('/api/research/papers/' + encodeURIComponent(paperId), { method: 'DELETE' });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Delete failed');
+    closeDrawer();
+    closePaperReader();
+    await loadPaperCollections();
+    await loadPapersList();
+    setPaperImportStatus('Paper deleted.', 'ok');
+  } catch (e) {
+    setPaperImportStatus('Delete failed: ' + e.message, 'error');
+  }
+}
+
+// ── Research Watcher ─────────────────────────────────────────
+function watcherToday() {
+  const now = new Date();
+  const offset = now.getTimezoneOffset();
+  return new Date(now.getTime() - offset * 60000).toISOString().slice(0, 10);
+}
+
+function formatWatcherDateTime(value, timezone) {
+  if (!value) return 'not set';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone: timezone || undefined,
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).format(date);
+  } catch {
+    return new Intl.DateTimeFormat(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).format(date);
+  }
+}
+
+function setWatcherStatus(el, message, kind) {
+  if (!el) return;
+  el.textContent = message || '';
+  el.className = 'watcher-form-status' + (kind ? ' ' + kind : '');
+}
+
+async function watcherRequest(url, options = {}) {
+  const request = { ...options };
+  request.headers = { ...(options.headers || {}) };
+  if (options.body && typeof options.body !== 'string') {
+    request.headers['Content-Type'] = 'application/json';
+    request.body = JSON.stringify(options.body);
+  }
+  const response = await fetch(url, request);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || 'Request failed');
+  return data;
+}
+
+async function loadWatcherDashboard() {
+  try {
+    watcherDashboard = await watcherRequest(watcherDashboardUrl());
+    lastWatcherDashboardSignature = dataSignature(watcherDashboard);
+    renderWatcherDashboard();
+  } catch (error) {
+    setWatcherStatus(dom.monitorFormStatus, 'Could not load Watcher: ' + error.message, 'error');
+  }
+}
+
+function watcherDashboardUrl() {
+  return '/api/research/watcher/dashboard?date=' + encodeURIComponent(watcherToday());
+}
+
+async function syncWatcherDashboardIfChanged() {
+  if (watcherAutoSyncInFlight || currentPage !== 'watcher') return;
+  watcherAutoSyncInFlight = true;
+  try {
+    const nextDashboard = await watcherRequest(watcherDashboardUrl());
+    const nextSignature = dataSignature(nextDashboard);
+    if (nextSignature === lastWatcherDashboardSignature) return;
+    watcherDashboard = nextDashboard;
+    lastWatcherDashboardSignature = nextSignature;
+    renderWatcherDashboard();
+  } catch (error) {
+    console.warn('Watcher auto sync failed', error);
+  } finally {
+    watcherAutoSyncInFlight = false;
+  }
+}
+
+function renderWatcherDashboard() {
+  renderMonitorCards();
+  renderDailyTasks();
+  renderWatcherReports();
+  const pending = (watcherDashboard.daily_tasks || []).filter(task => task.status !== 'completed').length;
+  if (dom.watcherBadge) {
+    dom.watcherBadge.textContent = String(pending);
+    dom.watcherBadge.style.display = pending ? '' : 'none';
+  }
+}
+
+function renderMonitorCards() {
+  if (!dom.monitorTaskCards) return;
+  const tasks = watcherDashboard.monitor_tasks || [];
+  if (!tasks.length) {
+    dom.monitorTaskCards.innerHTML = '<div class="watcher-empty">No monitoring tasks yet. Ask the agent in a conversation to create one.</div>';
+    return;
+  }
+  dom.monitorTaskCards.innerHTML = tasks.map(task => {
+    const state = escapeHtml(task.last_status || 'never');
+    const schedule = task.schedule_kind === 'weekly'
+      ? 'Weekly · day ' + (Number(task.weekday) + 1)
+      : 'Daily';
+    const collection = task.auto_ingest
+      ? 'Auto-ingest → ' + escapeHtml(task.collection || 'Unclassified')
+      : 'Review candidates only';
+    const coverageStart = formatWatcherDateTime(task.cursor_at || task.start_at || '', task.timezone);
+    return '<article class="watcher-card' + (task.enabled ? '' : ' disabled') + '" data-monitor-id="' + escapeHtml(task.task_id) + '">' +
+      '<div class="watcher-card-header"><h3>' + escapeHtml(task.title) + '</h3>' +
+      '<span class="watcher-card-state ' + state + '">' + state + '</span></div>' +
+      '<div class="watcher-card-meta">' + escapeHtml(schedule) + ' at ' + escapeHtml(task.schedule_time) +
+      ' · ' + escapeHtml(task.timezone) + '<br>Coverage since ' + escapeHtml(coverageStart) +
+      '<br>' + collection + '<br>' + (task.target_urls || []).map(escapeHtml).join('<br>') + '</div>' +
+      '<div class="watcher-card-prompt">' + escapeHtml(task.prompt) + '</div>' +
+      (task.last_summary ? '<div class="watcher-card-summary">' + escapeHtml(task.last_summary) + '</div>' : '') +
+      '<div class="watcher-card-actions">' +
+      '<button data-monitor-action="run">Run now</button>' +
+      '<button data-monitor-action="toggle">' + (task.enabled ? 'Pause' : 'Enable') + '</button>' +
+      '<button class="danger" data-monitor-action="delete">Delete</button>' +
+      '</div></article>';
+  }).join('');
+}
+
+async function handleMonitorCardClick(event) {
+  const button = event.target.closest('[data-monitor-action]');
+  const card = event.target.closest('[data-monitor-id]');
+  if (!button || !card) return;
+  const taskId = card.dataset.monitorId;
+  const task = (watcherDashboard.monitor_tasks || []).find(item => item.task_id === taskId);
+  if (!task) return;
+  try {
+    if (button.dataset.monitorAction === 'run') {
+      await watcherRequest('/api/research/watcher/tasks/' + encodeURIComponent(taskId) + '/run', { method: 'POST' });
+      button.textContent = 'Queued';
+    } else if (button.dataset.monitorAction === 'toggle') {
+      await watcherRequest('/api/research/watcher/tasks/' + encodeURIComponent(taskId), {
+        method: 'PATCH',
+        body: { enabled: !task.enabled },
+      });
+      await loadWatcherDashboard();
+    } else if (button.dataset.monitorAction === 'delete') {
+      if (!confirm('Delete this monitor and its schedule?')) return;
+      await watcherRequest('/api/research/watcher/tasks/' + encodeURIComponent(taskId), { method: 'DELETE' });
+      await loadWatcherDashboard();
+    }
+  } catch (error) {
+    setWatcherStatus(dom.monitorFormStatus, error.message, 'error');
+  }
+}
+
+function renderDailyTasks() {
+  if (!dom.dailyTaskList) return;
+  const tasks = watcherDashboard.daily_tasks || [];
+  if (!tasks.length) {
+    dom.dailyTaskList.innerHTML = '<div class="watcher-empty">No daily tasks yet.</div>';
+    return;
+  }
+  dom.dailyTaskList.innerHTML = tasks.map(task =>
+    '<div class="daily-task-row ' + escapeHtml(task.status) + '" data-daily-task-id="' + escapeHtml(task.task_id) + '">' +
+    '<input type="checkbox" data-daily-action="toggle" aria-label="Mark task complete"' + (task.status === 'completed' ? ' checked' : '') + '>' +
+    '<span class="daily-task-title">' + escapeHtml(task.title) + '</span>' +
+    '<button class="daily-task-delete" data-daily-action="delete" title="Delete">×</button></div>'
+  ).join('');
+}
+
+async function submitDailyTask(event) {
+  event.preventDefault();
+  try {
+    await watcherRequest('/api/research/watcher/daily-tasks', {
+      method: 'POST',
+      body: {
+        title: dom.dailyTaskTitle.value.trim(),
+        date: watcherToday(),
+      },
+    });
+    dom.dailyTaskTitle.value = '';
+    await loadWatcherDashboard();
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+async function handleDailyTaskClick(event) {
+  const target = event.target.closest('[data-daily-action]');
+  const row = event.target.closest('[data-daily-task-id]');
+  if (!target || !row) return;
+  const taskId = row.dataset.dailyTaskId;
+  try {
+    if (target.dataset.dailyAction === 'toggle') {
+      await watcherRequest('/api/research/watcher/daily-tasks/' + encodeURIComponent(taskId), {
+        method: 'PATCH',
+        body: { status: target.checked ? 'completed' : 'pending' },
+      });
+    } else {
+      await watcherRequest('/api/research/watcher/daily-tasks/' + encodeURIComponent(taskId), { method: 'DELETE' });
+    }
+    await loadWatcherDashboard();
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+function renderWatcherReports() {
+  if (!dom.watcherReportCards) return;
+  const reports = watcherDashboard.reports || [];
+  const schedules = (watcherDashboard.report_schedules || []).filter(item => item.enabled);
+  if (dom.reportScheduleSummary) {
+    dom.reportScheduleSummary.textContent = schedules.length
+      ? 'Automatic: ' + schedules.map(item => item.report_type + ' ' + item.schedule_time + ' ' + item.timezone).join(' · ')
+      : 'No automatic report schedule';
+  }
+  if (!reports.length) {
+    dom.watcherReportCards.innerHTML = '<div class="watcher-empty">No reports yet. Automatic daily, weekly, and monthly summaries will appear here after scheduled runs.</div>';
+    return;
+  }
+  dom.watcherReportCards.innerHTML = reports.map(report =>
+    '<article class="watcher-card report-card" data-report-id="' + escapeHtml(report.report_id) + '">' +
+    '<button class="report-delete-btn" data-report-action="delete" title="Delete report">×</button>' +
+    '<div class="report-type">' + escapeHtml(report.report_type) + '</div>' +
+    '<div class="watcher-card-header"><h3>' + escapeHtml(report.title) + '</h3></div>' +
+    '<div class="watcher-card-meta">' + escapeHtml(report.period_start) + ' → ' + escapeHtml(report.period_end) + '</div>' +
+    '<div class="watcher-card-summary">' + escapeHtml(report.content) + '</div></article>'
+  ).join('');
+}
+
+async function handleWatcherReportClick(event) {
+  const card = event.target.closest('[data-report-id]');
+  if (!card) return;
+  if (event.target.closest('[data-report-action="delete"]')) {
+    event.stopPropagation();
+    await deleteWatcherReport(card.dataset.reportId);
+    return;
+  }
+  const report = (watcherDashboard.reports || []).find(item => item.report_id === card.dataset.reportId);
+  if (!report) return;
+  openDrawer(
+    '<button class="report-delete-btn drawer-report-delete" data-drawer-report-delete="' + escapeHtml(report.report_id) + '" title="Delete report">×</button>' +
+    '<div class="report-type">' + escapeHtml(report.report_type) + '</div>' +
+    '<h3>' + escapeHtml(report.title) + '</h3>' +
+    '<div class="watcher-card-meta">' + escapeHtml(report.period_start) + ' → ' + escapeHtml(report.period_end) + '</div>' +
+    '<div class="md-doc">' + renderPaperMarkdown(report.content) + '</div>'
+  );
+}
+
+async function deleteWatcherReport(reportId) {
+  if (!reportId) return;
+  if (!confirm('Delete this report?')) return;
+  try {
+    await watcherRequest('/api/research/watcher/reports/' + encodeURIComponent(reportId), { method: 'DELETE' });
+    closeDrawer();
+    await loadWatcherDashboard();
+    setWatcherStatus(dom.reportGenerateStatus, 'Report deleted.', 'ok');
+  } catch (error) {
+    setWatcherStatus(dom.reportGenerateStatus, error.message, 'error');
+  }
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-drawer-report-delete]');
+  if (!button) return;
+  deleteWatcherReport(button.dataset.drawerReportDelete);
+});
+
+// ── Research Workflows ──────────────────────────────────────
+async function loadWorkflowDashboard() {
+  try {
+    const [dashboard] = await Promise.all([
+      watcherRequest('/api/research/workflows'),
+      loadWorkflowCollections(),
+    ]);
+    workflowDashboard = dashboard;
+    lastWorkflowDashboardSignature = dataSignature(workflowDashboard);
+    renderWorkflowDashboard();
+  } catch (error) {
+    setWatcherStatus(dom.workflowStatus, 'Could not load Workflows: ' + error.message, 'error');
+  }
+}
+
+async function syncWorkflowDashboardIfChanged() {
+  if (workflowAutoSyncInFlight || currentPage !== 'workflows') return;
+  workflowAutoSyncInFlight = true;
+  try {
+    const [nextDashboard, collectionsData] = await Promise.all([
+      watcherRequest('/api/research/workflows'),
+      watcherRequest('/api/research/papers/collections'),
+    ]);
+    const nextCollections = collectionsData.collections || [];
+    const nextSignature = dataSignature(nextDashboard);
+    const nextCollectionsSignature = dataSignature(nextCollections);
+    if (
+      nextSignature === lastWorkflowDashboardSignature &&
+      nextCollectionsSignature === lastPaperCollectionsSignature
+    ) {
+      return;
+    }
+    workflowDashboard = nextDashboard;
+    paperCollections = nextCollections;
+    lastWorkflowDashboardSignature = nextSignature;
+    lastPaperCollectionsSignature = nextCollectionsSignature;
+    renderWorkflowDashboard();
+  } catch (error) {
+    console.warn('Workflow auto sync failed', error);
+  } finally {
+    workflowAutoSyncInFlight = false;
+  }
+}
+
+function renderWorkflowDashboard() {
+  const showingDeepResearch = activeWorkflowTemplateId === 'deepresearch';
+  if (dom.workflowCatalogView) dom.workflowCatalogView.classList.toggle('hidden', showingDeepResearch);
+  if (dom.deepResearchView) dom.deepResearchView.classList.toggle('hidden', !showingDeepResearch);
+  renderWorkflowTemplates();
+  renderWorkflowCollectionOptions(dom.deepResearchCollection ? dom.deepResearchCollection.value : '');
+  if (showingDeepResearch) renderWorkflowRuns();
+}
+
+function renderWorkflowTemplates() {
+  if (!dom.workflowTemplateList) return;
+  const templates = workflowDashboard.templates || [];
+  if (!templates.length) {
+    dom.workflowTemplateList.innerHTML = '<div class="watcher-empty">No workflows available.</div>';
+    return;
+  }
+  dom.workflowTemplateList.innerHTML = templates.map(template => {
+    const templateId = template.template_id || '';
+    return '<button class="workflow-template-row" type="button" data-workflow-template-id="' + escapeHtml(templateId) + '">' +
+      '<span class="workflow-template-main">' +
+      '<span class="workflow-template-title">' + escapeHtml(template.title || templateId || 'Untitled') + '</span>' +
+      '</span>' +
+      '<span class="workflow-template-state">Available</span>' +
+      '<span class="workflow-template-enter" aria-hidden="true">›</span>' +
+      '</button>';
+  }).join('');
+}
+
+function openWorkflowTemplate(templateId) {
+  if (templateId !== 'deepresearch') return;
+  activeWorkflowTemplateId = templateId;
+  renderWorkflowDashboard();
+}
+
+function showWorkflowCatalog() {
+  activeWorkflowTemplateId = '';
+  renderWorkflowDashboard();
+}
+
+async function loadWorkflowCollections() {
+  if (!dom.deepResearchCollection) return;
+  try {
+    const data = await watcherRequest('/api/research/papers/collections');
+    paperCollections = data.collections || [];
+    lastPaperCollectionsSignature = dataSignature(paperCollections);
+  } catch (error) {
+    console.warn('Failed to load workflow collections', error);
+  }
+  renderWorkflowCollectionOptions(dom.deepResearchCollection.value);
+}
+
+function renderWorkflowCollectionOptions(selectedId) {
+  if (!dom.deepResearchCollection) return;
+  const availableIds = new Set([''].concat(paperCollections.map(collection => collection.collection_id)));
+  const nextSelectedId = availableIds.has(selectedId || '') ? (selectedId || '') : '';
+  let html = '<option value="">All collections</option>';
+  html += orderedPaperCollections().map(({ collection, depth }) =>
+    '<option value="' + escapeHtml(collection.collection_id) + '"' +
+    (collection.collection_id === nextSelectedId ? ' selected' : '') +
+    ' title="' + escapeHtml(collection.path) + '">' +
+    escapeHtml(collectionOptionLabel(collection, depth)) + '</option>'
+  ).join('');
+  dom.deepResearchCollection.innerHTML = html;
+  dom.deepResearchCollection.value = nextSelectedId;
+}
+
+function renderWorkflowRuns() {
+  if (!dom.workflowRunCards) return;
+  const runs = workflowDashboard.runs || [];
+  if (!runs.length) {
+    dom.workflowRunCards.innerHTML = '<div class="watcher-empty">No Deep Research runs yet.</div>';
+    return;
+  }
+  dom.workflowRunCards.innerHTML = runs.map(run => {
+    const status = escapeHtml(run.status || 'queued');
+    const title = escapeHtml(run.objective || 'Untitled research');
+    const created = (run.created_at || '').slice(0, 19).replace('T', ' ');
+    const phases = (run.phases || []).map(phase =>
+      '<span class="workflow-phase-dot ' + escapeHtml(phase.status || 'pending') + '" title="' +
+      escapeHtml(phase.name + ': ' + phase.status) + '"></span>'
+    ).join('');
+    const counts = [
+      (run.tasks || []).length + ' tasks',
+      (run.claims || []).length + ' claims',
+      (run.evidence || []).length + ' evidence',
+    ].join(' · ');
+    return '<article class="workflow-run-card" data-workflow-run-id="' + escapeHtml(run.run_id) + '">' +
+      '<button class="workflow-delete-btn" data-workflow-action="delete" title="Delete run">×</button>' +
+      '<div class="workflow-run-top"><h3>' + title + '</h3>' +
+      '<span class="workflow-status ' + status + '">' + status + '</span></div>' +
+      '<div class="workflow-run-meta">' + escapeHtml(run.mode || 'deepresearch') + ' · ' +
+      escapeHtml(created || 'queued') + '<br>' + escapeHtml(counts) + '</div>' +
+      '<div class="workflow-phase-strip">' + phases + '</div>' +
+      (run.summary ? '<div class="workflow-run-summary">' + escapeHtml(run.summary) + '</div>' : '') +
+      '</article>';
+  }).join('');
+}
+
+async function submitDeepResearchRun(event) {
+  event.preventDefault();
+  const objective = dom.deepResearchObjective.value.trim();
+  if (!objective) {
+    setWatcherStatus(dom.workflowStatus, 'Research question is required.', 'error');
+    return;
+  }
+  const submit = dom.deepResearchForm.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  setWatcherStatus(dom.workflowStatus, 'Queueing Deep Research...', '');
+  try {
+    const collectionId = dom.deepResearchCollection ? dom.deepResearchCollection.value : '';
+    const collection = collectionId ? (collectionById(collectionId) || {}).path || '' : '';
+    await watcherRequest('/api/research/workflows/deepresearch/runs', {
+      method: 'POST',
+      body: {
+        objective,
+        mode: dom.deepResearchMode.value,
+        collection_id: collectionId,
+        collection,
+        autostart: true,
+      },
+    });
+    dom.deepResearchObjective.value = '';
+    setWatcherStatus(dom.workflowStatus, 'Deep Research queued.', 'ok');
+    await loadWorkflowDashboard();
+    activeWorkflowTemplateId = 'deepresearch';
+    renderWorkflowDashboard();
+  } catch (error) {
+    setWatcherStatus(dom.workflowStatus, error.message, 'error');
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+async function handleWorkflowRunClick(event) {
+  const card = event.target.closest('[data-workflow-run-id]');
+  if (!card) return;
+  const runId = card.dataset.workflowRunId;
+  if (event.target.closest('[data-workflow-action="delete"]')) {
+    event.stopPropagation();
+    await deleteWorkflowRun(runId);
+    return;
+  }
+  await openWorkflowRun(runId);
+}
+
+async function openWorkflowRun(runId) {
+  try {
+    const run = await watcherRequest('/api/research/workflows/deepresearch/runs/' + encodeURIComponent(runId));
+    const facts = [
+      run.status || 'queued',
+      run.mode || 'deepresearch',
+      (run.tasks || []).length + ' tasks',
+      (run.claims || []).length + ' claims',
+      (run.evidence || []).length + ' evidence',
+      (run.verifications || []).length + ' checks',
+    ].map(item => '<span>' + escapeHtml(item) + '</span>').join('');
+    const tasks = (run.tasks || []).slice(0, 12).map(task =>
+      '<div class="workflow-detail-item"><strong>' + escapeHtml(task.task_id || '') + '</strong> · ' +
+      escapeHtml(task.status || 'pending') + '<br>' + escapeHtml(task.question || '') +
+      (task.summary ? '<br><span class="muted">' + escapeHtml(task.summary) + '</span>' : '') + '</div>'
+    ).join('');
+    const claims = (run.claims || []).slice(0, 12).map(claim =>
+      '<div class="workflow-detail-item"><strong>' + escapeHtml(claim.claim_type || 'claim') + '</strong> · ' +
+      escapeHtml(claim.status || 'open') + '<br>' + escapeHtml(claim.revised_claim || claim.statement || '') + '</div>'
+    ).join('');
+    const report = run.final_report
+      ? '<h3>Report</h3><div class="md-doc">' + renderPaperMarkdown(run.final_report) + '</div>'
+      : '<h3>Report</h3><div class="watcher-empty">Report not saved yet.</div>';
+    openDrawer(
+      '<h3>' + escapeHtml(run.objective || 'Deep Research') + '</h3>' +
+      '<div class="workflow-detail-facts">' + facts + '</div>' +
+      (run.summary ? '<p class="watcher-card-summary">' + escapeHtml(run.summary) + '</p>' : '') +
+      '<h3>Tasks</h3><div class="workflow-detail-list">' + (tasks || '<div class="watcher-empty">No tasks saved yet.</div>') + '</div>' +
+      '<h3>Claims</h3><div class="workflow-detail-list">' + (claims || '<div class="watcher-empty">No claims saved yet.</div>') + '</div>' +
+      report
+    );
+  } catch (error) {
+    setWatcherStatus(dom.workflowStatus, error.message, 'error');
+  }
+}
+
+async function deleteWorkflowRun(runId) {
+  if (!runId) return;
+  if (!confirm('Delete this Deep Research run?')) return;
+  try {
+    await watcherRequest('/api/research/workflows/deepresearch/runs/' + encodeURIComponent(runId), {
+      method: 'DELETE',
+    });
+    closeDrawer();
+    await loadWorkflowDashboard();
+    setWatcherStatus(dom.workflowStatus, 'Run deleted.', 'ok');
+  } catch (error) {
+    setWatcherStatus(dom.workflowStatus, error.message, 'error');
+  }
+}
+
+// ── Upload ────────────────────────────────────────────────────
+function handleFileUpload(file) {
+  if (!file) return;
+  const form = new FormData();
+  form.append('file', file);
+  const cid = currentChatId || genId();
+  if (!chats.has(cid)) ensureChat(cid);
+  if (cid !== currentChatId) switchChat(cid);
+  appendMessage('user', '📎 Uploaded: ' + file.name, cid);
+  fetch('/api/upload', { method: 'POST', body: form })
+    .then(r => r.json())
+    .then(data => {
+      appendMessage('system', 'File uploaded: ' + (data.filename || file.name), cid);
+    })
+    .catch(e => {
+      appendMessage('error', 'Upload failed: ' + e.message, cid);
+    });
+}
+
+// ── Event Listeners ───────────────────────────────────────────
+dom.sendBtn.addEventListener('click', sendMessage);
+dom.newChatBtn.addEventListener('click', () => {
+  if (currentPage !== 'chats') switchPage('chats');
+  currentChatId = null;
+  $$('.chat-item').forEach(el => el.classList.remove('active'));
+  renderMessages({ forceScroll: true });
+  saveLocal();
+});
+
+if (dom.papersRefreshBtn) dom.papersRefreshBtn.addEventListener('click', loadPaperLibrary);
+if (dom.papersTagFilter) dom.papersTagFilter.addEventListener('input', () => loadPapersList());
+if (dom.paperImportFile) dom.paperImportFile.addEventListener('change', () => {
+  const file = dom.paperImportFile.files[0];
+  dom.paperImportFileName.textContent = file ? file.name : 'PDF or Markdown';
+});
+if (dom.paperImportForm) dom.paperImportForm.addEventListener('submit', importPaperFile);
+if (dom.createCollectionBtn) dom.createCollectionBtn.addEventListener('click', createPaperCollection);
+if (dom.moveCollectionBtn) dom.moveCollectionBtn.addEventListener('click', moveCurrentCollection);
+if (dom.deleteCollectionBtn) dom.deleteCollectionBtn.addEventListener('click', deleteCurrentCollection);
+if (dom.paperReaderBackBtn) dom.paperReaderBackBtn.addEventListener('click', closePaperReader);
+if (dom.watcherRefreshBtn) dom.watcherRefreshBtn.addEventListener('click', loadWatcherDashboard);
+if (dom.monitorTaskCards) dom.monitorTaskCards.addEventListener('click', handleMonitorCardClick);
+if (dom.dailyTaskForm) dom.dailyTaskForm.addEventListener('submit', submitDailyTask);
+if (dom.dailyTaskList) dom.dailyTaskList.addEventListener('click', handleDailyTaskClick);
+if (dom.watcherReportCards) dom.watcherReportCards.addEventListener('click', handleWatcherReportClick);
+if (dom.workflowRefreshBtn) dom.workflowRefreshBtn.addEventListener('click', loadWorkflowDashboard);
+if (dom.workflowTemplateList) dom.workflowTemplateList.addEventListener('click', event => {
+  const row = event.target.closest('[data-workflow-template-id]');
+  if (!row) return;
+  openWorkflowTemplate(row.dataset.workflowTemplateId || '');
+});
+if (dom.workflowBackBtn) dom.workflowBackBtn.addEventListener('click', showWorkflowCatalog);
+if (dom.deepResearchForm) dom.deepResearchForm.addEventListener('submit', submitDeepResearchRun);
+if (dom.workflowRunCards) dom.workflowRunCards.addEventListener('click', handleWorkflowRunClick);
+
+dom.inputBox.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !inputComposing && !e.isComposing) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+
+dom.inputBox.addEventListener('compositionstart', () => { inputComposing = true; });
+dom.inputBox.addEventListener('compositionend', () => { inputComposing = false; });
+dom.inputBox.addEventListener('input', autoResizeInput);
+
+// Drag & drop upload
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => {
+  e.preventDefault();
+  const file = e.dataTransfer.files[0];
+  if (file) handleFileUpload(file);
+});
+
+// Close drawer on Escape
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && drawerOpen) closeDrawer();
+});
+
+function syncCurrentPageIfVisible() {
+  if (document.hidden) return;
+  if (currentPage === 'papers') {
+    syncPaperLibraryIfChanged();
+  } else if (currentPage === 'watcher') {
+    syncWatcherDashboardIfChanged();
+  } else if (currentPage === 'workflows') {
+    syncWorkflowDashboardIfChanged();
+  }
+}
+
+setInterval(syncCurrentPageIfVisible, AUTO_SYNC_INTERVAL_MS);
+document.addEventListener('visibilitychange', syncCurrentPageIfVisible);
+
+// ── Init ──────────────────────────────────────────────────────
+const saved = loadLocal();
+if (saved.length > 0) {
+  saved.forEach(s => {
+    const label = sanitizeChatTitle(s.label) || fallbackChatTitle(s.id);
+    chats.set(s.id, { messages: [], label, sessionKey: s.sessionKey || chatSessionKey(s.id) });
+    addChatItem(s.id, label, 0);
+  });
+}
+
+connect();
+loadWatcherDashboard();
+switchPage('chats', { home: true, save: false });

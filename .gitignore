@@ -1,0 +1,69 @@
+# Python caches and test output
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Build and packaging artifacts
+build/
+dist/
+*.egg-info/
+pip-wheel-metadata/
+wheelhouse/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Local secrets and configuration
+.env
+.env.*
+!.env.example
+.envrc
+*.local
+secrets.*
+*.pem
+*.key
+*.crt
+*.p12
+/config.json
+/config.yaml
+/config.yml
+
+# Local runtime state and user data
+/.ggbot/
+/workspace/
+/research/
+/data/
+/logs/
+/uploads/
+/tmp/
+/chroma/
+/.chroma/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Tool/runtime mounts from local agent workspaces
+.agents/
+.codex/
+
+# Editor and OS files
+.idea/
+.vscode/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

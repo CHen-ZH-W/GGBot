@@ -1,0 +1,816 @@
+"""Persistent task, checklist, run, and report state for Research Watcher."""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def watcher_background_metadata(**extra: Any) -> dict[str, Any]:
+    """Metadata for watcher AgentLoop runs that should not create chat history."""
+    return {
+        "is_watcher": True,
+        "background_run": True,
+        "ephemeral_session": True,
+        "suppress_response": True,
+        "suppress_stream": True,
+        "suppress_progress": True,
+        **extra,
+    }
+
+
+class WatcherWorkspace:
+    """Own the user-facing Watcher state and its Agent/Cron bindings."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        cron_manager: Any = None,
+        paper_store: Any = None,
+        session_store: Any = None,
+        memory_store: Any = None,
+    ) -> None:
+        self.workspace = workspace
+        self.cron_manager = cron_manager
+        self.paper_store = paper_store
+        self.session_store = session_store
+        self.memory_store = memory_store
+        self._dir = workspace / "research" / "watcher"
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._tasks_path = self._dir / "monitor_tasks.json"
+        self._daily_path = self._dir / "daily_tasks.json"
+        self._runs_path = self._dir / "runs.jsonl"
+        self._reports_path = self._dir / "reports.jsonl"
+        self._report_schedules_path = self._dir / "report_schedules.json"
+        self._tasks = self._load_list(self._tasks_path)
+        self._daily_tasks = self._load_list(self._daily_path)
+        self._report_schedules = self._load_list(self._report_schedules_path)
+        if self._normalise_loaded_tasks():
+            self._save_list(self._tasks_path, self._tasks)
+        changed_reports = self._ensure_default_report_schedules()
+        changed_reports = self._normalise_report_schedules() or changed_reports
+        if changed_reports:
+            self._save_list(self._report_schedules_path, self._report_schedules)
+        self._restore_runtime_bindings()
+
+    # ------------------------------------------------------------------
+    # Monitor tasks
+    # ------------------------------------------------------------------
+
+    def list_monitor_tasks(self) -> list[dict[str, Any]]:
+        return sorted(self._tasks, key=lambda item: item.get("created_at", ""), reverse=True)
+
+    def get_monitor_task(self, task_id: str) -> dict[str, Any] | None:
+        return next((item for item in self._tasks if item.get("task_id") == task_id), None)
+
+    def create_monitor_task(self, data: dict[str, Any]) -> dict[str, Any]:
+        title = str(data.get("title", "")).strip()
+        prompt = str(data.get("prompt", "")).strip()
+        targets = [str(item).strip() for item in data.get("target_urls", []) if str(item).strip()]
+        if not title:
+            raise ValueError("title is required")
+        if not prompt:
+            raise ValueError("prompt is required")
+
+        auto_ingest = bool(data.get("auto_ingest", False))
+        lookback_hours = max(1, int(data.get("lookback_hours", 24)))
+        timezone = str(data.get("timezone", "UTC")) or "UTC"
+        default_start = datetime.now(UTC) - timedelta(hours=lookback_hours)
+        start_at = self._normalise_timestamp(
+            data.get("start_at"),
+            timezone=timezone,
+            default=default_start,
+        )
+        collection_value = str(data.get("collection_id") or data.get("collection") or "").strip()
+        collection = self._resolve_collection(collection_value)
+
+        task = {
+            "task_id": _id("watch"),
+            "title": title,
+            "target_urls": targets,
+            "prompt": prompt,
+            "lookback_hours": lookback_hours,
+            "start_at": start_at,
+            "cursor_at": start_at,
+            "schedule_kind": self._schedule_kind(data.get("schedule_kind", "daily")),
+            "schedule_time": str(data.get("schedule_time", "09:00")),
+            "timezone": timezone,
+            "weekday": max(0, min(6, int(data.get("weekday", 0)))),
+            "enabled": bool(data.get("enabled", True)),
+            "auto_ingest": auto_ingest,
+            "collection_id": collection.get("collection_id", "") if collection else "",
+            "collection": collection.get("path", "") if collection else "",
+            "cron_job_id": "",
+            "last_run_at": "",
+            "last_status": "never",
+            "last_summary": "",
+            "match_count": 0,
+            "created_at": _now(),
+            "updated_at": _now(),
+        }
+        task["cron_job_id"] = self._create_monitor_job(task)
+        self._tasks.append(task)
+        self._save_list(self._tasks_path, self._tasks)
+        return dict(task)
+
+    def update_monitor_task(self, task_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        task = self.get_monitor_task(task_id)
+        if task is None:
+            raise ValueError("monitor task not found")
+        candidate = dict(task)
+        for key in ("title", "prompt", "schedule_time", "timezone"):
+            if key in data:
+                candidate[key] = str(data[key]).strip()
+        if "target_urls" in data:
+            targets = [str(item).strip() for item in data["target_urls"] if str(item).strip()]
+            candidate["target_urls"] = targets
+        for key in ("enabled", "auto_ingest"):
+            if key in data:
+                candidate[key] = bool(data[key])
+        if "lookback_hours" in data:
+            candidate["lookback_hours"] = max(1, int(data["lookback_hours"]))
+        if "start_at" in data:
+            start_at = self._normalise_timestamp(
+                data["start_at"],
+                timezone=str(candidate.get("timezone", "UTC")),
+            )
+            candidate["start_at"] = start_at
+            if not candidate.get("last_run_at"):
+                candidate["cursor_at"] = start_at
+        if "weekday" in data:
+            candidate["weekday"] = max(0, min(6, int(data["weekday"])))
+        if "schedule_kind" in data:
+            candidate["schedule_kind"] = self._schedule_kind(data["schedule_kind"])
+        if "collection_id" in data or "collection" in data:
+            collection = self._resolve_collection(
+                str(data.get("collection_id") or data.get("collection") or "").strip()
+            )
+            candidate["collection_id"] = collection.get("collection_id", "") if collection else ""
+            candidate["collection"] = collection.get("path", "") if collection else ""
+        if not candidate.get("title") or not candidate.get("prompt"):
+            raise ValueError("title and prompt are required")
+        candidate["updated_at"] = _now()
+        self._sync_monitor_job(candidate)
+        task.clear()
+        task.update(candidate)
+        self._save_list(self._tasks_path, self._tasks)
+        return dict(task)
+
+    def delete_monitor_task(self, task_id: str) -> bool:
+        task = self.get_monitor_task(task_id)
+        if task is None:
+            return False
+        if self.cron_manager is not None and task.get("cron_job_id"):
+            self.cron_manager.remove_job(task["cron_job_id"])
+        self._tasks = [item for item in self._tasks if item.get("task_id") != task_id]
+        self._save_list(self._tasks_path, self._tasks)
+        return True
+
+    def record_monitor_run(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        summary: str,
+        matched_items: list[dict[str, Any]] | None = None,
+        window_end: str | None = None,
+    ) -> dict[str, Any]:
+        task = self.get_monitor_task(task_id)
+        if task is None:
+            raise ValueError("monitor task not found")
+        matches = matched_items or []
+        current_cursor = str(task.get("cursor_at") or task.get("start_at") or _now())
+        covered_until = self._normalise_timestamp(
+            window_end,
+            timezone="UTC",
+            default=datetime.now(UTC),
+        )
+        now_iso = _now()
+        if covered_until > now_iso:
+            covered_until = now_iso
+        run = {
+            "run_id": _id("run"),
+            "task_id": task_id,
+            "task_title": task["title"],
+            "status": status,
+            "summary": summary.strip(),
+            "matched_items": matches,
+            "match_count": len(matches),
+            "window_start": current_cursor,
+            "window_end": covered_until,
+            "created_at": _now(),
+        }
+        self._append_jsonl(self._runs_path, run)
+        task.update({
+            "last_run_at": run["created_at"],
+            "last_status": status,
+            "last_summary": run["summary"],
+            "match_count": len(matches),
+            "updated_at": run["created_at"],
+        })
+        if status == "success" and covered_until > current_cursor:
+            task["cursor_at"] = covered_until
+        self._save_list(self._tasks_path, self._tasks)
+        return run
+
+    def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+        return list(reversed(self._load_jsonl(self._runs_path)))[: max(1, limit)]
+
+    # ------------------------------------------------------------------
+    # Daily tasks
+    # ------------------------------------------------------------------
+
+    def list_daily_tasks(self, date: str | None = None) -> list[dict[str, Any]]:
+        items = self._daily_tasks
+        if date:
+            items = [item for item in items if item.get("date") == date]
+        return sorted(
+            items,
+            key=lambda item: (
+                1 if item.get("status") == "completed" else 0,
+                item.get("date", ""),
+                item.get("created_at", ""),
+            ),
+        )
+
+    def create_daily_task(self, data: dict[str, Any]) -> dict[str, Any]:
+        title = str(data.get("title", "")).strip()
+        if not title:
+            raise ValueError("title is required")
+        task = {
+            "task_id": _id("todo"),
+            "title": title,
+            "date": str(data.get("date", "")) or datetime.now(UTC).date().isoformat(),
+            "due_time": "",
+            "notes": str(data.get("notes", "")).strip(),
+            "status": "completed" if data.get("status") == "completed" else "pending",
+            "completed_at": _now() if data.get("status") == "completed" else "",
+            "created_at": _now(),
+            "updated_at": _now(),
+        }
+        self._daily_tasks.append(task)
+        self._save_list(self._daily_path, self._daily_tasks)
+        return dict(task)
+
+    def update_daily_task(self, task_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        task = next((item for item in self._daily_tasks if item.get("task_id") == task_id), None)
+        if task is None:
+            raise ValueError("daily task not found")
+        candidate = dict(task)
+        for key in ("title", "date", "notes"):
+            if key in data:
+                candidate[key] = str(data[key]).strip()
+        if "due_time" in data:
+            candidate["due_time"] = ""
+        if "status" in data:
+            status = str(data["status"])
+            if status not in {"pending", "completed"}:
+                raise ValueError("status must be pending or completed")
+            candidate["status"] = status
+            candidate["completed_at"] = _now() if status == "completed" else ""
+        if not candidate.get("title"):
+            raise ValueError("title is required")
+        candidate["updated_at"] = _now()
+        task.clear()
+        task.update(candidate)
+        self._save_list(self._daily_path, self._daily_tasks)
+        return dict(task)
+
+    def delete_daily_task(self, task_id: str) -> bool:
+        before = len(self._daily_tasks)
+        self._daily_tasks = [item for item in self._daily_tasks if item.get("task_id") != task_id]
+        if len(self._daily_tasks) == before:
+            return False
+        self._save_list(self._daily_path, self._daily_tasks)
+        return True
+
+    # ------------------------------------------------------------------
+    # Reports and report schedules
+    # ------------------------------------------------------------------
+
+    def list_reports(self, report_type: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        reports = self._load_jsonl(self._reports_path)
+        if report_type:
+            reports = [item for item in reports if item.get("report_type") == report_type]
+        return list(reversed(reports))[: max(1, limit)]
+
+    def save_report(self, data: dict[str, Any]) -> dict[str, Any]:
+        report_type = str(data.get("report_type", "daily"))
+        if report_type not in {"daily", "weekly", "monthly"}:
+            raise ValueError("report_type must be daily, weekly, or monthly")
+        content = str(data.get("content", "")).strip()
+        if not content:
+            raise ValueError("content is required")
+        start, end = self.period_bounds(report_type, str(data.get("period_end", "")) or None)
+        report = {
+            "report_id": _id("report"),
+            "report_type": report_type,
+            "title": self._report_display_title(report_type),
+            "period_start": str(data.get("period_start", "")).strip() or start,
+            "period_end": str(data.get("period_end", "")).strip() or end,
+            "content": content,
+            "created_at": _now(),
+        }
+        self._append_jsonl(self._reports_path, report)
+        self._sediment_report(report)
+        return report
+
+    @staticmethod
+    def _report_display_title(report_type: str) -> str:
+        return {
+            "daily": "Daily research report",
+            "weekly": "Weekly research report",
+            "monthly": "Monthly research report",
+        }[report_type]
+
+    def _sediment_report(self, report: dict[str, Any]) -> None:
+        if self.memory_store is None:
+            return
+        try:
+            self.memory_store.sediment_report(report)
+        except Exception:
+            # Report display is the primary operation; sedimentation is best-effort.
+            pass
+
+    def delete_report(self, report_id: str) -> bool:
+        reports = self._load_jsonl(self._reports_path)
+        kept = [item for item in reports if item.get("report_id") != report_id]
+        if len(kept) == len(reports):
+            return False
+        self._write_jsonl(self._reports_path, kept)
+        return True
+
+    def list_report_schedules(self) -> list[dict[str, Any]]:
+        return sorted(self._report_schedules, key=lambda item: item.get("report_type", ""))
+
+    def configure_report_schedule(self, data: dict[str, Any]) -> dict[str, Any]:
+        report_type = str(data.get("report_type", "daily"))
+        if report_type not in {"daily", "weekly", "monthly"}:
+            raise ValueError("report_type must be daily, weekly, or monthly")
+        schedule = next(
+            (item for item in self._report_schedules if item.get("report_type") == report_type),
+            None,
+        )
+        if schedule is None:
+            schedule = {
+                "schedule_id": _id("report_schedule"),
+                "report_type": report_type,
+                "cron_job_id": "",
+                "created_at": _now(),
+            }
+            self._report_schedules.append(schedule)
+        schedule.update({
+            "schedule_time": str(data.get("schedule_time", schedule.get("schedule_time", "20:00"))),
+            "timezone": str(data.get("timezone", schedule.get("timezone", "UTC"))) or "UTC",
+            "weekday": max(0, min(6, int(data.get("weekday", schedule.get("weekday", 6))))),
+            "day_of_month": max(1, min(28, int(data.get("day_of_month", schedule.get("day_of_month", 1))))),
+            "period_end_policy": str(data.get(
+                "period_end_policy",
+                schedule.get("period_end_policy")
+                or self._default_report_period_end_policy(report_type),
+            )),
+            "enabled": bool(data.get("enabled", schedule.get("enabled", True))),
+            "updated_at": _now(),
+        })
+        self._sync_report_job(schedule)
+        self._save_list(self._report_schedules_path, self._report_schedules)
+        return dict(schedule)
+
+    def report_context(self, report_type: str, period_end: str | None = None) -> dict[str, Any]:
+        start, end = self.period_bounds(report_type, period_end)
+        daily = [
+            item for item in self._daily_tasks
+            if start <= str(item.get("date", "")) <= end
+        ]
+        runs = [
+            item for item in self._load_jsonl(self._runs_path)
+            if start <= str(item.get("created_at", ""))[:10] <= end
+        ]
+        conversations: list[dict[str, Any]] = []
+        if self.session_store is not None:
+            for session_key in self.session_store.list_sessions():
+                session = self.session_store.load(session_key)
+                if session is None:
+                    continue
+                updated = datetime.fromtimestamp(session.updated_at, UTC).date().isoformat()
+                if not (start <= updated <= end):
+                    continue
+                summary = str(session.metadata.get("session_summary", "")).strip()
+                if not summary:
+                    snippets = [
+                        message.content.strip()
+                        for message in session.messages
+                        if getattr(message, "content", "").strip()
+                        and str(getattr(message.role, "value", message.role)) in {"user", "assistant"}
+                    ]
+                    summary = "\n".join(snippets[-6:])[-4000:]
+                conversations.append({
+                    "session_key": session_key,
+                    "updated_at": updated,
+                    "summary": summary,
+                })
+        return {
+            "report_type": report_type,
+            "period_start": start,
+            "period_end": end,
+            "monitor_runs": runs,
+            "daily_tasks": daily,
+            "conversations": conversations,
+        }
+
+    @staticmethod
+    def period_bounds(report_type: str, period_end: str | None = None) -> tuple[str, str]:
+        end = (
+            datetime.fromisoformat(period_end).date()
+            if period_end
+            else datetime.now(UTC).date() - timedelta(days=1)
+        )
+        if report_type == "daily":
+            start = end
+        elif report_type == "weekly":
+            start = end - timedelta(days=6)
+        elif report_type == "monthly":
+            start = end.replace(day=1)
+        else:
+            raise ValueError("report_type must be daily, weekly, or monthly")
+        return start.isoformat(), end.isoformat()
+
+    # ------------------------------------------------------------------
+    # Cron prompts and persistence
+    # ------------------------------------------------------------------
+
+    def monitor_prompt(self, task: dict[str, Any]) -> str:
+        window_start = str(task.get("cursor_at") or task.get("start_at") or _now())
+        window_end = _now()
+        collection_rule = (
+            f"Ingest each qualifying article into the existing collection "
+            f"'{task['collection']}' (collection_id={task['collection_id']}) using paper_ingest."
+            if task.get("auto_ingest") and task.get("collection_id")
+            else "Ingest each qualifying article with no collection so it remains unclassified."
+            if task.get("auto_ingest")
+            else "Do not ingest articles automatically; only record qualifying candidates."
+        )
+        target_instruction = (
+            f"Targets: {json.dumps(task['target_urls'], ensure_ascii=False)}\n"
+            f"Use the normal web tools to inspect the targets and verify publication/update timestamps.\n"
+            if task.get("target_urls")
+            else
+            f"No fixed URL was supplied. Execute the recurring research task using the available Agent tools.\n"
+        )
+        return (
+            f"[Research Watcher scheduled monitor]\n"
+            f"Task ID: {task['task_id']}\nTitle: {task['title']}\n"
+            f"{target_instruction}"
+            f"Coverage window: publication/update time must be after {window_start} and at or before "
+            f"{window_end}. This window includes downtime since the last successful run.\n"
+            f"Qualification prompt: {task['prompt']}\n"
+            f"{collection_rule} Never create or guess a collection. paper_ingest performs a final "
+            f"library duplicate check, so report duplicate outcomes rather than inserting them again. "
+            f"Finally call watcher_monitor_record_run with this task ID, a success/partial/failed status, "
+            f"window_end='{window_end}', a concise factual summary, and every matched item including "
+            f"title, url, and ingest result. Only a success advances the coverage cursor; use partial "
+            f"or failed if any target or part of the window was not verified."
+        )
+
+    def report_prompt(self, schedule: dict[str, Any]) -> str:
+        report_type = schedule["report_type"]
+        timezone = str(schedule.get("timezone", "UTC")) or "UTC"
+        period_end_policy = str(
+            schedule.get("period_end_policy")
+            or self._default_report_period_end_policy(report_type)
+        )
+        period_instruction = ""
+        if period_end_policy == "previous_day":
+            period_instruction = (
+                "调用 watcher_report_context 时必须传入 period_end，取运行当天的前一天"
+                f"（按该计划的 timezone='{timezone}' 计算），用于总结刚刚结束的完整周期。"
+            )
+        report_guides = {
+            "daily": (
+                "日报要短，偏执行，重点回答：今天有什么真实进展，明天最该做什么。"
+                "推荐结构：# 科研日报 — YYYY-MM-DD；今日概览；研究进展；新发现；"
+                "卡点与不确定性；明日建议。明日建议最多 3 条，必须具体可执行。"
+            ),
+            "weekly": (
+                "周报要中等篇幅，偏复盘，重点回答：本周哪些方向有推进，哪些值得继续投入。"
+                "推荐结构：# 科研周报 — YYYY-MM-DD 至 YYYY-MM-DD；本周概览；主题/项目进展；"
+                "重要发现与阅读队列；卡点与风险；下周计划。可以按项目或主题分组，但只能使用"
+                "上下文中真实出现的项目名或主题。"
+            ),
+            "monthly": (
+                "月报可以更完整，偏战略，重点回答：研究方向、项目优先级和沉淀是否需要调整。"
+                "推荐结构：# 科研月报 — YYYY-MM；本月概览；方向进展；关键积累；"
+                "重要发现与决策记录；风险与卡点；下月重点。需要突出连续性、取舍和可沉淀成果。"
+            ),
+        }
+        return (
+            f"[Research Watcher scheduled report]\n"
+            f"请生成 {report_type} 科研报告。你是在写给研究者看的工作复盘，不是系统审计日志。"
+            f"报告必须使用中文，标题、正文、小节标题、总结、行动项都必须是中文，不要输出英文报告。"
+            f"首先调用 watcher_report_context，参数 report_type='{report_type}'。{period_instruction}"
+            f"报告只能基于 watcher_report_context 返回的 monitor_runs、daily_tasks 和 conversations 写作。"
+            f"调用 watcher_report_save 时必须传入 watcher_report_context 返回的 period_start 和 period_end，"
+            f"不要自行改写保存日期。"
+            f"不要调用 watcher_list_sources，不要把默认 watcher_fetch 数据源描述为用户配置的监控器，"
+            f"也不要因为存在默认数据源就推断有待拉取论文。不要编造项目名、论文、实验、入库状态或"
+            f"用户意图；例如只有上下文明确出现时，才可以写某个项目名。不要输出“数据源概览”“待审核条目”"
+            f"“事实 vs 推断”等审计式标题或表格，不要写“今日未执行 watcher_fetch”这类内部状态，"
+            f"也不要建议“配置自动日报/周报/月报”，因为报告已由自动计划生成。"
+            f"若本周期没有监控运行、任务或会话记录，只生成极短报告：标题、一句“本周期暂无可总结记录”，"
+            f"以及 1-2 条下一周期建议；不要凑空章节。若有内容，围绕研究意义组织，保留必要的不确定性，"
+            f"但不确定性应写成自然语言的“卡点与不确定性”，不要做事实/推断对照表。"
+            f"{report_guides.get(report_type, report_guides['daily'])}"
+            f"最后调用 watcher_report_save，保存完整的中文 Markdown 报告。"
+        )
+
+    @staticmethod
+    def monitor_cron_prompt(task: dict[str, Any]) -> str:
+        """Stable Cron message; the live cursor is loaded only when the job fires."""
+        return (
+            f"[Research Watcher scheduled monitor]\nTask ID: {task['task_id']}\n"
+            f"First call watcher_monitor_prepare_run with this task ID. Follow the returned "
+            f"live coverage window and instructions exactly, then record the outcome as instructed. "
+            f"Do not reuse a coverage window from conversation history."
+        )
+
+    def _create_monitor_job(self, task: dict[str, Any]) -> str:
+        if self.cron_manager is None:
+            return ""
+        job = self.cron_manager.add_job(
+            chat_id=f"watcher-{task['task_id']}",
+            channel="webui",
+            text=self.monitor_cron_prompt(task),
+            interval_seconds=86400 if task["schedule_kind"] == "daily" else 604800,
+            enabled=task["enabled"],
+            schedule_kind=task["schedule_kind"],
+            schedule_time=task["schedule_time"],
+            timezone=task["timezone"],
+            weekday=task["weekday"],
+            metadata=watcher_background_metadata(watcher_task_id=task["task_id"]),
+        )
+        return job.job_id
+
+    def _sync_monitor_job(self, task: dict[str, Any], *, preserve_next_run: bool = False) -> None:
+        if self.cron_manager is None:
+            return
+        job_id = task.get("cron_job_id", "")
+        if not job_id or self.cron_manager.get_job(job_id) is None:
+            task["cron_job_id"] = self._create_monitor_job(task)
+            return
+        self.cron_manager.update_job(
+            job_id,
+            text=self.monitor_cron_prompt(task),
+            enabled=task["enabled"],
+            schedule_kind=task["schedule_kind"],
+            schedule_time=task["schedule_time"],
+            timezone=task["timezone"],
+            weekday=task["weekday"],
+            metadata=watcher_background_metadata(watcher_task_id=task["task_id"]),
+            recalculate_next_run=not preserve_next_run,
+        )
+
+    def _sync_report_job(self, schedule: dict[str, Any], *, preserve_next_run: bool = False) -> None:
+        if self.cron_manager is None:
+            return
+        report_type = schedule["report_type"]
+        job_id = schedule.get("cron_job_id", "")
+        kwargs = {
+            "text": self.report_prompt(schedule),
+            "enabled": schedule["enabled"],
+            "schedule_kind": report_type,
+            "schedule_time": schedule["schedule_time"],
+            "timezone": schedule["timezone"],
+            "weekday": schedule["weekday"],
+            "day_of_month": schedule["day_of_month"],
+            "metadata": watcher_background_metadata(watcher_report_type=report_type),
+        }
+        if job_id and self.cron_manager.get_job(job_id) is not None:
+            self.cron_manager.update_job(
+                job_id,
+                recalculate_next_run=not preserve_next_run,
+                **kwargs,
+            )
+            return
+        job = self.cron_manager.add_job(
+            chat_id=f"watcher-report-{report_type}",
+            channel="webui",
+            interval_seconds=86400,
+            **kwargs,
+        )
+        schedule["cron_job_id"] = job.job_id
+
+    def _restore_runtime_bindings(self) -> None:
+        """Repair missing Cron bindings after restart or manual file recovery."""
+        if self.cron_manager is None:
+            return
+        changed_tasks = False
+        for task in self._tasks:
+            previous = task.get("cron_job_id", "")
+            self._sync_monitor_job(task, preserve_next_run=True)
+            changed_tasks = changed_tasks or previous != task.get("cron_job_id", "")
+        changed_reports = False
+        for schedule in self._report_schedules:
+            previous = schedule.get("cron_job_id", "")
+            self._sync_report_job(schedule, preserve_next_run=True)
+            changed_reports = changed_reports or previous != schedule.get("cron_job_id", "")
+        if changed_tasks:
+            self._save_list(self._tasks_path, self._tasks)
+        if changed_reports:
+            self._save_list(self._report_schedules_path, self._report_schedules)
+
+    def _ensure_default_report_schedules(self) -> bool:
+        changed = False
+        defaults = {
+            "daily": {
+                "schedule_time": "00:10",
+                "timezone": "UTC",
+                "weekday": 6,
+                "day_of_month": 1,
+                "period_end_policy": "previous_day",
+            },
+            "weekly": {
+                "schedule_time": "00:10",
+                "timezone": "UTC",
+                "weekday": 0,
+                "day_of_month": 1,
+                "period_end_policy": "previous_day",
+            },
+            "monthly": {
+                "schedule_time": "00:10",
+                "timezone": "UTC",
+                "weekday": 6,
+                "day_of_month": 1,
+                "period_end_policy": "previous_day",
+            },
+        }
+        existing = {item.get("report_type"): item for item in self._report_schedules}
+        for report_type, values in defaults.items():
+            if report_type in existing:
+                continue
+            self._report_schedules.append({
+                "schedule_id": _id("report_schedule"),
+                "report_type": report_type,
+                "cron_job_id": "",
+                "enabled": True,
+                "created_at": _now(),
+                "updated_at": _now(),
+                **values,
+            })
+            changed = True
+        return changed
+
+    @staticmethod
+    def _default_report_period_end_policy(report_type: str) -> str:
+        if report_type in {"daily", "weekly", "monthly"}:
+            return "previous_day"
+        return ""
+
+    def _normalise_report_schedules(self) -> bool:
+        """Migrate old default schedules so reports summarize completed periods."""
+        changed = False
+        for schedule in self._report_schedules:
+            schedule_changed = False
+            report_type = str(schedule.get("report_type", ""))
+            if report_type not in {"daily", "weekly", "monthly"}:
+                continue
+            if not schedule.get("period_end_policy"):
+                schedule["period_end_policy"] = self._default_report_period_end_policy(report_type)
+                schedule_changed = True
+            if report_type == "daily" and schedule.get("schedule_time") == "23:55":
+                schedule["schedule_time"] = "00:10"
+                schedule_changed = True
+            if (
+                report_type == "weekly"
+                and schedule.get("schedule_time") == "23:55"
+                and int(schedule.get("weekday", 6)) == 6
+            ):
+                schedule["schedule_time"] = "00:10"
+                schedule["weekday"] = 0
+                schedule_changed = True
+            if schedule_changed:
+                schedule["updated_at"] = _now()
+                changed = True
+        return changed
+
+    def _resolve_collection(self, value: str) -> dict[str, Any]:
+        if not value:
+            return {}
+        if self.paper_store is None:
+            raise ValueError("paper collection not found")
+        node = self.paper_store.get_collection(value) or self.paper_store.find_collection(value)
+        if node is None:
+            raise ValueError("paper collection not found")
+        return self.paper_store.collection_dict(node.collection_id)
+
+    def _normalise_loaded_tasks(self) -> bool:
+        """Migrate pre-cursor tasks without losing their historical coverage."""
+        changed = False
+        for task in self._tasks:
+            if not task.get("start_at"):
+                created = task.get("created_at")
+                task["start_at"] = self._normalise_timestamp(
+                    created,
+                    timezone=str(task.get("timezone", "UTC")),
+                    default=datetime.now(UTC) - timedelta(hours=int(task.get("lookback_hours", 24))),
+                )
+                changed = True
+            if not task.get("cursor_at"):
+                cursor_source = (
+                    task.get("last_run_at")
+                    if task.get("last_status") == "success"
+                    else task["start_at"]
+                )
+                task["cursor_at"] = self._normalise_timestamp(
+                    cursor_source,
+                    timezone=str(task.get("timezone", "UTC")),
+                )
+                changed = True
+        return changed
+
+    @staticmethod
+    def _normalise_timestamp(
+        value: Any,
+        *,
+        timezone: str,
+        default: datetime | None = None,
+    ) -> str:
+        if value in (None, ""):
+            parsed = default or datetime.now(UTC)
+        else:
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("start_at/window_end must be an ISO date-time") from exc
+        if parsed.tzinfo is None:
+            try:
+                parsed = parsed.replace(tzinfo=ZoneInfo(timezone))
+            except ZoneInfoNotFoundError as exc:
+                raise ValueError(f"unknown timezone: {timezone}") from exc
+        return parsed.astimezone(UTC).isoformat()
+
+    @staticmethod
+    def _schedule_kind(value: Any) -> str:
+        kind = str(value)
+        if kind not in {"daily", "weekly"}:
+            raise ValueError("schedule_kind must be daily or weekly")
+        return kind
+
+    @staticmethod
+    def _load_list(path: Path) -> list[dict[str, Any]]:
+        if not path.exists():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    @staticmethod
+    def _save_list(path: Path, data: list[dict[str, Any]]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+        if not path.exists():
+            return []
+        rows: list[dict[str, Any]] = []
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
+        except (OSError, json.JSONDecodeError):
+            return rows
+        return rows
+
+    @staticmethod
+    def _append_jsonl(path: Path, data: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
