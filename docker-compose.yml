@@ -1,4 +1,4 @@
-# ggbot local development compose file
+# GGBot local development compose file
 # Start: docker-compose up -d
 
 version: "3.8"

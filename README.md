@@ -1,9 +1,10 @@
-# ggbot
+# GGBot
 
-ggbot is a local-first research agent runtime with a WebUI. It is built for
+GGBot is a local-first research agent runtime with a WebUI. It is built for
 paper-library work, local RAG, research monitoring, and longer Deep Research
 workflows.
 
+The package and command name are lowercase `ggbot`; the project name is GGBot.
 The current user-facing entry point is the WebUI:
 
 ```bash
@@ -14,18 +15,18 @@ Open `http://127.0.0.1:8080`.
 
 ## Screenshots
 
-![ggbot WebUI walkthrough](docs/images/webui-demo.gif)
+![GGBot WebUI walkthrough](docs/images/webui-demo.gif)
 
 <details>
 <summary>Static screenshots</summary>
 
-![ggbot chat workbench](docs/images/webui-chat.png)
+![GGBot chat workbench](docs/images/webui-chat.png)
 
-![ggbot paper library](docs/images/webui-papers.png)
+![GGBot paper library](docs/images/webui-papers.png)
 
-![ggbot research watcher](docs/images/webui-watcher.png)
+![GGBot research watcher](docs/images/webui-watcher.png)
 
-![ggbot Deep Research workflows](docs/images/webui-workflows.png)
+![GGBot Deep Research workflows](docs/images/webui-workflows.png)
 
 </details>
 
@@ -107,7 +108,7 @@ including OpenAI-compatible `/v1/chat/completions`.
 
 ## Workspace
 
-By default, ggbot stores local state under:
+By default, GGBot stores local state under:
 
 ```text
 ~/.ggbot/workspace
@@ -123,7 +124,7 @@ The important runtime data lives under `research/`:
 
 ## Runtime Shape
 
-ggbot keeps research features inside the same local agent runtime:
+GGBot keeps research features inside the same local agent runtime:
 
 ```text
 WebUI / HTTP API

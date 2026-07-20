@@ -1,4 +1,4 @@
-# ggbot Docker image
+# GGBot Docker image
 # Build: docker build -t ggbot .
 # Run:   docker run -p 8080:8080 -v ~/.ggbot:/home/ggbot/.ggbot ggbot
 
