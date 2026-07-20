@@ -17,19 +17,6 @@ Open `http://127.0.0.1:8080`.
 
 ![GGBot WebUI walkthrough](docs/images/webui-demo.gif)
 
-<details>
-<summary>Static screenshots</summary>
-
-![GGBot chat workbench](docs/images/webui-chat.png)
-
-![GGBot paper library](docs/images/webui-papers.png)
-
-![GGBot research watcher](docs/images/webui-watcher.png)
-
-![GGBot Deep Research workflows](docs/images/webui-workflows.png)
-
-</details>
-
 ## What Works
 
 - **Chat workbench**: streamed responses, sessions, file uploads, goals, skills,
