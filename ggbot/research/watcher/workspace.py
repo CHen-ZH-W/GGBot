@@ -624,13 +624,21 @@ class WatcherWorkspace:
         )
         return job.job_id
 
-    def _sync_monitor_job(self, task: dict[str, Any], *, preserve_next_run: bool = False) -> None:
+    def _sync_monitor_job(
+        self,
+        task: dict[str, Any],
+        *,
+        preserve_next_run: bool = False,
+        catch_up_missed: bool = False,
+        catch_up_after: str = "",
+    ) -> None:
         if self.cron_manager is None:
             return
         job_id = task.get("cron_job_id", "")
         if not job_id or self.cron_manager.get_job(job_id) is None:
             task["cron_job_id"] = self._create_monitor_job(task)
             return
+        previous_last_run = float(getattr(self.cron_manager.get_job(job_id), "last_run", 0.0) or 0.0)
         self.cron_manager.update_job(
             job_id,
             text=self.monitor_cron_prompt(task),
@@ -642,8 +650,17 @@ class WatcherWorkspace:
             metadata=watcher_background_metadata(watcher_task_id=task["task_id"]),
             recalculate_next_run=not preserve_next_run,
         )
+        if catch_up_missed:
+            self._catch_up_missed_job(job_id, previous_last_run, catch_up_after)
 
-    def _sync_report_job(self, schedule: dict[str, Any], *, preserve_next_run: bool = False) -> None:
+    def _sync_report_job(
+        self,
+        schedule: dict[str, Any],
+        *,
+        preserve_next_run: bool = False,
+        catch_up_missed: bool = False,
+        catch_up_after: str = "",
+    ) -> None:
         if self.cron_manager is None:
             return
         report_type = schedule["report_type"]
@@ -659,11 +676,14 @@ class WatcherWorkspace:
             "metadata": watcher_background_metadata(watcher_report_type=report_type),
         }
         if job_id and self.cron_manager.get_job(job_id) is not None:
+            previous_last_run = float(getattr(self.cron_manager.get_job(job_id), "last_run", 0.0) or 0.0)
             self.cron_manager.update_job(
                 job_id,
                 recalculate_next_run=not preserve_next_run,
                 **kwargs,
             )
+            if catch_up_missed:
+                self._catch_up_missed_job(job_id, previous_last_run, catch_up_after)
             return
         job = self.cron_manager.add_job(
             chat_id=f"watcher-report-{report_type}",
@@ -673,6 +693,41 @@ class WatcherWorkspace:
         )
         schedule["cron_job_id"] = job.job_id
 
+    def _catch_up_missed_job(
+        self,
+        job_id: str,
+        previous_last_run: float,
+        catch_up_after: str = "",
+    ) -> None:
+        if self.cron_manager is None:
+            return
+        job = self.cron_manager.get_job(job_id)
+        if job is None or not job.enabled:
+            return
+        missed_at = job.previous_scheduled_run()
+        if not missed_at or missed_at <= previous_last_run:
+            return
+        created_at = self._timestamp_seconds(catch_up_after)
+        if created_at and missed_at < created_at:
+            return
+        if job.next_run <= missed_at:
+            return
+        job.next_run = missed_at
+        self.cron_manager._save()
+
+    @staticmethod
+    def _timestamp_seconds(value: Any) -> float:
+        text = str(value or "").strip()
+        if not text:
+            return 0.0
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return 0.0
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+
     def _restore_runtime_bindings(self) -> None:
         """Repair missing Cron bindings after restart or manual file recovery."""
         if self.cron_manager is None:
@@ -680,12 +735,22 @@ class WatcherWorkspace:
         changed_tasks = False
         for task in self._tasks:
             previous = task.get("cron_job_id", "")
-            self._sync_monitor_job(task, preserve_next_run=True)
+            self._sync_monitor_job(
+                task,
+                preserve_next_run=True,
+                catch_up_missed=True,
+                catch_up_after=str(task.get("created_at", "")),
+            )
             changed_tasks = changed_tasks or previous != task.get("cron_job_id", "")
         changed_reports = False
         for schedule in self._report_schedules:
             previous = schedule.get("cron_job_id", "")
-            self._sync_report_job(schedule, preserve_next_run=True)
+            self._sync_report_job(
+                schedule,
+                preserve_next_run=True,
+                catch_up_missed=True,
+                catch_up_after=str(schedule.get("created_at", "")),
+            )
             changed_reports = changed_reports or previous != schedule.get("cron_job_id", "")
         if changed_tasks:
             self._save_list(self._tasks_path, self._tasks)
@@ -834,7 +899,11 @@ class WatcherWorkspace:
             if schedule_changed:
                 schedule["updated_at"] = _now()
                 if recalculate_next_run:
-                    self._sync_report_job(schedule)
+                    self._sync_report_job(
+                        schedule,
+                        catch_up_missed=True,
+                        catch_up_after=str(schedule.get("created_at", "")),
+                    )
                 changed = True
         return changed
 
@@ -888,7 +957,11 @@ class WatcherWorkspace:
                 )
                 changed = True
             if recalculate_next_run:
-                self._sync_monitor_job(task)
+                self._sync_monitor_job(
+                    task,
+                    catch_up_missed=True,
+                    catch_up_after=str(task.get("created_at", "")),
+                )
         return changed
 
     @staticmethod

@@ -401,9 +401,52 @@ def test_legacy_utc_watcher_defaults_migrate_to_local_timezone(tmp_path: Path):
     assert migrated_monitor["timezone"] == "local"
     assert migrated_monitor["timezone_source"] == "default"
     assert cron.get_job(monitor_job.job_id).timezone == "local"
+    assert cron.get_job(monitor_job.job_id).next_run <= time.time()
     assert migrated_daily["timezone"] == "local"
     assert migrated_daily["timezone_source"] == "default"
     assert cron.get_job(report_job.job_id).timezone == "local"
+    assert cron.get_job(report_job.job_id).next_run <= time.time()
+
+
+def test_startup_restores_missed_local_report_that_was_pushed_future(tmp_path: Path):
+    cron = CronManager(tmp_path)
+    report_job = cron.add_job(
+        "watcher-report-daily",
+        "webui",
+        "Report",
+        86400,
+        schedule_kind="daily",
+        schedule_time="00:10",
+        timezone="local",
+    )
+    report_job.next_run = time.time() + 24 * 3600
+    cron._save()
+
+    watcher_dir = tmp_path / "research" / "watcher"
+    watcher_dir.mkdir(parents=True)
+    (watcher_dir / "report_schedules.json").write_text(
+        json.dumps([
+            {
+                "schedule_id": "report_schedule_damaged",
+                "report_type": "daily",
+                "cron_job_id": report_job.job_id,
+                "enabled": True,
+                "schedule_time": "00:10",
+                "timezone": "local",
+                "timezone_source": "default",
+                "weekday": 6,
+                "day_of_month": 1,
+                "period_end_policy": "previous_day",
+                "created_at": "2026-07-01T00:00:00+00:00",
+                "updated_at": "2026-07-01T00:00:00+00:00",
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    WatcherWorkspace(tmp_path, cron_manager=cron)
+
+    assert cron.get_job(report_job.job_id).next_run <= time.time()
 
 
 def test_report_context_defaults_to_last_complete_period(tmp_path: Path):

@@ -61,6 +61,12 @@ class TestCronJob:
         assert job.timezone == "local"
         assert job.next_run > time.time()
 
+    def test_previous_fixed_schedule_occurrence(self):
+        # 2026-07-21 02:00 UTC; previous daily 00:10 UTC should be same day.
+        now = 1784599200.0
+        job = CronJob(schedule_kind="daily", schedule_time="00:10", timezone="UTC")
+        assert job.previous_scheduled_run(now) == 1784592600.0
+
 
 class TestCronManager:
     def test_add_job(self, cron_mgr: CronManager):

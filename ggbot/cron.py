@@ -36,6 +36,16 @@ def _resolve_timezone(value: str) -> tzinfo:
         return ZoneInfo("UTC")
 
 
+def _parse_schedule_time(value: str) -> tuple[int, int]:
+    try:
+        hour, minute = (int(part) for part in str(value).split(":", 1))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError
+        return hour, minute
+    except (TypeError, ValueError):
+        return 9, 0
+
+
 class CronJob:
     """A single cron job."""
 
@@ -127,12 +137,7 @@ class CronJob:
             return now + self.interval_seconds
         tz = _resolve_timezone(self.timezone)
         current = datetime.fromtimestamp(now, tz)
-        try:
-            hour, minute = (int(part) for part in self.schedule_time.split(":", 1))
-            if not (0 <= hour <= 23 and 0 <= minute <= 59):
-                raise ValueError
-        except (TypeError, ValueError):
-            hour, minute = 9, 0
+        hour, minute = _parse_schedule_time(self.schedule_time)
 
         candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if self.schedule_kind == "daily":
@@ -155,6 +160,36 @@ class CronJob:
                     candidate = candidate.replace(month=candidate.month + 1)
             return candidate.timestamp()
         return now + self.interval_seconds
+
+    def previous_scheduled_run(self, now: float | None = None) -> float:
+        """Return the most recent fixed-calendar occurrence at or before now."""
+        now = now or time.time()
+        if self.schedule_kind == "interval":
+            return 0.0
+        tz = _resolve_timezone(self.timezone)
+        current = datetime.fromtimestamp(now, tz)
+        hour, minute = _parse_schedule_time(self.schedule_time)
+        candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if self.schedule_kind == "daily":
+            if candidate > current:
+                candidate -= timedelta(days=1)
+            return candidate.timestamp()
+        if self.schedule_kind == "weekly":
+            days = (current.weekday() - max(0, min(6, self.weekday))) % 7
+            candidate -= timedelta(days=days)
+            if candidate > current:
+                candidate -= timedelta(days=7)
+            return candidate.timestamp()
+        if self.schedule_kind == "monthly":
+            day = max(1, min(28, self.day_of_month))
+            candidate = candidate.replace(day=day)
+            if candidate > current:
+                if candidate.month == 1:
+                    candidate = candidate.replace(year=candidate.year - 1, month=12, day=day)
+                else:
+                    candidate = candidate.replace(month=candidate.month - 1, day=day)
+            return candidate.timestamp()
+        return 0.0
 
 
 class CronManager:
