@@ -93,7 +93,7 @@ def register_research_runtime(gateway: Any, config: Any) -> None:
     _register_paper_tools(gateway, workspace, config)
 
     # 5. Register watcher tools (sources, dedup, scorer, digest)
-    _register_watcher(gateway, workspace, profile)
+    _register_watcher(gateway, workspace, profile, config)
 
     # 6. Register workflow tools and stores
     _register_workflows(gateway, workspace)
@@ -172,7 +172,7 @@ def _register_paper_tools(gateway: Any, workspace: Path, config: Any) -> None:
         logger.exception("Failed to register paper tools")
 
 
-def _register_watcher(gateway: Any, workspace: Path, profile: Any) -> None:
+def _register_watcher(gateway: Any, workspace: Path, profile: Any, config: Any) -> None:
     """Create watcher components and register watcher tools."""
     try:
         from ggbot.research.watcher.sources import create_default_sources
@@ -190,12 +190,14 @@ def _register_watcher(gateway: Any, workspace: Path, profile: Any) -> None:
         scorer = RelevanceScorer(profile)
         digest_gen = DigestGenerator(workspace)
         watcher_store = WatcherStore(workspace, paper_store=getattr(gateway, "_paper_store", None))
+        research = getattr(config, "research", None)
         watcher_workspace = WatcherWorkspace(
             workspace,
             cron_manager=getattr(gateway, "cron_manager", None),
             paper_store=getattr(gateway, "_paper_store", None),
             session_store=getattr(gateway.agent_loop.session_manager, "store", None),
             memory_store=getattr(gateway, "_research_memory_store", None),
+            default_timezone=getattr(research, "timezone", "local"),
         )
 
         # Cache on gateway for API access

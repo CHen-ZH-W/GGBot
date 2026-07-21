@@ -152,6 +152,7 @@ class ResearchConfig(BaseModel):
     enabled: bool = True
     profile_path: str | None = Field(default=None, alias="profilePath")
     papers_path: str | None = Field(default=None, alias="papersPath")
+    timezone: str = Field(default="local", alias="timezone")
     watcher_interval_hours: int = Field(default=24, alias="watcherIntervalHours")
     max_watcher_items: int = Field(default=50, alias="maxWatcherItems")
     retrieval_mode: str = Field(default="hybrid", alias="retrievalMode")

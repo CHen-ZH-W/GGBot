@@ -17,7 +17,15 @@ let paperCollections = [];
 let currentPaperCollectionId = '';
 let renamingPaperCollectionId = '';
 let paperCollectionClickTimer = null;
-let watcherDashboard = { monitor_tasks: [], daily_tasks: [], reports: [], report_schedules: [], runs: [] };
+let watcherDashboard = {
+  date: '',
+  timezone: 'UTC',
+  monitor_tasks: [],
+  daily_tasks: [],
+  reports: [],
+  report_schedules: [],
+  runs: [],
+};
 let workflowDashboard = { templates: [], runs: [] };
 let activeWorkflowTemplateId = '';
 const expandedPaperCollectionIds = new Set();
@@ -1670,26 +1678,23 @@ async function deletePaper(paperId) {
 }
 
 // ── Research Watcher ─────────────────────────────────────────
-function watcherToday() {
-  const now = new Date();
-  const offset = now.getTimezoneOffset();
-  return new Date(now.getTime() - offset * 60000).toISOString().slice(0, 10);
-}
-
 function formatWatcherDateTime(value, timezone) {
   if (!value) return 'not set';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
+  const options = {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  };
+  if (timezone && !['local', 'system'].includes(String(timezone).toLowerCase())) {
+    options.timeZone = timezone;
+  }
   try {
-    return new Intl.DateTimeFormat(undefined, {
-      timeZone: timezone || undefined,
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).format(date);
+    return new Intl.DateTimeFormat(undefined, options).format(date);
   } catch {
     return new Intl.DateTimeFormat(undefined, {
       year: 'numeric',
@@ -1732,7 +1737,7 @@ async function loadWatcherDashboard() {
 }
 
 function watcherDashboardUrl() {
-  return '/api/research/watcher/dashboard?date=' + encodeURIComponent(watcherToday());
+  return '/api/research/watcher/dashboard';
 }
 
 async function syncWatcherDashboardIfChanged() {
@@ -1779,11 +1784,14 @@ function renderMonitorCards() {
       ? 'Auto-ingest → ' + escapeHtml(task.collection || 'Unclassified')
       : 'Review candidates only';
     const coverageStart = formatWatcherDateTime(task.cursor_at || task.start_at || '', task.timezone);
+    const nextRun = task.next_run_at ? formatWatcherDateTime(task.next_run_at, task.timezone) : '';
     return '<article class="watcher-card' + (task.enabled ? '' : ' disabled') + '" data-monitor-id="' + escapeHtml(task.task_id) + '">' +
       '<div class="watcher-card-header"><h3>' + escapeHtml(task.title) + '</h3>' +
       '<span class="watcher-card-state ' + state + '">' + state + '</span></div>' +
       '<div class="watcher-card-meta">' + escapeHtml(schedule) + ' at ' + escapeHtml(task.schedule_time) +
-      ' · ' + escapeHtml(task.timezone) + '<br>Coverage since ' + escapeHtml(coverageStart) +
+      ' · ' + escapeHtml(task.timezone) +
+      (nextRun ? '<br>Next run ' + escapeHtml(nextRun) : '') +
+      '<br>Coverage since ' + escapeHtml(coverageStart) +
       '<br>' + collection + '<br>' + (task.target_urls || []).map(escapeHtml).join('<br>') + '</div>' +
       '<div class="watcher-card-prompt">' + escapeHtml(task.prompt) + '</div>' +
       (task.last_summary ? '<div class="watcher-card-summary">' + escapeHtml(task.last_summary) + '</div>' : '') +
@@ -1844,7 +1852,6 @@ async function submitDailyTask(event) {
       method: 'POST',
       body: {
         title: dom.dailyTaskTitle.value.trim(),
-        date: watcherToday(),
       },
     });
     dom.dailyTaskTitle.value = '';
@@ -1880,7 +1887,11 @@ function renderWatcherReports() {
   const schedules = (watcherDashboard.report_schedules || []).filter(item => item.enabled);
   if (dom.reportScheduleSummary) {
     dom.reportScheduleSummary.textContent = schedules.length
-      ? 'Automatic: ' + schedules.map(item => item.report_type + ' ' + item.schedule_time + ' ' + item.timezone).join(' · ')
+      ? 'Automatic: ' + schedules.map(item => {
+        const nextRun = item.next_run_at ? formatWatcherDateTime(item.next_run_at, item.timezone) : '';
+        const label = item.report_type + ' ' + item.schedule_time + ' ' + item.timezone;
+        return nextRun ? label + ' (next ' + nextRun + ')' : label;
+      }).join(' · ')
       : 'No automatic report schedule';
   }
   if (!reports.length) {

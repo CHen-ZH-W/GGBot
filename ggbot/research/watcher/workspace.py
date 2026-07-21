@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+DEFAULT_WATCHER_TIMEZONE = "local"
 
 
 def _now() -> str:
@@ -43,12 +45,14 @@ class WatcherWorkspace:
         paper_store: Any = None,
         session_store: Any = None,
         memory_store: Any = None,
+        default_timezone: str = DEFAULT_WATCHER_TIMEZONE,
     ) -> None:
         self.workspace = workspace
         self.cron_manager = cron_manager
         self.paper_store = paper_store
         self.session_store = session_store
         self.memory_store = memory_store
+        self.default_timezone = self._coerce_timezone(default_timezone)
         self._dir = workspace / "research" / "watcher"
         self._dir.mkdir(parents=True, exist_ok=True)
         self._tasks_path = self._dir / "monitor_tasks.json"
@@ -72,7 +76,14 @@ class WatcherWorkspace:
     # ------------------------------------------------------------------
 
     def list_monitor_tasks(self) -> list[dict[str, Any]]:
-        return sorted(self._tasks, key=lambda item: item.get("created_at", ""), reverse=True)
+        return [
+            self._with_cron_state(dict(item))
+            for item in sorted(
+                self._tasks,
+                key=lambda item: item.get("created_at", ""),
+                reverse=True,
+            )
+        ]
 
     def get_monitor_task(self, task_id: str) -> dict[str, Any] | None:
         return next((item for item in self._tasks if item.get("task_id") == task_id), None)
@@ -88,7 +99,8 @@ class WatcherWorkspace:
 
         auto_ingest = bool(data.get("auto_ingest", False))
         lookback_hours = max(1, int(data.get("lookback_hours", 24)))
-        timezone = str(data.get("timezone", "UTC")) or "UTC"
+        explicit_timezone = str(data.get("timezone", "")).strip()
+        timezone = self._coerce_timezone(explicit_timezone or self.default_timezone)
         default_start = datetime.now(UTC) - timedelta(hours=lookback_hours)
         start_at = self._normalise_timestamp(
             data.get("start_at"),
@@ -109,6 +121,7 @@ class WatcherWorkspace:
             "schedule_kind": self._schedule_kind(data.get("schedule_kind", "daily")),
             "schedule_time": str(data.get("schedule_time", "09:00")),
             "timezone": timezone,
+            "timezone_source": "user" if explicit_timezone else "default",
             "weekday": max(0, min(6, int(data.get("weekday", 0)))),
             "enabled": bool(data.get("enabled", True)),
             "auto_ingest": auto_ingest,
@@ -135,6 +148,9 @@ class WatcherWorkspace:
         for key in ("title", "prompt", "schedule_time", "timezone"):
             if key in data:
                 candidate[key] = str(data[key]).strip()
+        if "timezone" in data:
+            candidate["timezone"] = self._coerce_timezone(candidate.get("timezone", ""))
+            candidate["timezone_source"] = "user"
         if "target_urls" in data:
             targets = [str(item).strip() for item in data["target_urls"] if str(item).strip()]
             candidate["target_urls"] = targets
@@ -146,7 +162,7 @@ class WatcherWorkspace:
         if "start_at" in data:
             start_at = self._normalise_timestamp(
                 data["start_at"],
-                timezone=str(candidate.get("timezone", "UTC")),
+                timezone=str(candidate.get("timezone", self.default_timezone)),
             )
             candidate["start_at"] = start_at
             if not candidate.get("last_run_at"):
@@ -254,7 +270,7 @@ class WatcherWorkspace:
         task = {
             "task_id": _id("todo"),
             "title": title,
-            "date": str(data.get("date", "")) or datetime.now(UTC).date().isoformat(),
+            "date": str(data.get("date", "")) or self.today(),
             "due_time": "",
             "notes": str(data.get("notes", "")).strip(),
             "status": "completed" if data.get("status") == "completed" else "pending",
@@ -355,7 +371,13 @@ class WatcherWorkspace:
         return True
 
     def list_report_schedules(self) -> list[dict[str, Any]]:
-        return sorted(self._report_schedules, key=lambda item: item.get("report_type", ""))
+        return [
+            self._with_cron_state(dict(item))
+            for item in sorted(
+                self._report_schedules,
+                key=lambda item: item.get("report_type", ""),
+            )
+        ]
 
     def configure_report_schedule(self, data: dict[str, Any]) -> dict[str, Any]:
         report_type = str(data.get("report_type", "daily"))
@@ -375,7 +397,12 @@ class WatcherWorkspace:
             self._report_schedules.append(schedule)
         schedule.update({
             "schedule_time": str(data.get("schedule_time", schedule.get("schedule_time", "20:00"))),
-            "timezone": str(data.get("timezone", schedule.get("timezone", "UTC"))) or "UTC",
+            "timezone": self._coerce_timezone(
+                str(data.get("timezone", schedule.get("timezone", self.default_timezone)))
+            ),
+            "timezone_source": "user"
+            if str(data.get("timezone", "")).strip()
+            else str(schedule.get("timezone_source", "default") or "default"),
             "weekday": max(0, min(6, int(data.get("weekday", schedule.get("weekday", 6))))),
             "day_of_month": max(1, min(28, int(data.get("day_of_month", schedule.get("day_of_month", 1))))),
             "period_end_policy": str(data.get(
@@ -390,15 +417,22 @@ class WatcherWorkspace:
         self._save_list(self._report_schedules_path, self._report_schedules)
         return dict(schedule)
 
-    def report_context(self, report_type: str, period_end: str | None = None) -> dict[str, Any]:
-        start, end = self.period_bounds(report_type, period_end)
+    def report_context(
+        self,
+        report_type: str,
+        period_end: str | None = None,
+        *,
+        timezone: str | None = None,
+    ) -> dict[str, Any]:
+        timezone = self._coerce_timezone(timezone or self.default_timezone)
+        start, end = self.period_bounds(report_type, period_end, timezone=timezone)
         daily = [
             item for item in self._daily_tasks
             if start <= str(item.get("date", "")) <= end
         ]
         runs = [
             item for item in self._load_jsonl(self._runs_path)
-            if start <= str(item.get("created_at", ""))[:10] <= end
+            if start <= self._timestamp_date(item.get("created_at"), timezone) <= end
         ]
         conversations: list[dict[str, Any]] = []
         if self.session_store is not None:
@@ -406,7 +440,10 @@ class WatcherWorkspace:
                 session = self.session_store.load(session_key)
                 if session is None:
                     continue
-                updated = datetime.fromtimestamp(session.updated_at, UTC).date().isoformat()
+                updated = datetime.fromtimestamp(
+                    session.updated_at,
+                    self._timezone_info(timezone),
+                ).date().isoformat()
                 if not (start <= updated <= end):
                     continue
                 summary = str(session.metadata.get("session_summary", "")).strip()
@@ -425,6 +462,7 @@ class WatcherWorkspace:
                 })
         return {
             "report_type": report_type,
+            "timezone": timezone,
             "period_start": start,
             "period_end": end,
             "monitor_runs": runs,
@@ -432,12 +470,17 @@ class WatcherWorkspace:
             "conversations": conversations,
         }
 
-    @staticmethod
-    def period_bounds(report_type: str, period_end: str | None = None) -> tuple[str, str]:
+    def period_bounds(
+        self,
+        report_type: str,
+        period_end: str | None = None,
+        *,
+        timezone: str | None = None,
+    ) -> tuple[str, str]:
         end = (
             datetime.fromisoformat(period_end).date()
             if period_end
-            else datetime.now(UTC).date() - timedelta(days=1)
+            else self._today_date(timezone) - timedelta(days=1)
         )
         if report_type == "daily":
             start = end
@@ -448,6 +491,22 @@ class WatcherWorkspace:
         else:
             raise ValueError("report_type must be daily, weekly, or monthly")
         return start.isoformat(), end.isoformat()
+
+    def today(self, timezone: str | None = None) -> str:
+        return self._today_date(timezone).isoformat()
+
+    def _timestamp_date(self, value: Any, timezone: str | None = None) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text[:10]
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        tz = self._timezone_info(timezone or self.default_timezone)
+        return parsed.astimezone(tz).date().isoformat()
 
     # ------------------------------------------------------------------
     # Cron prompts and persistence
@@ -488,7 +547,7 @@ class WatcherWorkspace:
 
     def report_prompt(self, schedule: dict[str, Any]) -> str:
         report_type = schedule["report_type"]
-        timezone = str(schedule.get("timezone", "UTC")) or "UTC"
+        timezone = self._coerce_timezone(schedule.get("timezone") or self.default_timezone)
         period_end_policy = str(
             schedule.get("period_end_policy")
             or self._default_report_period_end_policy(report_type)
@@ -521,7 +580,8 @@ class WatcherWorkspace:
             f"[Research Watcher scheduled report]\n"
             f"请生成 {report_type} 科研报告。你是在写给研究者看的工作复盘，不是系统审计日志。"
             f"报告必须使用中文，标题、正文、小节标题、总结、行动项都必须是中文，不要输出英文报告。"
-            f"首先调用 watcher_report_context，参数 report_type='{report_type}'。{period_instruction}"
+            f"首先调用 watcher_report_context，参数 report_type='{report_type}', timezone='{timezone}'。"
+            f"{period_instruction}"
             f"报告只能基于 watcher_report_context 返回的 monitor_runs、daily_tasks 和 conversations 写作。"
             f"调用 watcher_report_save 时必须传入 watcher_report_context 返回的 period_start 和 period_end，"
             f"不要自行改写保存日期。"
@@ -632,26 +692,78 @@ class WatcherWorkspace:
         if changed_reports:
             self._save_list(self._report_schedules_path, self._report_schedules)
 
+    def _with_cron_state(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Attach live Cron state to a persisted watcher item for dashboard rendering."""
+        if self.cron_manager is None:
+            return item
+        job_id = str(item.get("cron_job_id", ""))
+        if not job_id:
+            return item
+        job = self.cron_manager.get_job(job_id)
+        if job is None:
+            return item
+        item["cron_enabled"] = job.enabled
+        item["next_run"] = job.next_run
+        item["next_run_at"] = self._timestamp_to_iso(job.next_run)
+        item["last_run"] = job.last_run
+        item["last_run_at"] = self._timestamp_to_iso(job.last_run)
+        return item
+
+    @staticmethod
+    def _timestamp_to_iso(value: float | int | str | None) -> str:
+        if not value:
+            return ""
+        try:
+            return datetime.fromtimestamp(float(value), UTC).isoformat()
+        except (OSError, TypeError, ValueError):
+            return ""
+
+    @classmethod
+    def _coerce_timezone(cls, value: Any) -> str:
+        candidate = str(value or DEFAULT_WATCHER_TIMEZONE).strip() or DEFAULT_WATCHER_TIMEZONE
+        if candidate.lower() in {"local", "system"}:
+            return "local"
+        try:
+            ZoneInfo(candidate)
+            return candidate
+        except ZoneInfoNotFoundError:
+            if candidate != DEFAULT_WATCHER_TIMEZONE:
+                return cls._coerce_timezone(DEFAULT_WATCHER_TIMEZONE)
+            return "UTC"
+
+    @classmethod
+    def _timezone_info(cls, value: Any) -> tzinfo:
+        timezone = cls._coerce_timezone(value)
+        if timezone == "local":
+            return datetime.now().astimezone().tzinfo or UTC
+        return ZoneInfo(timezone)
+
+    def _today_date(self, timezone: str | None = None) -> date:
+        return datetime.now(self._timezone_info(timezone or self.default_timezone)).date()
+
     def _ensure_default_report_schedules(self) -> bool:
         changed = False
         defaults = {
             "daily": {
                 "schedule_time": "00:10",
-                "timezone": "UTC",
+                "timezone": self.default_timezone,
+                "timezone_source": "default",
                 "weekday": 6,
                 "day_of_month": 1,
                 "period_end_policy": "previous_day",
             },
             "weekly": {
                 "schedule_time": "00:10",
-                "timezone": "UTC",
+                "timezone": self.default_timezone,
+                "timezone_source": "default",
                 "weekday": 0,
                 "day_of_month": 1,
                 "period_end_policy": "previous_day",
             },
             "monthly": {
                 "schedule_time": "00:10",
-                "timezone": "UTC",
+                "timezone": self.default_timezone,
+                "timezone_source": "default",
                 "weekday": 6,
                 "day_of_month": 1,
                 "period_end_policy": "previous_day",
@@ -684,15 +796,32 @@ class WatcherWorkspace:
         changed = False
         for schedule in self._report_schedules:
             schedule_changed = False
+            recalculate_next_run = False
             report_type = str(schedule.get("report_type", ""))
             if report_type not in {"daily", "weekly", "monthly"}:
                 continue
+            timezone = str(schedule.get("timezone", "")).strip()
+            timezone_source = str(schedule.get("timezone_source", "")).strip()
+            if not timezone_source:
+                if not timezone or timezone == "UTC":
+                    schedule["timezone"] = self.default_timezone
+                    schedule["timezone_source"] = "default"
+                    recalculate_next_run = True
+                else:
+                    schedule["timezone"] = self._coerce_timezone(timezone)
+                    schedule["timezone_source"] = "user"
+                schedule_changed = True
+            elif timezone_source == "default" and timezone != self.default_timezone:
+                schedule["timezone"] = self.default_timezone
+                schedule_changed = True
+                recalculate_next_run = True
             if not schedule.get("period_end_policy"):
                 schedule["period_end_policy"] = self._default_report_period_end_policy(report_type)
                 schedule_changed = True
             if report_type == "daily" and schedule.get("schedule_time") == "23:55":
                 schedule["schedule_time"] = "00:10"
                 schedule_changed = True
+                recalculate_next_run = True
             if (
                 report_type == "weekly"
                 and schedule.get("schedule_time") == "23:55"
@@ -701,8 +830,11 @@ class WatcherWorkspace:
                 schedule["schedule_time"] = "00:10"
                 schedule["weekday"] = 0
                 schedule_changed = True
+                recalculate_next_run = True
             if schedule_changed:
                 schedule["updated_at"] = _now()
+                if recalculate_next_run:
+                    self._sync_report_job(schedule)
                 changed = True
         return changed
 
@@ -720,11 +852,27 @@ class WatcherWorkspace:
         """Migrate pre-cursor tasks without losing their historical coverage."""
         changed = False
         for task in self._tasks:
+            recalculate_next_run = False
+            timezone = str(task.get("timezone", "")).strip()
+            timezone_source = str(task.get("timezone_source", "")).strip()
+            if not timezone_source:
+                if not timezone or timezone == "UTC":
+                    task["timezone"] = self.default_timezone
+                    task["timezone_source"] = "default"
+                    recalculate_next_run = True
+                else:
+                    task["timezone"] = self._coerce_timezone(timezone)
+                    task["timezone_source"] = "user"
+                changed = True
+            elif timezone_source == "default" and timezone != self.default_timezone:
+                task["timezone"] = self.default_timezone
+                changed = True
+                recalculate_next_run = True
             if not task.get("start_at"):
                 created = task.get("created_at")
                 task["start_at"] = self._normalise_timestamp(
                     created,
-                    timezone=str(task.get("timezone", "UTC")),
+                    timezone=str(task.get("timezone", self.default_timezone)),
                     default=datetime.now(UTC) - timedelta(hours=int(task.get("lookback_hours", 24))),
                 )
                 changed = True
@@ -736,9 +884,11 @@ class WatcherWorkspace:
                 )
                 task["cursor_at"] = self._normalise_timestamp(
                     cursor_source,
-                    timezone=str(task.get("timezone", "UTC")),
+                    timezone=str(task.get("timezone", self.default_timezone)),
                 )
                 changed = True
+            if recalculate_next_run:
+                self._sync_monitor_job(task)
         return changed
 
     @staticmethod
@@ -756,10 +906,7 @@ class WatcherWorkspace:
             except ValueError as exc:
                 raise ValueError("start_at/window_end must be an ISO date-time") from exc
         if parsed.tzinfo is None:
-            try:
-                parsed = parsed.replace(tzinfo=ZoneInfo(timezone))
-            except ZoneInfoNotFoundError as exc:
-                raise ValueError(f"unknown timezone: {timezone}") from exc
+            parsed = parsed.replace(tzinfo=WatcherWorkspace._timezone_info(timezone))
         return parsed.astimezone(UTC).isoformat()
 
     @staticmethod

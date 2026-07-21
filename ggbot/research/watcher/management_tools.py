@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from typing import Any
 
 from ggbot.bus.events import ToolResult
@@ -50,7 +49,7 @@ class WatcherMonitorCreateTool(Tool):
                 },
                 "schedule_kind": {"type": "string", "enum": ["daily", "weekly"], "default": "daily"},
                 "schedule_time": {"type": "string", "description": "HH:MM local time."},
-                "timezone": {"type": "string", "default": "UTC"},
+                "timezone": {"type": "string", "default": self.store.default_timezone},
                 "weekday": {"type": "integer", "minimum": 0, "maximum": 6},
                 "auto_ingest": {"type": "boolean", "default": False},
                 "collection_id": {"type": "string"},
@@ -300,7 +299,7 @@ class WatcherDailyTaskTool(Tool):
                 deleted = self.store.delete_daily_task(task_id)
                 return _result(self.name, {"task_id": task_id, "deleted": deleted}, error=not deleted)
             else:
-                date = str(arguments.get("date", "")).strip() or datetime.now(UTC).date().isoformat()
+                date = str(arguments.get("date", "")).strip() or self.store.today()
                 value = self.store.list_daily_tasks(date)
             return _result(self.name, value)
         except (TypeError, ValueError) as exc:
@@ -329,6 +328,7 @@ class WatcherReportContextTool(Tool):
             "properties": {
                 "report_type": {"type": "string", "enum": ["daily", "weekly", "monthly"]},
                 "period_end": {"type": "string", "description": "Optional YYYY-MM-DD"},
+                "timezone": {"type": "string", "default": self.store.default_timezone},
             },
             "required": ["report_type"],
         }
@@ -342,6 +342,7 @@ class WatcherReportContextTool(Tool):
             value = self.store.report_context(
                 str(arguments["report_type"]),
                 str(arguments.get("period_end", "")) or None,
+                timezone=str(arguments.get("timezone", "")) or None,
             )
             return _result(self.name, value)
         except ValueError as exc:
@@ -436,7 +437,7 @@ class WatcherReportScheduleTool(Tool):
             "properties": {
                 "report_type": {"type": "string", "enum": ["daily", "weekly", "monthly"]},
                 "schedule_time": {"type": "string"},
-                "timezone": {"type": "string"},
+                "timezone": {"type": "string", "default": self.store.default_timezone},
                 "weekday": {"type": "integer", "minimum": 0, "maximum": 6},
                 "day_of_month": {"type": "integer", "minimum": 1, "maximum": 28},
                 "enabled": {"type": "boolean"},

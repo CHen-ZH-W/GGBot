@@ -45,6 +45,7 @@ class TestDefaultConfig:
         assert cfg.channels.enabled == ["webui"]
         assert cfg.api.host == "127.0.0.1"
         assert cfg.gateway.ssrf_protection is True
+        assert cfg.research.timezone == "local"
         assert cfg.research.embedding_provider == "bge_m3"
         assert cfg.research.embedding_model == "BAAI/bge-m3"
         assert cfg.research.embedding_cache_path is None

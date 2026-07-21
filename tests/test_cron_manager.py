@@ -56,6 +56,11 @@ class TestCronJob:
         assert restored.interval_seconds == 120
         assert restored.metadata["background_run"] is True
 
+    def test_local_timezone_schedule(self):
+        job = CronJob(schedule_kind="daily", schedule_time="00:10", timezone="local")
+        assert job.timezone == "local"
+        assert job.next_run > time.time()
+
 
 class TestCronManager:
     def test_add_job(self, cron_mgr: CronManager):

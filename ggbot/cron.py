@@ -16,7 +16,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -24,6 +24,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ggbot.bus.events import InboundMessage
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_timezone(value: str) -> tzinfo:
+    name = str(value or "UTC").strip()
+    if name.lower() in {"local", "system"}:
+        return datetime.now().astimezone().tzinfo or ZoneInfo("UTC")
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        return ZoneInfo("UTC")
 
 
 class CronJob:
@@ -115,10 +125,7 @@ class CronJob:
         now = now or time.time()
         if self.schedule_kind == "interval":
             return now + self.interval_seconds
-        try:
-            tz = ZoneInfo(self.timezone)
-        except ZoneInfoNotFoundError:
-            tz = ZoneInfo("UTC")
+        tz = _resolve_timezone(self.timezone)
         current = datetime.fromtimestamp(now, tz)
         try:
             hour, minute = (int(part) for part in self.schedule_time.split(":", 1))

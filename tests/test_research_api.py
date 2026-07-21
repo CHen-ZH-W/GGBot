@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -809,8 +809,8 @@ def test_watcher_missing_item_status(tmp_path: Path):
 
 def test_watcher_dashboard_task_daily_task_and_manual_run(tmp_path: Path):
     app, gateway = _app(tmp_path)
-    today = datetime.now(UTC).date().isoformat()
-    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    today = gateway._watcher_workspace.today()
+    yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
 
     async def _run():
         async with httpx.AsyncClient(
@@ -841,9 +841,10 @@ def test_watcher_dashboard_task_daily_task_and_manual_run(tmp_path: Path):
             )
             queued = await client.post(f"/api/research/watcher/tasks/{monitor_id}/run")
             dashboard = await client.get(f"/api/research/watcher/dashboard?date={today}")
-            return monitor, completed, queued, dashboard
+            default_dashboard = await client.get("/api/research/watcher/dashboard")
+            return monitor, completed, queued, dashboard, default_dashboard
 
-    monitor, completed, queued, dashboard = asyncio.run(_run())
+    monitor, completed, queued, dashboard, default_dashboard = asyncio.run(_run())
 
     assert monitor.status_code == 200
     assert completed.json()["status"] == "completed"
@@ -853,10 +854,17 @@ def test_watcher_dashboard_task_daily_task_and_manual_run(tmp_path: Path):
     assert gateway.published[0].metadata["background_run"] is True
     assert gateway.published[0].metadata["ephemeral_session"] is True
     assert gateway.published[0].metadata["suppress_response"] is True
+    assert dashboard.json()["date"] == today
+    assert dashboard.json()["timezone"] == "local"
     assert dashboard.json()["monitor_tasks"][0]["title"] == "Check updates"
+    assert dashboard.json()["monitor_tasks"][0]["timezone"] == "local"
+    assert "next_run_at" in dashboard.json()["monitor_tasks"][0]
     assert [task["title"] for task in dashboard.json()["daily_tasks"]] == ["Read the strongest update"]
     assert dashboard.json()["daily_tasks"][0]["status"] == "completed"
     assert dashboard.json()["daily_tasks"][0]["due_time"] == ""
+    assert default_dashboard.json()["date"] == gateway._watcher_workspace.today()
+    assert default_dashboard.json()["daily_tasks"][0]["title"] == "Read the strongest update"
+    assert "next_run_at" in default_dashboard.json()["report_schedules"][0]
 
 
 def test_watcher_report_delete(tmp_path: Path):

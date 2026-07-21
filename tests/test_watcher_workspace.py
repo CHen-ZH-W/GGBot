@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from ggbot.bus.events import AgentMessage, MessageRole
@@ -58,6 +59,9 @@ def test_monitor_task_binds_updates_and_removes_calendar_job(tmp_path: Path):
     assert job.metadata["watcher_task_id"] == task["task_id"]
     assert task["collection"] == "Agents"
     assert "watcher_monitor_prepare_run" in job.text
+    listed = watcher.list_monitor_tasks()[0]
+    assert listed["next_run"] == job.next_run
+    assert datetime.fromisoformat(listed["next_run_at"]).tzinfo is not None
 
     updated = watcher.update_monitor_task(task["task_id"], {"enabled": False, "schedule_time": "10:15"})
     assert updated["enabled"] is False
@@ -80,6 +84,8 @@ def test_auto_ingest_without_collection_stays_unclassified(tmp_path: Path):
 
     assert task["collection"] == ""
     assert task["collection_id"] == ""
+    assert task["timezone"] == "local"
+    assert task["timezone_source"] == "default"
     assert papers.list_collections() == []
     prompt = watcher.monitor_prompt(task)
     assert "no collection" in prompt
@@ -100,7 +106,8 @@ def test_daily_tasks_runs_and_report_context_share_one_workspace(tmp_path: Path)
         summary="One relevant update.",
         matched_items=[{"title": "Paper A", "url": "https://example.org/a"}],
     )
-    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    today = watcher.today()
+    yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
     old_daily = watcher.create_daily_task({"title": "Yesterday task", "date": yesterday})
     daily = watcher.create_daily_task({"title": "Read Paper A", "due_time": "23:30"})
     watcher.update_daily_task(daily["task_id"], {"status": "completed"})
@@ -109,7 +116,6 @@ def test_daily_tasks_runs_and_report_context_share_one_workspace(tmp_path: Path)
     session.messages.append(AgentMessage(role=MessageRole.USER, content="Compare agent evaluation methods."))
     sessions.save(session)
 
-    today = datetime.now(UTC).date().isoformat()
     assert daily["due_time"] == ""
     assert [task["task_id"] for task in watcher.list_daily_tasks(today)] == [daily["task_id"]]
     assert watcher.list_daily_tasks(yesterday)[0]["task_id"] == old_daily["task_id"]
@@ -278,7 +284,14 @@ def test_report_schedules_use_fixed_daily_weekly_and_monthly_jobs(tmp_path: Path
     assert cron.get_job(monthly["cron_job_id"]).day_of_month == 1
     assert cron.get_job(daily["cron_job_id"]).metadata["background_run"] is True
     assert cron.get_job(daily["cron_job_id"]).metadata["watcher_report_type"] == "daily"
+    assert cron.get_job(daily["cron_job_id"]).timezone == "UTC"
+    assert cron.get_job(weekly["cron_job_id"]).timezone == "local"
     assert daily["period_end_policy"] == "previous_day"
+    assert daily["timezone_source"] == "user"
+    assert weekly["timezone_source"] == "default"
+    listed = {item["report_type"]: item for item in watcher.list_report_schedules()}
+    assert listed["daily"]["next_run"] == cron.get_job(daily["cron_job_id"]).next_run
+    assert datetime.fromisoformat(listed["daily"]["next_run_at"]).tzinfo is not None
     assert datetime.fromtimestamp(
         cron.get_job(monthly["cron_job_id"]).next_run,
         UTC,
@@ -292,12 +305,15 @@ def test_default_report_schedules_are_automatic_period_end_jobs(tmp_path: Path):
 
     assert set(schedules) == {"daily", "weekly", "monthly"}
     assert schedules["daily"]["schedule_time"] == "00:10"
+    assert schedules["daily"]["timezone"] == "local"
     assert schedules["daily"]["period_end_policy"] == "previous_day"
     assert schedules["weekly"]["schedule_time"] == "00:10"
+    assert schedules["weekly"]["timezone"] == "local"
     assert schedules["weekly"]["weekday"] == 0
     assert schedules["weekly"]["period_end_policy"] == "previous_day"
     assert schedules["monthly"]["day_of_month"] == 1
     assert schedules["monthly"]["schedule_time"] == "00:10"
+    assert schedules["monthly"]["timezone"] == "local"
     assert schedules["monthly"]["period_end_policy"] == "previous_day"
     assert cron.get_job(schedules["daily"]["cron_job_id"]).schedule_kind == "daily"
     assert cron.get_job(schedules["weekly"]["cron_job_id"]).schedule_kind == "weekly"
@@ -308,10 +324,92 @@ def test_default_report_schedules_are_automatic_period_end_jobs(tmp_path: Path):
     assert "前一天" in cron.get_job(schedules["monthly"]["cron_job_id"]).text
 
 
+def test_legacy_utc_watcher_defaults_migrate_to_local_timezone(tmp_path: Path):
+    cron = CronManager(tmp_path)
+    monitor_job = cron.add_job(
+        "watcher-watch_old",
+        "webui",
+        "Monitor",
+        86400,
+        schedule_kind="daily",
+        schedule_time="00:10",
+        timezone="UTC",
+    )
+    report_job = cron.add_job(
+        "watcher-report-daily",
+        "webui",
+        "Report",
+        86400,
+        schedule_kind="daily",
+        schedule_time="00:10",
+        timezone="UTC",
+    )
+    monitor_job.next_run = time.time() + 8 * 3600
+    report_job.next_run = time.time() + 8 * 3600
+    cron._save()
+
+    watcher_dir = tmp_path / "research" / "watcher"
+    watcher_dir.mkdir(parents=True)
+    (watcher_dir / "monitor_tasks.json").write_text(
+        json.dumps([
+            {
+                "task_id": "watch_old",
+                "title": "Legacy monitor",
+                "target_urls": [],
+                "prompt": "Check updates.",
+                "lookback_hours": 24,
+                "start_at": "2026-07-01T00:00:00+00:00",
+                "cursor_at": "2026-07-01T00:00:00+00:00",
+                "schedule_kind": "daily",
+                "schedule_time": "00:10",
+                "timezone": "UTC",
+                "weekday": 0,
+                "enabled": True,
+                "auto_ingest": False,
+                "cron_job_id": monitor_job.job_id,
+                "created_at": "2026-07-01T00:00:00+00:00",
+                "updated_at": "2026-07-01T00:00:00+00:00",
+            }
+        ]),
+        encoding="utf-8",
+    )
+    (watcher_dir / "report_schedules.json").write_text(
+        json.dumps([
+            {
+                "schedule_id": "report_schedule_old",
+                "report_type": "daily",
+                "cron_job_id": report_job.job_id,
+                "enabled": True,
+                "schedule_time": "00:10",
+                "timezone": "UTC",
+                "weekday": 6,
+                "day_of_month": 1,
+                "period_end_policy": "previous_day",
+                "created_at": "2026-07-01T00:00:00+00:00",
+                "updated_at": "2026-07-01T00:00:00+00:00",
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    watcher = WatcherWorkspace(tmp_path, cron_manager=cron)
+    migrated_monitor = watcher.list_monitor_tasks()[0]
+    migrated_daily = {
+        item["report_type"]: item for item in watcher.list_report_schedules()
+    }["daily"]
+
+    assert migrated_monitor["timezone"] == "local"
+    assert migrated_monitor["timezone_source"] == "default"
+    assert cron.get_job(monitor_job.job_id).timezone == "local"
+    assert migrated_daily["timezone"] == "local"
+    assert migrated_daily["timezone_source"] == "default"
+    assert cron.get_job(report_job.job_id).timezone == "local"
+
+
 def test_report_context_defaults_to_last_complete_period(tmp_path: Path):
     watcher, _, _, _ = _workspace(tmp_path)
 
-    yesterday = (datetime.now(UTC).date()).toordinal() - 1
+    yesterday = date.fromisoformat(watcher.today()).toordinal() - 1
     context = watcher.report_context("daily")
 
     assert datetime.fromisoformat(context["period_end"]).date().toordinal() == yesterday

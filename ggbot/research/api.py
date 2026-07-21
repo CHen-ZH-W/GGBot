@@ -920,16 +920,29 @@ def register_routes(gateway: Any) -> None:
     # ------------------------------------------------------------------
     @app.get("/api/research/watcher/dashboard")
     async def watcher_dashboard(date: str = ""):
+        dashboard_timezone = (
+            getattr(watcher_workspace, "default_timezone", "local")
+            if watcher_workspace is not None
+            else "local"
+        )
+        daily_date = date.strip() or (
+            watcher_workspace.today()
+            if watcher_workspace is not None
+            else datetime.now(UTC).date().isoformat()
+        )
         if watcher_workspace is None:
             return {
+                "date": daily_date,
+                "timezone": dashboard_timezone,
                 "monitor_tasks": [],
                 "daily_tasks": [],
                 "reports": [],
                 "report_schedules": [],
                 "runs": [],
             }
-        daily_date = date.strip() or datetime.now(UTC).date().isoformat()
         return {
+            "date": daily_date,
+            "timezone": dashboard_timezone,
             "monitor_tasks": watcher_workspace.list_monitor_tasks(),
             "daily_tasks": watcher_workspace.list_daily_tasks(daily_date),
             "reports": watcher_workspace.list_reports(),
