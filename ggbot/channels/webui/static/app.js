@@ -90,7 +90,6 @@ const dom = {
   dailyTaskTitle: $('#dailyTaskTitle'),
   dailyTaskList: $('#dailyTaskList'),
   watcherReportCards: $('#watcherReportCards'),
-  reportScheduleSummary: $('#reportScheduleSummary'),
   reportGenerateStatus: $('#reportGenerateStatus'),
   workflowRefreshBtn: $('#workflowRefreshBtn'),
   workflowStatus: $('#workflowStatus'),
@@ -186,6 +185,26 @@ function autoResizeInput() {
 }
 
 // ── Markdown renderer (safe) ───────────────────────────────────
+function collectMarkdownListItems(lines, startIndex, markerRe, stripRe) {
+  const items = [];
+  let i = startIndex;
+  let startNumber = '';
+  while (i < lines.length && markerRe.test(lines[i])) {
+    const match = lines[i].match(markerRe);
+    if (!startNumber && match && match[1]) startNumber = match[1];
+    items.push('<li>' + renderInlineMarkdown(lines[i].replace(stripRe, '')) + '</li>');
+    i++;
+    let next = i;
+    while (next < lines.length && !lines[next].trim()) next++;
+    if (next < lines.length && markerRe.test(lines[next])) {
+      i = next;
+      continue;
+    }
+    break;
+  }
+  return { items, nextIndex: i, startNumber };
+}
+
 function renderMarkdown(text) {
   if (!text) return '';
   const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
@@ -240,22 +259,19 @@ function renderMarkdown(text) {
     }
 
     if (/^\s*[-*+]\s+/.test(line)) {
-      const items = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, '')) + '</li>');
-        i++;
-      }
-      blocks.push('<ul>' + items.join('') + '</ul>');
+      const list = collectMarkdownListItems(lines, i, /^\s*[-*+]\s+/, /^\s*[-*+]\s+/);
+      blocks.push('<ul>' + list.items.join('') + '</ul>');
+      i = list.nextIndex;
       continue;
     }
 
     if (/^\s*\d+\.\s+/.test(line)) {
-      const items = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>');
-        i++;
-      }
-      blocks.push('<ol>' + items.join('') + '</ol>');
+      const list = collectMarkdownListItems(lines, i, /^\s*(\d+)\.\s+/, /^\s*\d+\.\s+/);
+      const start = list.startNumber && list.startNumber !== '1'
+        ? ' start="' + escapeHtml(list.startNumber) + '"'
+        : '';
+      blocks.push('<ol' + start + '>' + list.items.join('') + '</ol>');
+      i = list.nextIndex;
       continue;
     }
 
@@ -1189,14 +1205,22 @@ async function updatePaperCollection(collectionId, changes, successMessage, sele
 
 async function importPaperFile(e) {
   e.preventDefault();
-  const file = dom.paperImportFile.files[0];
+  const files = Array.from(dom.paperImportFile.files || []);
+  const file = files[0];
   if (!file) {
     setPaperImportStatus('Choose a PDF or Markdown file first.', 'error');
     return;
   }
-  const lower = file.name.toLowerCase();
-  if (!(lower.endsWith('.pdf') || lower.endsWith('.md') || lower.endsWith('.markdown'))) {
+  const invalid = files.find(item => {
+    const lower = item.name.toLowerCase();
+    return !(lower.endsWith('.pdf') || lower.endsWith('.md') || lower.endsWith('.markdown'));
+  });
+  if (invalid) {
     setPaperImportStatus('Only PDF and Markdown files can be imported.', 'error');
+    return;
+  }
+  if (files.length > 1) {
+    await importPaperFileBatch(files);
     return;
   }
   const filters = getPaperFilters();
@@ -1217,7 +1241,7 @@ async function importPaperFile(e) {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.detail || 'Import failed');
     dom.paperImportForm.reset();
-    dom.paperImportFileName.textContent = 'PDF or Markdown';
+    dom.paperImportFileName.textContent = 'PDF or Markdown files';
     const visibleNow = showImportedPaperInCurrentView(data);
     refreshPapersAfterImport();
     const chunks = data.rag && data.rag.indexed
@@ -1230,6 +1254,66 @@ async function importPaperFile(e) {
   } finally {
     submit.disabled = false;
   }
+}
+
+async function importPaperFileBatch(files) {
+  const filters = getPaperFilters();
+  const form = new FormData();
+  files.forEach(file => form.append('files', file));
+  form.append('tags', dom.paperImportTags.value || '');
+  form.append('metadata_model', 'true');
+  form.append('metadata_preview_chars', '2500');
+  form.append('pdf_text_correction', 'false');
+  if (filters.collectionId) {
+    form.append('collection_id', filters.collectionId);
+  }
+  const submit = dom.paperImportForm.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  setPaperImportStatus('Queueing ' + files.length + ' papers...', '');
+  try {
+    const resp = await fetch('/api/research/papers/import/batch', { method: 'POST', body: form });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Batch import failed');
+    dom.paperImportForm.reset();
+    dom.paperImportFileName.textContent = 'PDF or Markdown files';
+    setPaperBatchImportStatus(data);
+    pollPaperImportBatch(data.batch_id);
+  } catch (err) {
+    setPaperImportStatus('Batch import failed: ' + err.message, 'error');
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+async function pollPaperImportBatch(batchId, attempt = 0) {
+  if (!batchId || attempt > 60) return;
+  try {
+    const resp = await fetch('/api/research/papers/import/batches/' + encodeURIComponent(batchId));
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Batch status failed');
+    setPaperBatchImportStatus(data);
+    refreshPapersAfterImport();
+    if (!['completed', 'completed_with_errors', 'failed'].includes(data.status)) {
+      setTimeout(() => pollPaperImportBatch(batchId, attempt + 1), 1000);
+    }
+  } catch (err) {
+    setPaperImportStatus('Batch status failed: ' + err.message, 'error');
+  }
+}
+
+function setPaperBatchImportStatus(batch) {
+  const summary = batch.summary || {};
+  const done = batch.status === 'completed' || batch.status === 'completed_with_errors';
+  const failed = batch.status === 'failed';
+  const parts = [
+    'Batch ' + batch.batch_id,
+    batch.status,
+    'total ' + (summary.total || 0),
+    'imported ' + (summary.imported || 0),
+    'duplicates ' + (summary.duplicates || 0),
+    'failed ' + (summary.failed || 0),
+  ];
+  setPaperImportStatus(parts.join(' | '), failed ? 'error' : done ? 'ok' : '');
 }
 
 function showImportedPaperInCurrentView(paper) {
@@ -1539,22 +1623,19 @@ function renderPaperMarkdown(text) {
     }
 
     if (/^\s*[-*+]\s+/.test(line)) {
-      const items = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, '')) + '</li>');
-        i++;
-      }
-      blocks.push('<ul>' + items.join('') + '</ul>');
+      const list = collectMarkdownListItems(lines, i, /^\s*[-*+]\s+/, /^\s*[-*+]\s+/);
+      blocks.push('<ul>' + list.items.join('') + '</ul>');
+      i = list.nextIndex;
       continue;
     }
 
     if (/^\s*\d+\.\s+/.test(line)) {
-      const items = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>');
-        i++;
-      }
-      blocks.push('<ol>' + items.join('') + '</ol>');
+      const list = collectMarkdownListItems(lines, i, /^\s*(\d+)\.\s+/, /^\s*\d+\.\s+/);
+      const start = list.startNumber && list.startNumber !== '1'
+        ? ' start="' + escapeHtml(list.startNumber) + '"'
+        : '';
+      blocks.push('<ol' + start + '>' + list.items.join('') + '</ol>');
+      i = list.nextIndex;
       continue;
     }
 
@@ -1881,21 +1962,19 @@ async function handleDailyTaskClick(event) {
   }
 }
 
+function formatReportPeriod(report) {
+  const start = String(report.period_start || '').trim();
+  const end = String(report.period_end || '').trim();
+  if (!start) return end;
+  if (!end || start === end) return start;
+  return start + ' → ' + end;
+}
+
 function renderWatcherReports() {
   if (!dom.watcherReportCards) return;
   const reports = watcherDashboard.reports || [];
-  const schedules = (watcherDashboard.report_schedules || []).filter(item => item.enabled);
-  if (dom.reportScheduleSummary) {
-    dom.reportScheduleSummary.textContent = schedules.length
-      ? 'Automatic: ' + schedules.map(item => {
-        const nextRun = item.next_run_at ? formatWatcherDateTime(item.next_run_at, item.timezone) : '';
-        const label = item.report_type + ' ' + item.schedule_time + ' ' + item.timezone;
-        return nextRun ? label + ' (next ' + nextRun + ')' : label;
-      }).join(' · ')
-      : 'No automatic report schedule';
-  }
   if (!reports.length) {
-    dom.watcherReportCards.innerHTML = '<div class="watcher-empty">No reports yet. Automatic daily, weekly, and monthly summaries will appear here after scheduled runs.</div>';
+    dom.watcherReportCards.innerHTML = '<div class="watcher-empty">No reports yet.</div>';
     return;
   }
   dom.watcherReportCards.innerHTML = reports.map(report =>
@@ -1903,7 +1982,7 @@ function renderWatcherReports() {
     '<button class="report-delete-btn" data-report-action="delete" title="Delete report">×</button>' +
     '<div class="report-type">' + escapeHtml(report.report_type) + '</div>' +
     '<div class="watcher-card-header"><h3>' + escapeHtml(report.title) + '</h3></div>' +
-    '<div class="watcher-card-meta">' + escapeHtml(report.period_start) + ' → ' + escapeHtml(report.period_end) + '</div>' +
+    '<div class="watcher-card-meta">' + escapeHtml(formatReportPeriod(report)) + '</div>' +
     '<div class="watcher-card-summary">' + escapeHtml(report.content) + '</div></article>'
   ).join('');
 }
@@ -1922,7 +2001,7 @@ async function handleWatcherReportClick(event) {
     '<button class="report-delete-btn drawer-report-delete" data-drawer-report-delete="' + escapeHtml(report.report_id) + '" title="Delete report">×</button>' +
     '<div class="report-type">' + escapeHtml(report.report_type) + '</div>' +
     '<h3>' + escapeHtml(report.title) + '</h3>' +
-    '<div class="watcher-card-meta">' + escapeHtml(report.period_start) + ' → ' + escapeHtml(report.period_end) + '</div>' +
+    '<div class="watcher-card-meta">' + escapeHtml(formatReportPeriod(report)) + '</div>' +
     '<div class="md-doc">' + renderPaperMarkdown(report.content) + '</div>'
   );
 }
@@ -2218,8 +2297,14 @@ dom.newChatBtn.addEventListener('click', () => {
 if (dom.papersRefreshBtn) dom.papersRefreshBtn.addEventListener('click', loadPaperLibrary);
 if (dom.papersTagFilter) dom.papersTagFilter.addEventListener('input', () => loadPapersList());
 if (dom.paperImportFile) dom.paperImportFile.addEventListener('change', () => {
-  const file = dom.paperImportFile.files[0];
-  dom.paperImportFileName.textContent = file ? file.name : 'PDF or Markdown';
+  const files = Array.from(dom.paperImportFile.files || []);
+  if (!files.length) {
+    dom.paperImportFileName.textContent = 'PDF or Markdown files';
+  } else if (files.length === 1) {
+    dom.paperImportFileName.textContent = files[0].name;
+  } else {
+    dom.paperImportFileName.textContent = files.length + ' files selected';
+  }
 });
 if (dom.paperImportForm) dom.paperImportForm.addEventListener('submit', importPaperFile);
 if (dom.createCollectionBtn) dom.createCollectionBtn.addEventListener('click', createPaperCollection);

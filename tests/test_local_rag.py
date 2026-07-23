@@ -9,9 +9,10 @@ from types import SimpleNamespace
 from typing import Any
 
 from ggbot.bus.events import ChatResponse, ToolCall
+from ggbot.research.papers.batch import PaperBatchIngestService
 from ggbot.research.papers.ingest import PaperMetadataEnricher
 from ggbot.research.papers.store import PaperStore
-from ggbot.research.papers.tools import PaperIngestTool, PaperSearchTool
+from ggbot.research.papers.tools import PaperBatchIngestTool, PaperBatchStatusTool, PaperIngestTool, PaperSearchTool
 from ggbot.research.pdf import extract_pdf
 from ggbot.research.rag.client import RAGClient
 from ggbot.research.rag.embeddings import EmbeddingProvider
@@ -366,6 +367,53 @@ def test_paper_ingest_indexes_local_file_for_paper_search(tmp_path: Path):
     assert "Paper Search Results" in search_result.output
     assert "external retrieval server" in search_result.output
     assert "BM25=" in search_result.output
+
+
+def test_paper_batch_ingest_tool_returns_compact_batch_summary(tmp_path: Path):
+    source_one = tmp_path / "first.md"
+    source_two = tmp_path / "second.md"
+    source_one.write_text("# First Batch Tool Paper\n\nBatch import retrieval text.", encoding="utf-8")
+    source_two.write_text("# Second Batch Tool Paper\n\nBatch import memory text.", encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    rag_client = RAGClient(workspace=tmp_path)
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=rag_client,
+    )
+    ingest_tool = PaperBatchIngestTool(paper_store, rag_client, batch_service=batch_service)
+    status_tool = PaperBatchStatusTool(paper_store, rag_client, batch_service=batch_service)
+
+    async def _run():
+        ctx = ToolContext(workspace=tmp_path)
+        result = await ingest_tool.execute(
+            {
+                "sources": [
+                    {"source_path": str(source_one), "title": "First Batch Tool Paper"},
+                    {"source_path": str(source_two), "title": "Second Batch Tool Paper"},
+                ],
+                "collection": "batch-tools",
+                "tags": ["batch"],
+            },
+            ctx,
+        )
+        batch_id = result.output.split("Batch ID: ", 1)[1].split(".", 1)[0]
+        status = None
+        for _ in range(30):
+            status = await status_tool.execute({"batch_id": batch_id}, ctx)
+            if "completed" in status.output:
+                break
+            await asyncio.sleep(0.02)
+        return result, status
+
+    result, status = asyncio.run(_run())
+
+    assert not result.is_error
+    assert "Paper batch queued: 2 item(s)." in result.output
+    assert "First Batch Tool Paper" not in result.output
+    assert status is not None
+    assert "imported=2" in status.output
+    assert paper_store.count() == 2
 
 
 def test_paper_ingest_records_evidence_metadata_for_filtered_search(tmp_path: Path):

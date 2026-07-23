@@ -480,5 +480,6 @@ def test_report_prompt_uses_distinct_research_review_templates(tmp_path: Path):
     assert "本周期暂无可总结记录" in daily
     assert "不要凑空章节" in daily
     assert "不要建议“配置自动日报/周报/月报”" in daily
+    assert "有序列表必须使用递增编号" in daily
     assert "不要把默认 watcher_fetch 数据源描述为用户配置的监控器" in weekly
     assert "调用 watcher_report_context 时必须传入 period_end" in monthly

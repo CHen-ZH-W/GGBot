@@ -593,6 +593,7 @@ class WatcherWorkspace:
             f"若本周期没有监控运行、任务或会话记录，只生成极短报告：标题、一句“本周期暂无可总结记录”，"
             f"以及 1-2 条下一周期建议；不要凑空章节。若有内容，围绕研究意义组织，保留必要的不确定性，"
             f"但不确定性应写成自然语言的“卡点与不确定性”，不要做事实/推断对照表。"
+            f"Markdown 有序列表必须使用递增编号（1.、2.、3.），不要每一项都写成 1.。"
             f"{report_guides.get(report_type, report_guides['daily'])}"
             f"最后调用 watcher_report_save，保存完整的中文 Markdown 报告。"
         )

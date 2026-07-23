@@ -671,7 +671,6 @@ body {
 .report-controls {
   flex: 0 0 auto; display: flex; gap: 7px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;
 }
-.report-schedule-summary { color: #6b7280; font-size: 11px; }
 .report-card { cursor: pointer; }
 .report-delete-btn {
   position: absolute; top: 8px; right: 8px; width: 24px; height: 24px;

@@ -28,6 +28,29 @@ def _rag_metadata_from_paper_extra(extra: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _paper_batch_service(
+    *,
+    gateway: Any,
+    paper_store: Any,
+    rag_client: Any,
+    memory_store: Any,
+) -> Any:
+    service = getattr(gateway, "_paper_batch_ingest_service", None)
+    if service is not None:
+        return service
+    from ggbot.research.papers.batch import PaperBatchIngestService
+
+    service = PaperBatchIngestService(
+        workspace=_research_workspace(gateway),
+        paper_store=paper_store,
+        rag_client=rag_client,
+        memory_store=memory_store,
+        metadata_enricher=getattr(gateway, "_paper_metadata_enricher", None),
+    )
+    gateway._paper_batch_ingest_service = service
+    return service
+
+
 async def _index_imported_paper_background(
     *,
     paper_store: Any,
@@ -712,6 +735,142 @@ def register_routes(gateway: Any) -> None:
                 )
             )
         return {**result.paper.to_dict(), "rag": result.rag, "filename": filename, "size": len(content)}
+
+    # ------------------------------------------------------------------
+    # POST /api/research/papers/import/batch
+    # ------------------------------------------------------------------
+    @app.post("/api/research/papers/import/batch")
+    async def import_paper_file_batch(
+        files: list[UploadFile] = File(...),
+        title: str = Form(default=""),
+        authors: str = Form(default=""),
+        venue: str = Form(default=""),
+        year: int | None = Form(default=None),
+        arxiv_id: str = Form(default=""),
+        doi: str = Form(default=""),
+        source_url: str = Form(default=""),
+        collection: str = Form(default=""),
+        collection_id: str = Form(default=""),
+        tags: str = Form(default=""),
+        source_type: str = Form(default=""),
+        evidence_type: str = Form(default=""),
+        authority_level: str = Form(default=""),
+        organization: str = Form(default=""),
+        version: str = Form(default=""),
+        published_at: str = Form(default=""),
+        implementation_status: str = Form(default=""),
+        topic_tags: str = Form(default=""),
+        tech_stack: str = Form(default=""),
+        metadata_model: bool = Form(default=True),
+        metadata_preview_chars: int = Form(default=2500),
+        pdf_text_correction: bool = Form(default=False),
+    ):
+        if paper_store is None:
+            raise HTTPException(status_code=503, detail="Paper store not available")
+        if not files:
+            raise HTTPException(status_code=400, detail="at least one paper file is required")
+        from ggbot.research.papers.ingest import ALLOWED_PAPER_EXTENSIONS
+
+        workspace = _research_workspace(gateway)
+        dest_dir = workspace / "research" / "papers" / "files"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        import uuid
+
+        items: list[dict[str, Any]] = []
+        for upload in files:
+            filename = upload.filename or "paper"
+            suffix = Path(filename).suffix.lower()
+            if suffix not in ALLOWED_PAPER_EXTENSIONS:
+                raise HTTPException(status_code=400, detail=f"Only PDF and Markdown files can be imported: {filename}")
+            safe_stem = _safe_upload_stem(filename)
+            dest = dest_dir / f"upload-{uuid.uuid4().hex[:12]}-{safe_stem}{suffix}"
+            content = await upload.read()
+            dest.write_bytes(content)
+            item = {
+                "source_path": str(dest),
+                "source_filename": filename,
+            }
+            if len(files) == 1:
+                item.update({
+                    "title": title.strip(),
+                    "authors": [item.strip() for item in authors.split(",") if item.strip()],
+                    "venue": venue,
+                    "year": year,
+                    "arxiv_id": arxiv_id or None,
+                    "doi": doi or None,
+                    "source_url": source_url,
+                })
+            items.append(item)
+
+        try:
+            resolved_collection = _collection_path_from_request(
+                paper_store,
+                collection=collection,
+                collection_id=collection_id,
+            )
+            service = _paper_batch_service(
+                gateway=gateway,
+                paper_store=paper_store,
+                rag_client=rag_client,
+                memory_store=memory_store,
+            )
+            job = service.create_batch(
+                items,
+                options={
+                    "collection": resolved_collection,
+                    "tags": [item.strip() for item in tags.split(",") if item.strip()],
+                    "source_type": source_type,
+                    "evidence_type": evidence_type,
+                    "authority_level": authority_level,
+                    "organization": organization,
+                    "version": version,
+                    "published_at": published_at,
+                    "implementation_status": implementation_status,
+                    "topic_tags": [item.strip() for item in topic_tags.split(",") if item.strip()],
+                    "tech_stack": [item.strip() for item in tech_stack.split(",") if item.strip()],
+                    "metadata_model": metadata_model,
+                    "metadata_preview_chars": metadata_preview_chars,
+                    "pdf_text_correction": pdf_text_correction,
+                    "index_rag": True,
+                },
+                start=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return job
+
+    # ------------------------------------------------------------------
+    # GET /api/research/papers/import/batches
+    # ------------------------------------------------------------------
+    @app.get("/api/research/papers/import/batches")
+    async def list_paper_import_batches(limit: int = 20):
+        if paper_store is None:
+            raise HTTPException(status_code=503, detail="Paper store not available")
+        service = _paper_batch_service(
+            gateway=gateway,
+            paper_store=paper_store,
+            rag_client=rag_client,
+            memory_store=memory_store,
+        )
+        return {"batches": service.list_recent(limit=limit)}
+
+    # ------------------------------------------------------------------
+    # GET /api/research/papers/import/batches/{batch_id}
+    # ------------------------------------------------------------------
+    @app.get("/api/research/papers/import/batches/{batch_id}")
+    async def get_paper_import_batch(batch_id: str):
+        if paper_store is None:
+            raise HTTPException(status_code=503, detail="Paper store not available")
+        service = _paper_batch_service(
+            gateway=gateway,
+            paper_store=paper_store,
+            rag_client=rag_client,
+            memory_store=memory_store,
+        )
+        job = service.get_status(batch_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="paper import batch not found")
+        return job
 
     # ------------------------------------------------------------------
     # PATCH /api/research/papers/{paper_id}/status

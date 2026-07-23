@@ -463,6 +463,45 @@ def test_paper_file_import_can_queue_background_rag_indexing(tmp_path: Path):
     assert completed.extra["rag_status"]["chunk_count"] == 2
 
 
+def test_paper_batch_file_import_queues_multiple_files_with_compact_status(tmp_path: Path):
+    app, gateway = _app(tmp_path)
+
+    async def _run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            queued = await client.post(
+                "/api/research/papers/import/batch",
+                data={"collection": "batch", "tags": "rag,batch"},
+                files=[
+                    ("files", ("one.md", b"# First Batch Paper\n\nHybrid retrieval notes.", "text/markdown")),
+                    ("files", ("two.md", b"# Second Batch Paper\n\nAgent memory notes.", "text/markdown")),
+                ],
+            )
+            batch_id = queued.json()["batch_id"]
+            status = queued
+            for _ in range(30):
+                status = await client.get(f"/api/research/papers/import/batches/{batch_id}")
+                if status.json()["status"] in {"completed", "completed_with_errors", "failed"}:
+                    break
+                await asyncio.sleep(0.02)
+            listing = await client.get("/api/research/papers", params={"collection": "batch"})
+            return queued, status, listing
+
+    queued, status, listing = asyncio.run(_run())
+
+    assert queued.status_code == 200
+    assert queued.json()["summary"]["total"] == 2
+    data = status.json()
+    assert data["status"] == "completed"
+    assert data["summary"]["imported"] == 2
+    assert data["summary"]["failed"] == 0
+    assert {item["source_filename"] for item in data["items"]} == {"one.md", "two.md"}
+    assert listing.json()["count"] == 2
+    assert gateway._paper_store.count() == 2
+
+
 def test_paper_file_import_uses_source_url_for_auto_evidence_metadata(tmp_path: Path):
     app, gateway = _app(tmp_path)
 

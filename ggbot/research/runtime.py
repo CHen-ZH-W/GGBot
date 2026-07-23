@@ -132,6 +132,7 @@ def _register_research_memory(gateway: Any, workspace: Path) -> Any:
 def _register_paper_tools(gateway: Any, workspace: Path, config: Any) -> None:
     """Create paper store and register paper tools into ToolRegistry."""
     try:
+        from ggbot.research.papers.batch import PaperBatchIngestService
         from ggbot.research.papers.ingest import PaperMetadataEnricher
         from ggbot.research.papers.store import PaperStore
         from ggbot.research.papers.tools import create_paper_tools
@@ -158,6 +159,14 @@ def _register_paper_tools(gateway: Any, workspace: Path, config: Any) -> None:
                     max_pdf_parse_chars=max(1000, int(getattr(research, "pdf_parse_max_chars", 60000) or 60000)),
                 )
         gateway._paper_metadata_enricher = metadata_enricher  # type: ignore[attr-defined]
+        batch_service = PaperBatchIngestService(
+            workspace=workspace,
+            paper_store=paper_store,
+            rag_client=rag_client,
+            memory_store=getattr(gateway, "_research_memory_store", None),
+            metadata_enricher=metadata_enricher,
+        )
+        gateway._paper_batch_ingest_service = batch_service  # type: ignore[attr-defined]
 
         # Register paper tools
         tools = create_paper_tools(
@@ -165,6 +174,7 @@ def _register_paper_tools(gateway: Any, workspace: Path, config: Any) -> None:
             rag_client,
             getattr(gateway, "_research_memory_store", None),
             metadata_enricher,
+            batch_service,
         )
         gateway.agent_loop.tool_registry.register_many(tools)
         logger.info("Registered %d paper tool(s)", len(tools))

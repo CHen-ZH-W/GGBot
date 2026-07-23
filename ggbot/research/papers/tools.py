@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ggbot.bus.events import ToolResult
+from ggbot.research.papers.batch import PaperBatchIngestService
 from ggbot.research.papers.ingest import ingest_paper
 from ggbot.research.papers.store import PaperStore
 from ggbot.tools.base import Tool, ToolContext
@@ -609,6 +610,233 @@ class PaperIngestTool(Tool):
         )
 
 
+class PaperBatchIngestTool(Tool):
+    """Queue multiple papers without expanding the conversation context."""
+
+    def __init__(
+        self,
+        store: PaperStore,
+        rag_client: Any = None,
+        memory_store: Any = None,
+        metadata_enricher: Any = None,
+        batch_service: PaperBatchIngestService | None = None,
+    ) -> None:
+        self._store = store
+        self._rag = rag_client
+        self._memory = memory_store
+        self._metadata_enricher = metadata_enricher
+        self._batch_service = batch_service
+
+    @property
+    def name(self) -> str:
+        return "paper_batch_ingest"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Queue multiple local PDF/Markdown files or paper URLs for import. "
+            "Use this instead of repeated paper_ingest calls when importing several "
+            "papers; it returns only a compact batch summary and keeps per-paper "
+            "details in the batch status store."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "sources": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "pdf_path": {"type": "string", "description": "Local PDF/Markdown path."},
+                            "source_path": {"type": "string", "description": "Alias for pdf_path."},
+                            "source_url": {"type": "string", "description": "HTTP(S) paper URL."},
+                            "title": {"type": "string", "description": "Optional title for this source."},
+                            "authors": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Optional authors for this source.",
+                            },
+                            "doi": {"type": "string", "description": "Optional DOI."},
+                            "arxiv_id": {"type": "string", "description": "Optional arXiv ID."},
+                            "source_filename": {"type": "string", "description": "Original filename."},
+                        },
+                    },
+                    "description": "Paper sources to import. Do not include full paper text here.",
+                },
+                "collection": {"type": "string", "description": "Collection applied to every item."},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Tags applied to every item.",
+                },
+                "metadata_model": {
+                    "type": "boolean",
+                    "description": "Use a short, budgeted model pass for metadata extraction.",
+                    "default": True,
+                },
+                "metadata_preview_chars": {
+                    "type": "integer",
+                    "description": "Maximum per-paper text preview characters sent to metadata extraction.",
+                    "default": 2500,
+                },
+                "pdf_text_correction": {
+                    "type": "boolean",
+                    "description": "Enable expensive model PDF text correction during the batch.",
+                    "default": False,
+                },
+            },
+            "required": ["sources"],
+        }
+
+    @property
+    def read_only(self) -> bool:
+        return False
+
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        raw_sources = arguments.get("sources", [])
+        if not isinstance(raw_sources, list) or not raw_sources:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="At least one paper source is required.",
+                is_error=True,
+            )
+        items = []
+        for index, source in enumerate(raw_sources, 1):
+            if not isinstance(source, dict):
+                return ToolResult(
+                    tool_call_id="",
+                    name=self.name,
+                    output=f"Source {index} must be an object.",
+                    is_error=True,
+                )
+            if not (source.get("pdf_path") or source.get("source_path") or source.get("source_url")):
+                return ToolResult(
+                    tool_call_id="",
+                    name=self.name,
+                    output=f"Source {index} needs pdf_path, source_path, or source_url.",
+                    is_error=True,
+                )
+            items.append(dict(source))
+        options = {
+            "collection": str(arguments.get("collection", "")),
+            "tags": arguments.get("tags", []),
+            "metadata_model": arguments.get("metadata_model", True),
+            "metadata_preview_chars": arguments.get("metadata_preview_chars", 2500),
+            "pdf_text_correction": arguments.get("pdf_text_correction", False),
+            "index_rag": True,
+        }
+        try:
+            service = self._service(ctx)
+            job = service.create_batch(items, options=options, start=True)
+        except ValueError as exc:
+            return ToolResult(tool_call_id="", name=self.name, output=str(exc), is_error=True)
+        summary = job.get("summary", {})
+        return ToolResult(
+            tool_call_id="",
+            name=self.name,
+            output=(
+                f"Paper batch queued: {summary.get('total', len(items))} item(s). "
+                f"Batch ID: {job.get('batch_id')}. "
+                "Use paper_batch_status with this ID for progress."
+            ),
+        )
+
+    def _service(self, ctx: ToolContext) -> PaperBatchIngestService:
+        if self._batch_service is None:
+            self._batch_service = PaperBatchIngestService(
+                workspace=ctx.workspace,
+                paper_store=self._store,
+                rag_client=self._rag,
+                memory_store=self._memory,
+                metadata_enricher=self._metadata_enricher,
+            )
+        return self._batch_service
+
+
+class PaperBatchStatusTool(Tool):
+    """Read compact status for a paper import batch."""
+
+    def __init__(
+        self,
+        store: PaperStore,
+        rag_client: Any = None,
+        memory_store: Any = None,
+        metadata_enricher: Any = None,
+        batch_service: PaperBatchIngestService | None = None,
+    ) -> None:
+        self._store = store
+        self._rag = rag_client
+        self._memory = memory_store
+        self._metadata_enricher = metadata_enricher
+        self._batch_service = batch_service
+
+    @property
+    def name(self) -> str:
+        return "paper_batch_status"
+
+    @property
+    def description(self) -> str:
+        return "Check a compact status summary for a queued paper batch import."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string", "description": "Batch ID returned by paper_batch_ingest."},
+            },
+            "required": ["batch_id"],
+        }
+
+    @property
+    def read_only(self) -> bool:
+        return True
+
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        batch_id = str(arguments.get("batch_id", "")).strip()
+        if not batch_id:
+            return ToolResult(tool_call_id="", name=self.name, output="batch_id is required.", is_error=True)
+        service = self._service(ctx)
+        job = service.get_status(batch_id)
+        if job is None:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"Paper batch '{batch_id}' not found.",
+                is_error=True,
+            )
+        summary = job.get("summary", {})
+        return ToolResult(
+            tool_call_id="",
+            name=self.name,
+            output=(
+                f"Paper batch {batch_id}: {job.get('status')} | "
+                f"total={summary.get('total', 0)}, "
+                f"queued={summary.get('queued', 0)}, "
+                f"running={summary.get('running', 0)}, "
+                f"indexing={summary.get('indexing', 0)}, "
+                f"imported={summary.get('imported', 0)}, "
+                f"duplicates={summary.get('duplicates', 0)}, "
+                f"failed={summary.get('failed', 0)}."
+            ),
+        )
+
+    def _service(self, ctx: ToolContext) -> PaperBatchIngestService:
+        if self._batch_service is None:
+            self._batch_service = PaperBatchIngestService(
+                workspace=ctx.workspace,
+                paper_store=self._store,
+                rag_client=self._rag,
+                memory_store=self._memory,
+                metadata_enricher=self._metadata_enricher,
+            )
+        return self._batch_service
+
+
 class PaperRAGStatusTool(Tool):
     """Inspect the local paper RAG index."""
 
@@ -885,6 +1113,7 @@ def create_paper_tools(
     rag_client: Any = None,
     memory_store: Any = None,
     metadata_enricher: Any = None,
+    batch_service: PaperBatchIngestService | None = None,
 ) -> list[Tool]:
     """Create all paper tools bound to the given store and RAG client."""
     return [
@@ -893,6 +1122,8 @@ def create_paper_tools(
         PaperReadTool(store),
         PaperCiteTool(store),
         PaperIngestTool(store, rag_client, memory_store, metadata_enricher),
+        PaperBatchIngestTool(store, rag_client, memory_store, metadata_enricher, batch_service),
+        PaperBatchStatusTool(store, rag_client, memory_store, metadata_enricher, batch_service),
         PaperRAGStatusTool(rag_client),
         PaperRAGReindexTool(rag_client),
     ]

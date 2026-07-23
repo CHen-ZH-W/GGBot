@@ -78,9 +78,9 @@
                 </div>
                 <div class="papers-import">
                   <form id="paperImportForm" class="paper-import-form">
-                    <input class="file-input" type="file" id="paperImportFile" accept=".pdf,.md,.markdown,application/pdf,text/markdown,text/plain">
-                    <label class="file-picker-btn secondary-btn" for="paperImportFile">Choose file</label>
-                    <span class="file-picker-name" id="paperImportFileName">PDF or Markdown</span>
+                    <input class="file-input" type="file" id="paperImportFile" accept=".pdf,.md,.markdown,application/pdf,text/markdown,text/plain" multiple>
+                    <label class="file-picker-btn secondary-btn" for="paperImportFile">Choose files</label>
+                    <span class="file-picker-name" id="paperImportFileName">PDF or Markdown files</span>
                     <input type="text" id="paperImportTitle" placeholder="Title">
                     <input type="text" id="paperImportAuthors" placeholder="Authors">
                     <input type="text" id="paperImportTags" placeholder="Tags">
@@ -131,7 +131,6 @@
                 </div>
               </div>
               <div class="report-controls">
-                <span id="reportScheduleSummary" class="report-schedule-summary"></span>
                 <span id="reportGenerateStatus" class="watcher-form-status"></span>
               </div>
               <div class="watcher-card-grid report-card-grid" id="watcherReportCards"></div>
