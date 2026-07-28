@@ -16,7 +16,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -333,23 +333,39 @@ class CronManager:
         for job in list(self.jobs.values()):
             if not job.is_due(now):
                 continue
+            scheduled_run = job.next_run
             job.mark_run(now)
             self._save()
-            await self._execute_job(job, gateway)
+            await self._execute_job(job, gateway, scheduled_run=scheduled_run)
             executed += 1
         return executed
 
-    async def _execute_job(self, job: CronJob, gateway: Any) -> None:
+    async def _execute_job(
+        self,
+        job: CronJob,
+        gateway: Any,
+        *,
+        scheduled_run: float | None = None,
+    ) -> None:
         """Publish a synthetic inbound message for a cron job."""
         logger.info("Executing cron job %s for %s:%s", job.job_id, job.channel, job.chat_id)
+        scheduled_run = scheduled_run or job.last_run or time.time()
+        scheduled_run_at = datetime.fromtimestamp(scheduled_run, UTC).isoformat()
+        text = (
+            job.text
+            .replace("{{cron_scheduled_run}}", str(scheduled_run))
+            .replace("{{cron_scheduled_run_at}}", scheduled_run_at)
+        )
         inbound = InboundMessage(
-            text=job.text,
+            text=text,
             channel=job.channel,
             chat_id=job.chat_id,
             metadata={
                 **job.metadata,
                 "is_cron": True,
                 "cron_job_id": job.job_id,
+                "cron_scheduled_run": scheduled_run,
+                "cron_scheduled_run_at": scheduled_run_at,
             },
         )
         try:

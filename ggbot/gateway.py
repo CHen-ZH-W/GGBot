@@ -55,6 +55,8 @@ class Gateway:
         # Delta merging: session_key -> accumulated text
         self._delta_buffers: dict[str, str] = {}
         self._delta_timers: dict[str, asyncio.TimerHandle] = {}
+        self._delta_flush_tasks: set[asyncio.Task[None]] = set()
+        self._delta_flush_locks: dict[str, asyncio.Lock] = {}
 
         # Cron + Heartbeat
         self.cron_manager = CronManager(agent_loop.config.workspace_path)
@@ -108,6 +110,12 @@ class Gateway:
 
     async def stop(self) -> None:
         """Stop all channels, heartbeat, MCP client, and the message bus."""
+        for timer in self._delta_timers.values():
+            timer.cancel()
+        self._delta_timers.clear()
+        if self._delta_flush_tasks:
+            await asyncio.gather(*tuple(self._delta_flush_tasks), return_exceptions=True)
+
         # Flush all pending deltas
         for session_key in list(self._delta_buffers.keys()):
             await self._flush_delta(session_key)
@@ -132,6 +140,65 @@ class Gateway:
     async def publish(self, inbound: InboundMessage) -> None:
         """Publish an inbound message to the bus."""
         await self.message_bus.publish(inbound)
+
+    async def notify_session(
+        self,
+        session_key: str,
+        text: str,
+        *,
+        channel_name: str = "",
+        metadata: dict[str, Any] | None = None,
+        event_id: str = "",
+    ) -> bool:
+        """Persist and deliver a background event to its originating session."""
+        append_message = getattr(self.agent_loop, "append_background_message", None)
+        if not callable(append_message):
+            logger.warning(
+                "Cannot persist background notification for %s: unsupported agent loop",
+                session_key,
+            )
+            return False
+        persisted = await append_message(
+            session_key,
+            text,
+            metadata=metadata,
+            event_id=event_id,
+        )
+        if not persisted:
+            logger.warning(
+                "Cannot persist background notification for missing session %s",
+                session_key,
+            )
+            return False
+
+        derived_channel, separator, derived_chat_id = session_key.partition(":")
+        target_channel_name = channel_name or derived_channel
+        chat_id = derived_chat_id if separator else session_key
+        channel = self.channels.get(target_channel_name)
+        if channel is None:
+            logger.info(
+                "Background notification for %s persisted without live channel delivery",
+                session_key,
+            )
+            return True
+        try:
+            await channel.send(
+                OutboundMessage(
+                    text=text,
+                    message_type=OutboundMessageType.TEXT,
+                    session_key=session_key,
+                    channel=target_channel_name,
+                    chat_id=chat_id,
+                    metadata=dict(metadata or {}),
+                )
+            )
+        except Exception:
+            # The durable session message remains available after reconnect.
+            logger.exception(
+                "Live background notification delivery failed for %s",
+                session_key,
+            )
+        return True
 
     async def _agent_runner(
         self,
@@ -169,14 +236,38 @@ class Gateway:
         loop = asyncio.get_event_loop()
         self._delta_timers[session_key] = loop.call_later(
             self.delta_debounce_ms / 1000.0,
-            lambda sk=session_key: asyncio.create_task(self._flush_delta(sk)),
+            self._start_delta_flush,
+            session_key,
         )
+
+    def _start_delta_flush(self, session_key: str) -> None:
+        """Run a timer-triggered flush and always retrieve its result."""
+        task = asyncio.create_task(
+            self._flush_delta(session_key),
+            name=f"delta-flush:{session_key}",
+        )
+        self._delta_flush_tasks.add(task)
+        task.add_done_callback(self._finish_delta_flush)
+
+    def _finish_delta_flush(self, task: asyncio.Task[None]) -> None:
+        self._delta_flush_tasks.discard(task)
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Unexpected delta flush task failure")
 
     async def _flush_delta(self, session_key: str) -> None:
         """Send accumulated delta text to the appropriate channel."""
+        lock = self._delta_flush_locks.setdefault(session_key, asyncio.Lock())
+        async with lock:
+            await self._flush_delta_locked(session_key)
+
+    async def _flush_delta_locked(self, session_key: str) -> None:
+        """Flush one session while preserving delta order across retries."""
         if session_key not in self._delta_buffers:
             return
-
         text = self._delta_buffers.pop(session_key)
         self._delta_timers.pop(session_key, None)
 
@@ -197,7 +288,24 @@ class Gateway:
             chat_id=chat_id,
             metadata={"is_delta": True},
         )
-        await channel.send_delta(msg)
+        try:
+            await channel.send_delta(msg)
+        except asyncio.CancelledError:
+            self._restore_delta(session_key, text)
+            raise
+        except Exception:
+            self._restore_delta(session_key, text)
+            logger.exception(
+                "Delta delivery failed for %s; buffered text retained",
+                session_key,
+            )
+
+    def _restore_delta(self, session_key: str, text: str) -> None:
+        """Put an undelivered chunk back before newer buffered text."""
+        self._delta_buffers[session_key] = text + self._delta_buffers.get(
+            session_key,
+            "",
+        )
 
     # ------------------------------------------------------------------
     # Authorization / Pairing

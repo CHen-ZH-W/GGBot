@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import html
 import ipaddress
 import json
 import logging
@@ -10,9 +12,10 @@ import shutil
 import socket
 import uuid
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
@@ -26,6 +29,8 @@ logger = logging.getLogger(__name__)
 ALLOWED_PAPER_EXTENSIONS = frozenset({".pdf", ".md", ".markdown"})
 MAX_AUTO_TAGS = 5
 PDF_PARSE_SEGMENT_CHARS = 6000
+_PAPER_DOWNLOAD_RETRY_DELAYS = (0.5, 1.5)
+_PAPER_DOWNLOAD_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 _SOURCE_TYPE_ALIASES = {
     "paper": "paper",
     "academic_paper": "paper",
@@ -222,14 +227,35 @@ class PaperMetadataEnricher:
             "deterministic_parse": _metadata_to_dict(extracted),
             "text_preview": text_preview[: self.max_preview_chars],
         }
+        json_template = {
+            "title": "",
+            "authors": [],
+            "venue": "",
+            "year": None,
+            "arxiv_id": "",
+            "doi": "",
+            "tags": [],
+            "source_type": "",
+            "evidence_type": "",
+            "authority_level": "",
+            "organization": "",
+            "version": "",
+            "published_at": "",
+            "implementation_status": "",
+            "topic_tags": [],
+            "tech_stack": [],
+        }
         messages = [
             AgentMessage(
                 role=MessageRole.SYSTEM,
                 content=(
                     "You extract metadata for a local research-paper library. "
-                    "Call the set_paper_metadata tool with supported fields when tools are available. "
                     "Return exactly one valid JSON object and nothing else. "
                     "Start with { and end with }. Do not use Markdown, prose, bullets, or tables. "
+                    "Use every key from the supplied JSON template exactly once. "
+                    "Use JSON strings for scalar text, arrays of strings for list fields, "
+                    "and an integer or null for year. Use empty strings, empty arrays, or null "
+                    "when evidence is unavailable. Never leave JSON unfinished. "
                     "Do not invent DOI, arXiv IDs, organizations, dates, versions, or authors; "
                     "leave a field empty when it is not supported by the title, URL, metadata, or text. "
                     "Treat deterministic_parse as fallible parser output, not as authoritative truth. "
@@ -242,7 +268,11 @@ class PaperMetadataEnricher:
                     "Use source_type only from: paper, tech_report, company_blog, personal_blog. "
                     "Use evidence_type as a short role such as theory, benchmark, production, practice, or reference. "
                     "Use authority_level as peer_reviewed, official, practitioner, or unknown. "
-                    "Tags must be 3-5 concise lowercase topical tags useful in a paper library. "
+                    "tags is the primary 3-5 item list shown and filtered in the paper library. "
+                    "topic_tags is a secondary list of narrower retrieval facets; it may overlap with tags "
+                    "but must not replace tags. When the text provides enough evidence, do not leave tags empty "
+                    "merely because topic_tags is populated. "
+                    "Tags must be concise lowercase topical labels. "
                     "Prefer methods, tasks, datasets, systems, and technical themes; avoid generic "
                     "tags such as paper, research, ai, model, method, or study."
                 ),
@@ -250,24 +280,52 @@ class PaperMetadataEnricher:
             AgentMessage(
                 role=MessageRole.USER,
                 content=(
-                    "Extract these JSON fields: title, authors, venue, year, arxiv_id, doi, "
-                    "tags, source_type, evidence_type, authority_level, organization, version, "
-                    "published_at, implementation_status, topic_tags, tech_stack.\n\n"
+                    "Fill this exact JSON template:\n"
+                    f"{json.dumps(json_template, ensure_ascii=False)}\n\n"
                     f"Input:\n{json.dumps(payload, ensure_ascii=False)}"
                 ),
             ),
         ]
         response = await self.provider.chat(
             messages,
-            tools=[_metadata_tool_schema()],
+            tools=None,
             model=self.model,
             temperature=0.0,
-            max_tokens=900,
+            max_tokens=None,
         )
-        for tool_call in response.tool_calls:
-            if tool_call.name == "set_paper_metadata":
-                return _metadata_from_dict(tool_call.arguments)
-        return _metadata_from_model_response(response.content or "")
+        raw = response.content or ""
+        try:
+            return _metadata_from_model_response(raw)
+        except ValueError:
+            repair_messages = [
+                *messages,
+                AgentMessage(
+                    role=MessageRole.ASSISTANT,
+                    content=raw or "(empty response)",
+                ),
+                AgentMessage(
+                    role=MessageRole.USER,
+                    content=(
+                        "The previous response was not one complete valid JSON object. "
+                        "Return the corrected complete JSON object now. Preserve supported "
+                        "values, fill missing template keys with empty values, and output "
+                        "nothing except JSON."
+                    ),
+                ),
+            ]
+            repaired = await self.provider.chat(
+                repair_messages,
+                tools=None,
+                model=self.model,
+                temperature=0.0,
+                max_tokens=None,
+            )
+            try:
+                return _metadata_from_model_response(repaired.content or "")
+            except ValueError as exc:
+                raise ValueError(
+                    "metadata model returned unusable structured output after one repair"
+                ) from exc
 
     async def correct_pdf_text(
         self,
@@ -354,6 +412,10 @@ def extract_paper_text(path: str | Path) -> str:
         raise
 
 
+class PaperSourceDownloadError(OSError):
+    """A paper URL could not be downloaded after transport retries."""
+
+
 async def download_paper_source(url: str, destination_dir: Path) -> Path:
     if not url.startswith(("http://", "https://")):
         raise ValueError("source_url must start with http:// or https://")
@@ -362,28 +424,81 @@ async def download_paper_source(url: str, destination_dir: Path) -> Path:
 
     parsed = httpx.URL(url)
     suffix = Path(parsed.path).suffix.lower()
-    if suffix not in ALLOWED_PAPER_EXTENSIONS:
-        raise ValueError("source_url must point to a .pdf, .md, or .markdown file")
-
     destination_dir.mkdir(parents=True, exist_ok=True)
-    dest = destination_dir / f"remote-{uuid.uuid4().hex[:12]}{suffix}"
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
-        resp = await client.get(url, headers={"User-Agent": "ggbot/0.1"})
-        redirects = 0
-        while resp.is_redirect and redirects < 5:
-            location = resp.headers.get("location")
-            if not location:
-                break
-            next_url = str(resp.request.url.join(location))
-            if _is_blocked_host(next_url):
-                raise ValueError("Redirect blocked: target is an internal address")
-            resp = await client.send(resp.next_request())
-            redirects += 1
+    async with httpx.AsyncClient(timeout=_PAPER_DOWNLOAD_TIMEOUT, follow_redirects=False) as client:
+        resp = await _download_response_with_retries(client, url)
         if resp.is_redirect:
             raise ValueError("Too many redirects while downloading paper")
         resp.raise_for_status()
-        dest.write_bytes(resp.content)
+        content_type = resp.headers.get("content-type", "").lower()
+        resolved_suffix = _remote_source_suffix(suffix, content_type)
+        if not resolved_suffix:
+            raise ValueError("source_url must point to a PDF, Markdown, or HTML article page")
+        dest = destination_dir / f"remote-{uuid.uuid4().hex[:12]}{resolved_suffix}"
+        if ("html" in content_type or suffix in {".htm", ".html"}) and resolved_suffix == ".md":
+            dest.write_text(
+                _html_to_markdown_document(resp.text, source_url=str(resp.request.url)),
+                encoding="utf-8",
+            )
+        else:
+            dest.write_bytes(resp.content)
     return dest
+
+
+async def _download_response_with_retries(
+    client: httpx.AsyncClient,
+    url: str,
+) -> httpx.Response:
+    attempts = len(_PAPER_DOWNLOAD_RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return await _download_response_once(client, url)
+        except httpx.TransportError as exc:
+            detail = _exception_summary(exc)
+            if attempt >= attempts:
+                raise PaperSourceDownloadError(
+                    f"Could not download paper source {url} after {attempts} attempts: "
+                    f"{detail}. Check network and HTTPS proxy settings."
+                ) from exc
+            delay = _PAPER_DOWNLOAD_RETRY_DELAYS[attempt - 1]
+            logger.warning(
+                "Paper source download attempt %d/%d failed for %s; "
+                "retrying in %.1fs: %s",
+                attempt,
+                attempts,
+                url,
+                delay,
+                detail,
+            )
+            await asyncio.sleep(delay)
+    raise AssertionError("paper download retry loop exited unexpectedly")
+
+
+async def _download_response_once(
+    client: httpx.AsyncClient,
+    url: str,
+) -> httpx.Response:
+    resp = await client.get(url, headers={"User-Agent": "ggbot/0.1"})
+    redirects = 0
+    while resp.is_redirect and redirects < 5:
+        location = resp.headers.get("location")
+        if not location:
+            break
+        next_url = str(resp.request.url.join(location))
+        if _is_blocked_host(next_url):
+            raise ValueError("Redirect blocked: target is an internal address")
+        next_request = resp.next_request
+        if next_request is None:
+            raise ValueError("Redirect target is missing")
+        resp = await client.send(next_request)
+        redirects += 1
+    return resp
+
+
+def _exception_summary(exc: BaseException) -> str:
+    message = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {message}" if message else name
 
 
 async def ingest_paper(
@@ -400,6 +515,7 @@ async def ingest_paper(
     source_url: str = "",
     source_filename: str = "",
     collection: str = "",
+    collection_id: str = "",
     tags: list[str] | None = None,
     source_type: str = "",
     evidence_type: str = "",
@@ -416,14 +532,24 @@ async def ingest_paper(
     metadata_enricher: Any = None,
     index_rag: bool = True,
 ) -> PaperIngestResult:
-    clean_collection = collection.strip()
-    existing = store.find_duplicate(
+    target_collection = store.resolve_collection(
+        collection=collection,
+        collection_id=collection_id,
+    )
+    clean_collection = (
+        store.collection_path(target_collection.collection_id)
+        if target_collection is not None
+        else ""
+    )
+    clean_collection_id = target_collection.collection_id if target_collection is not None else ""
+    duplicate_match = store.find_duplicate_match(
         arxiv_id=arxiv_id,
         doi=doi,
         source_url=source_url,
         title=title,
     )
-    if existing is not None:
+    if duplicate_match is not None:
+        existing = duplicate_match.paper
         _delete_duplicate_managed_source(source_path, workspace)
         return PaperIngestResult(
             paper=existing,
@@ -431,6 +557,7 @@ async def ingest_paper(
                 "indexed": False,
                 "duplicate": True,
                 "existing_paper_id": existing.paper_id,
+                "duplicate_reason": duplicate_match.matched_by,
             },
             duplicate=True,
         )
@@ -476,19 +603,36 @@ async def ingest_paper(
 
     clean_source_filename = Path(source_filename).name.strip() if source_filename else ""
     filename_title = Path(clean_source_filename).stem if clean_source_filename else ""
-    clean_title = (
-        title.strip()
-        or bibliographic_metadata.title
-        or filename_title
-        or (resolved_source.stem if resolved_source else "")
-    )
+    explicit_title = title.strip()
+    if explicit_title:
+        clean_title = explicit_title
+        title_source = "manual"
+    elif source_url and extracted.title:
+        # For downloaded web articles, the page heading is stronger title evidence
+        # than a generative rewrite and avoids cross-item model contamination.
+        clean_title = extracted.title
+        title_source = "parsed"
+    elif bibliographic_metadata.title:
+        clean_title = bibliographic_metadata.title
+        title_source = "model" if model_metadata.title else "parsed"
+    elif filename_title:
+        clean_title = filename_title
+        title_source = "filename"
+    else:
+        clean_title = resolved_source.stem if resolved_source else ""
+        title_source = "filename" if clean_title else ""
     if not clean_title:
         raise ValueError("title is required when no paper file is available for metadata extraction")
     clean_authors = authors or bibliographic_metadata.authors or []
     clean_venue = venue or bibliographic_metadata.venue
     clean_arxiv_id = arxiv_id or model_metadata.arxiv_id or extracted.arxiv_id or _match_arxiv(source_url)
     clean_doi = doi or model_metadata.doi or extracted.doi
-    year_from_published_at = _parse_year(model_metadata.published_at or extracted.published_at)
+    year_from_published_at = _parse_year(
+        published_at
+        or model_metadata.published_at
+        or extracted.published_at
+        or _infer_date(source_url)
+    )
     year_from_arxiv_id = _year_from_arxiv_id(clean_arxiv_id)
     context_year, context_year_source = _year_from_named_context(
         title=clean_title,
@@ -542,6 +686,8 @@ async def ingest_paper(
             evidence_metadata["metadata_model_error"] = model_error[:300]
     if clean_source_filename:
         evidence_metadata["source_filename"] = clean_source_filename
+    if title_source:
+        evidence_metadata["title_source"] = title_source
     if year_source:
         evidence_metadata["year_source"] = year_source
     else:
@@ -552,13 +698,15 @@ async def ingest_paper(
         evidence_metadata=evidence_metadata,
     )
 
-    existing = store.find_duplicate(
+    dedup_title = explicit_title or extracted.title or clean_title
+    duplicate_match = store.find_duplicate_match(
         arxiv_id=clean_arxiv_id,
         doi=clean_doi,
         source_url=source_url,
-        title=clean_title,
+        title=dedup_title,
     )
-    if existing is not None:
+    if duplicate_match is not None:
+        existing = duplicate_match.paper
         if downloaded_source:
             _delete_duplicate_managed_source(resolved_source, workspace)
         else:
@@ -569,6 +717,7 @@ async def ingest_paper(
                 "indexed": False,
                 "duplicate": True,
                 "existing_paper_id": existing.paper_id,
+                "duplicate_reason": duplicate_match.matched_by,
             },
             duplicate=True,
         )
@@ -599,6 +748,7 @@ async def ingest_paper(
         source_url=source_url,
         pdf_path=str(resolved_source or ""),
         collection=clean_collection,
+        collection_id=clean_collection_id,
         tags=clean_tags,
         extra={
             "source_kind": "url" if source_url else "file" if resolved_source else "metadata",
@@ -781,9 +931,18 @@ def _normalise_tags(
 ) -> list[str]:
     explicit = _clean_tags(explicit_tags, filter_generic=False)
     if explicit:
+        evidence_metadata["tags_source"] = "manual"
         return explicit[:MAX_AUTO_TAGS]
     provided = _clean_tags(extracted_tags, filter_generic=True)
-    return provided[:MAX_AUTO_TAGS]
+    if provided:
+        evidence_metadata["tags_source"] = "tags"
+        return provided[:MAX_AUTO_TAGS]
+    topic_tags = _clean_tags(evidence_metadata.get("topic_tags"), filter_generic=True)
+    if topic_tags:
+        evidence_metadata["tags_source"] = "topic_tags"
+        return topic_tags[:MAX_AUTO_TAGS]
+    evidence_metadata["tags_source"] = "empty"
+    return []
 
 
 async def _enrich_metadata(
@@ -824,7 +983,7 @@ async def _enrich_metadata(
         return ExtractedPaperMetadata(), "metadata enricher returned an unsupported result"
     except Exception as exc:
         if isinstance(exc, ValueError) and str(exc).startswith("metadata model"):
-            message = "metadata model returned unusable structured output"
+            message = str(exc)
             logger.info("Paper metadata model enrichment skipped: %s", message)
             return ExtractedPaperMetadata(), message
         logger.warning("Paper metadata model enrichment failed: %s", exc)
@@ -927,41 +1086,6 @@ def _metadata_to_dict(metadata: ExtractedPaperMetadata) -> dict[str, Any]:
         "implementation_status": metadata.implementation_status,
         "topic_tags": metadata.topic_tags or [],
         "tech_stack": metadata.tech_stack or [],
-    }
-
-
-def _metadata_tool_schema() -> dict[str, Any]:
-    return {
-        "name": "set_paper_metadata",
-        "description": "Return conservative metadata extracted from a research paper.",
-        "parameters": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "title": {"type": "string"},
-                "authors": {"type": "array", "items": {"type": "string"}},
-                "venue": {"type": "string"},
-                "year": {"type": "integer"},
-                "arxiv_id": {"type": "string"},
-                "doi": {"type": "string"},
-                "tags": {"type": "array", "items": {"type": "string"}},
-                "source_type": {
-                    "type": "string",
-                    "enum": ["", "paper", "tech_report", "company_blog", "personal_blog"],
-                },
-                "evidence_type": {"type": "string"},
-                "authority_level": {
-                    "type": "string",
-                    "enum": ["", "peer_reviewed", "official", "practitioner", "unknown"],
-                },
-                "organization": {"type": "string"},
-                "version": {"type": "string"},
-                "published_at": {"type": "string"},
-                "implementation_status": {"type": "string"},
-                "topic_tags": {"type": "array", "items": {"type": "string"}},
-                "tech_stack": {"type": "array", "items": {"type": "string"}},
-            },
-        },
     }
 
 
@@ -1086,8 +1210,12 @@ _MODEL_FIELD_ALIASES = {
     "organization": "organization",
     "version": "version",
     "published_at": "published_at",
+    "published": "published_at",
+    "published_on": "published_at",
     "publication_date": "published_at",
     "date": "published_at",
+    "date_published": "published_at",
+    "datepublished": "published_at",
     "implementation_status": "implementation_status",
     "topic_tags": "topic_tags",
     "tech_stack": "tech_stack",
@@ -1140,10 +1268,23 @@ def _normalise_model_field_key(key: str) -> str:
 
 
 def _clean_loose_model_value(value: str) -> str:
-    cleaned = value.strip().strip("`").strip()
-    if (cleaned.startswith('"') and cleaned.endswith('"')) or (cleaned.startswith("'") and cleaned.endswith("'")):
-        cleaned = cleaned[1:-1].strip()
-    if cleaned.casefold() in {"", "unknown", "none", "n/a", "null"}:
+    return _clean_metadata_scalar(value.strip().strip("`").strip())
+
+
+def _clean_metadata_scalar(value: str) -> str:
+    cleaned = value.strip().strip("\"'").strip()
+    if cleaned.casefold() in {
+        "",
+        "-",
+        "unknown",
+        "none",
+        "n/a",
+        "na",
+        "null",
+        "not available",
+        "not specified",
+        "unspecified",
+    }:
         return ""
     return cleaned
 
@@ -1153,7 +1294,7 @@ def _model_str(value: Any) -> str:
         return ""
     if isinstance(value, (list, dict)):
         return ""
-    return str(value).strip()
+    return _clean_metadata_scalar(str(value))
 
 
 def _model_authors(value: Any) -> list[str]:
@@ -1334,6 +1475,519 @@ def _text_preview(path: Path | None, max_chars: int = 8000) -> str:
         return ""
 
 
+def _remote_source_suffix(path_suffix: str, content_type: str) -> str:
+    suffix = path_suffix.lower()
+    if suffix in ALLOWED_PAPER_EXTENSIONS:
+        return suffix
+    if suffix in {".htm", ".html"}:
+        return ".md"
+    content_type = content_type.lower()
+    if "pdf" in content_type:
+        return ".pdf"
+    if "markdown" in content_type or "text/plain" in content_type:
+        return ".md"
+    if "html" in content_type:
+        return ".md"
+    return ""
+
+
+def _html_to_markdown_document(html_text: str, *, source_url: str) -> str:
+    title = _html_document_title(html_text)
+    text = _html_to_markdown(html_text, source_url=source_url)
+    if title:
+        title_line = f"# {title.strip()}"
+        text = _remove_duplicate_markdown_title(text, title)
+    else:
+        path_title = Path(unquote(urlparse(source_url).path)).stem.replace("-", " ").strip()
+        title_line = f"# {path_title or 'Imported Web Article'}"
+    parts = [title_line, f"Source: [{source_url}]({source_url})"]
+    if text:
+        parts.append(text)
+    return "\n\n".join(parts).strip() + "\n"
+
+
+def _html_document_title(html_text: str) -> str:
+    for pattern in (
+        r"<h1[^>]*>([\s\S]*?)</h1>",
+        r"<title[^>]*>([\s\S]*?)</title>",
+    ):
+        match = re.search(pattern, html_text, flags=re.I)
+        if match:
+            title = _html_inline_text(match.group(1))
+            if title:
+                return title
+    return ""
+
+
+def _html_inline_text(html_text: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", html_text)
+    text = re.sub(r"\s+", " ", text)
+    return _normalise_markdown_text(html.unescape(text)).strip()
+
+
+class _HTMLRootProbe(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.roots: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"article", "main", "body"}:
+            self.roots.add(tag.lower())
+
+
+class _HTMLMarkdownRenderer(HTMLParser):
+    _VOID_TAGS = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+    _SKIP_TAGS = {
+        "script",
+        "style",
+        "noscript",
+        "svg",
+        "canvas",
+        "head",
+        "template",
+        "nav",
+        "footer",
+        "aside",
+        "form",
+        "button",
+        "select",
+        "textarea",
+    }
+    _NOISE_TOKENS = {
+        "advertisement",
+        "breadcrumbs",
+        "cookie",
+        "comments",
+        "newsletter",
+        "related",
+        "share",
+        "sharing",
+        "sidebar",
+        "social",
+    }
+
+    def __init__(self, *, source_url: str, root_tag: str | None) -> None:
+        super().__init__(convert_charrefs=True)
+        self.source_url = source_url
+        self.root_tag = root_tag
+        self.parts: list[str] = []
+        self.active = root_tag is None
+        self.root_seen = False
+        self.root_depth = 0
+        self.skip_depth = 0
+        self.heading_depth = 0
+        self.list_stack: list[dict[str, int | str]] = []
+        self.link_stack: list[str] = []
+        self.pre_buffer: list[str] | None = None
+        self.pre_language = ""
+        self.blockquote_starts: list[int] = []
+        self.table_rows: list[list[tuple[str, bool]]] | None = None
+        self.table_row: list[tuple[str, bool]] | None = None
+        self.table_cell: list[str] | None = None
+        self.table_cell_header = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        attributes = {key.lower(): value or "" for key, value in attrs}
+        if not self.active:
+            if not self.root_seen and tag == self.root_tag:
+                self.active = True
+                self.root_seen = True
+                self.root_depth = 1
+            return
+        if self.root_tag and tag == self.root_tag:
+            self.root_depth += 1
+
+        if self.skip_depth:
+            if tag not in self._VOID_TAGS:
+                self.skip_depth += 1
+            return
+        if self._is_noise_element(tag, attributes):
+            if tag not in self._VOID_TAGS:
+                self.skip_depth = 1
+            return
+        if self.pre_buffer is not None:
+            if tag == "br":
+                self.pre_buffer.append("\n")
+            elif tag == "code" and not self.pre_language:
+                self.pre_language = self._code_language(attributes)
+            return
+        if self.table_rows is not None:
+            self._start_table_tag(tag)
+            return
+
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._block_break()
+            self.parts.append("#" * int(tag[1]) + " ")
+            self.heading_depth += 1
+        elif tag in {"p", "div", "section", "figure", "details"}:
+            if not self.heading_depth:
+                self._block_break()
+        elif tag == "br":
+            if self.heading_depth:
+                self._space()
+            else:
+                self._line_break()
+        elif tag == "hr":
+            self._block_break()
+            self.parts.append("---")
+            self._block_break()
+        elif tag in {"ul", "ol"}:
+            if self.list_stack:
+                self._line_break()
+            else:
+                self._block_break()
+            start = int(attributes.get("start", "1")) if attributes.get("start", "").isdigit() else 1
+            self.list_stack.append({"tag": tag, "index": start})
+        elif tag == "li":
+            self._line_break()
+            depth = max(len(self.list_stack) - 1, 0)
+            current = self.list_stack[-1] if self.list_stack else {"tag": "ul", "index": 1}
+            if current["tag"] == "ol":
+                prefix = f"{current['index']}. "
+                current["index"] = int(current["index"]) + 1
+            else:
+                prefix = "- "
+            self.parts.append("  " * depth + prefix)
+        elif tag == "blockquote":
+            self._block_break()
+            self.blockquote_starts.append(len(self.parts))
+        elif tag == "pre":
+            self._block_break()
+            self.pre_buffer = []
+            self.pre_language = self._code_language(attributes)
+        elif tag == "code":
+            self.parts.append("`")
+        elif tag in {"strong", "b"}:
+            self.parts.append("**")
+        elif tag in {"em", "i"}:
+            self.parts.append("*")
+        elif tag in {"del", "s", "strike"}:
+            self.parts.append("~~")
+        elif tag == "a":
+            href = _normalise_article_url(attributes.get("href", ""), self.source_url)
+            self.link_stack.append(href)
+            if href:
+                self.parts.append("[")
+        elif tag == "img":
+            src = (
+                attributes.get("src", "")
+                or attributes.get("data-src", "")
+                or attributes.get("data-original", "")
+            )
+            src = _normalise_article_url(src, self.source_url)
+            if src:
+                alt = _escape_markdown_label(attributes.get("alt", "").strip())
+                self.parts.append(f"![{alt}]({src})")
+        elif tag == "table":
+            self._block_break()
+            self.table_rows = []
+        elif tag == "summary":
+            self._block_break()
+            self.parts.append("**")
+        elif tag == "dt":
+            self._block_break()
+            self.parts.append("**")
+        elif tag == "dd":
+            self._line_break()
+            self.parts.append(": ")
+        elif tag == "figcaption":
+            self._line_break()
+            self.parts.append("*")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag.lower() not in self._VOID_TAGS:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if not self.active:
+            return
+        if self.skip_depth:
+            if tag not in self._VOID_TAGS:
+                self.skip_depth -= 1
+            return
+        if self.pre_buffer is not None:
+            if tag == "pre":
+                self._finish_pre()
+            return
+        if self.table_rows is not None:
+            self._end_table_tag(tag)
+            return
+
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self.heading_depth = max(self.heading_depth - 1, 0)
+            self._block_break()
+        elif tag in {"p", "div", "section", "figure", "details"}:
+            if not self.heading_depth:
+                self._block_break()
+        elif tag == "li":
+            self._line_break()
+        elif tag in {"ul", "ol"}:
+            if self.list_stack:
+                self.list_stack.pop()
+            if self.list_stack:
+                self._line_break()
+            else:
+                self._block_break()
+        elif tag == "blockquote":
+            self._finish_blockquote()
+        elif tag == "code":
+            self.parts.append("`")
+        elif tag in {"strong", "b"}:
+            self.parts.append("**")
+        elif tag in {"em", "i"}:
+            self.parts.append("*")
+        elif tag in {"del", "s", "strike"}:
+            self.parts.append("~~")
+        elif tag == "a":
+            href = self.link_stack.pop() if self.link_stack else ""
+            if href:
+                self.parts.append(f"]({href})")
+        elif tag in {"summary", "dt"}:
+            self.parts.append("**")
+            self._block_break()
+        elif tag == "dd":
+            self._block_break()
+        elif tag == "figcaption":
+            self.parts.append("*")
+            self._block_break()
+
+        if self.root_tag and tag == self.root_tag:
+            self.root_depth -= 1
+            if self.root_depth <= 0:
+                self.active = False
+
+    def handle_data(self, data: str) -> None:
+        if not self.active or self.skip_depth:
+            return
+        data = _normalise_markdown_text(data)
+        if self.pre_buffer is not None:
+            self.pre_buffer.append(data)
+            return
+        if self.table_cell is not None:
+            self.table_cell.append(data)
+            return
+        self._append_text(data)
+
+    def markdown(self) -> str:
+        if self.pre_buffer is not None:
+            self._finish_pre()
+        if self.table_rows is not None:
+            self._finish_table()
+        return _normalise_generated_markdown("".join(self.parts))
+
+    def _is_noise_element(self, tag: str, attrs: dict[str, str]) -> bool:
+        if tag in self._SKIP_TAGS:
+            return True
+        role = attrs.get("role", "").casefold()
+        if role in {"banner", "complementary", "contentinfo", "navigation"}:
+            return True
+        labels = f"{attrs.get('id', '')} {attrs.get('class', '')}".casefold()
+        return any(token in labels for token in self._NOISE_TOKENS)
+
+    def _append_text(self, value: str) -> None:
+        collapsed = re.sub(r"\s+", " ", value)
+        if not collapsed:
+            return
+        leading_space = collapsed[0].isspace()
+        trailing_space = collapsed[-1].isspace()
+        text = collapsed.strip()
+        if leading_space:
+            self._space()
+        if text:
+            self.parts.append(text)
+        if trailing_space:
+            self._space()
+
+    def _space(self) -> None:
+        if self.parts and not self.parts[-1].endswith((" ", "\n")):
+            self.parts.append(" ")
+
+    def _line_break(self) -> None:
+        if not self.parts:
+            return
+        current = "".join(self.parts)
+        trailing_newlines = len(current) - len(current.rstrip("\n"))
+        if trailing_newlines < 1:
+            self.parts.append("\n")
+
+    def _block_break(self) -> None:
+        if not self.parts:
+            return
+        current = "".join(self.parts)
+        trailing_newlines = len(current) - len(current.rstrip("\n"))
+        if trailing_newlines < 2:
+            self.parts.append("\n" * (2 - trailing_newlines))
+
+    def _code_language(self, attrs: dict[str, str]) -> str:
+        explicit = attrs.get("data-language", "").strip()
+        if explicit:
+            return explicit
+        for label in attrs.get("class", "").split():
+            match = re.match(r"^(?:language-|lang-)([A-Za-z0-9_+#.-]+)$", label)
+            if match:
+                return match.group(1)
+        return ""
+
+    def _finish_pre(self) -> None:
+        code = "".join(self.pre_buffer or []).strip("\n")
+        language = re.sub(r"[^A-Za-z0-9_+#.-]", "", self.pre_language)
+        self.pre_buffer = None
+        self.pre_language = ""
+        self.parts.append(f"```{language}\n{code}\n```")
+        self._block_break()
+
+    def _finish_blockquote(self) -> None:
+        if not self.blockquote_starts:
+            return
+        start = self.blockquote_starts.pop()
+        content = _normalise_generated_markdown("".join(self.parts[start:])).strip()
+        del self.parts[start:]
+        if content:
+            self.parts.append(
+                "\n".join("> " + line if line else ">" for line in content.splitlines())
+            )
+        self._block_break()
+
+    def _start_table_tag(self, tag: str) -> None:
+        if tag == "tr":
+            self.table_row = []
+        elif tag in {"th", "td"}:
+            self.table_cell = []
+            self.table_cell_header = tag == "th"
+        elif tag == "br" and self.table_cell is not None:
+            self.table_cell.append("\n")
+
+    def _end_table_tag(self, tag: str) -> None:
+        if tag in {"th", "td"} and self.table_cell is not None:
+            text = re.sub(r"\s+", " ", "".join(self.table_cell)).strip()
+            if self.table_row is None:
+                self.table_row = []
+            self.table_row.append((text, self.table_cell_header))
+            self.table_cell = None
+            self.table_cell_header = False
+        elif tag == "tr" and self.table_row is not None:
+            if any(cell[0] for cell in self.table_row):
+                self.table_rows.append(self.table_row)
+            self.table_row = None
+        elif tag == "table":
+            self._finish_table()
+
+    def _finish_table(self) -> None:
+        rows = self.table_rows or []
+        self.table_rows = None
+        if not rows:
+            return
+        width = max(len(row) for row in rows)
+        padded = [row + [("", False)] * (width - len(row)) for row in rows]
+        first_is_header = any(is_header for _, is_header in padded[0])
+        if first_is_header:
+            header = padded[0]
+            body = padded[1:]
+        else:
+            header = [("", True)] * width
+            body = padded
+        self.parts.append(_markdown_table_row(header))
+        self.parts.append("\n")
+        self.parts.append("| " + " | ".join("---" for _ in range(width)) + " |")
+        for row in body:
+            self.parts.append("\n")
+            self.parts.append(_markdown_table_row(row))
+        self._block_break()
+
+
+def _html_to_markdown(html_text: str, *, source_url: str) -> str:
+    probe = _HTMLRootProbe()
+    probe.feed(html_text)
+    root_tag = next((tag for tag in ("main", "article", "body") if tag in probe.roots), None)
+    renderer = _HTMLMarkdownRenderer(source_url=source_url, root_tag=root_tag)
+    renderer.feed(html_text)
+    renderer.close()
+    return renderer.markdown()
+
+
+def _remove_duplicate_markdown_title(markdown: str, title: str) -> str:
+    lines = markdown.lstrip().splitlines()
+    if not lines:
+        return ""
+    for index, line in enumerate(lines[:20]):
+        match = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if match and _normalise_title_for_match(match.group(1)) == _normalise_title_for_match(title):
+            del lines[index]
+            return _normalise_generated_markdown("\n".join(lines))
+    return markdown
+
+
+def _normalise_title_for_match(value: str) -> str:
+    value = re.sub(r"[*_`~]", "", value)
+    return re.sub(r"\s+", " ", value).strip().casefold()
+
+
+def _normalise_article_url(value: str, source_url: str) -> str:
+    value = html.unescape(value.strip())
+    if not value or value.casefold().startswith(("javascript:", "mailto:", "tel:")):
+        return ""
+    resolved = urljoin(source_url, value)
+    if urlparse(resolved).scheme not in {"http", "https"}:
+        return ""
+    return resolved
+
+
+def _escape_markdown_label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
+def _markdown_table_row(row: list[tuple[str, bool]]) -> str:
+    cells = [text.replace("|", "\\|").replace("\n", "<br>") for text, _ in row]
+    return "| " + " | ".join(cells) + " |"
+
+
+def _normalise_generated_markdown(value: str) -> str:
+    lines = value.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    result: list[str] = []
+    blank = False
+    in_fence = False
+    for line in lines:
+        if line.startswith("```"):
+            in_fence = not in_fence
+            result.append(line.rstrip())
+            blank = False
+            continue
+        if in_fence:
+            result.append(line)
+            continue
+        clean = line.rstrip()
+        if not clean:
+            if result and not blank:
+                result.append("")
+            blank = True
+            continue
+        result.append(clean)
+        blank = False
+    return "\n".join(result).strip()
+
+
+def _normalise_markdown_text(text: str) -> str:
+    return text.replace("\u200b", "").replace("\xa0", " ")
+
+
 def _resolve_source_path(path: str | Path | None, workspace: Path | None) -> Path | None:
     if path is None:
         return None
@@ -1381,13 +2035,14 @@ def _delete_duplicate_managed_source(
 
 def _extract_markdown_metadata(path: Path) -> ExtractedPaperMetadata:
     text = path.read_text(encoding="utf-8", errors="replace")
+    parse_text = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff\n")
     frontmatter: dict[str, str] = {}
-    body = text
-    if text.startswith("---\n"):
-        end = text.find("\n---", 4)
+    body = parse_text
+    if parse_text.startswith("---\n"):
+        end = parse_text.find("\n---", 4)
         if end > 0:
-            raw = text[4:end]
-            body = text[end + 4:]
+            raw = parse_text[4:end]
+            body = parse_text[end + 4:]
             frontmatter = _parse_simple_frontmatter(raw)
 
     title = frontmatter.get("title", "")
@@ -1398,13 +2053,24 @@ def _extract_markdown_metadata(path: Path) -> ExtractedPaperMetadata:
 
     authors = _split_authors(frontmatter.get("authors", ""))
     if not authors:
-        authors = _match_authors(body)
+        authors = _match_authors(body) or _match_author_byline(body)
+
+    published_at = _frontmatter_first(
+        frontmatter,
+        "published_at",
+        "date",
+        "published",
+        "published_on",
+        "publication_date",
+        "date_published",
+        "datepublished",
+    ) or _match_markdown_date(body)
 
     return ExtractedPaperMetadata(
         title=title,
         authors=authors,
         venue=frontmatter.get("venue", "") or _match_field(body, "venue"),
-        year=_parse_year(frontmatter.get("year", "") or _match_field(body, "year")),
+        year=_parse_year(frontmatter.get("year", "") or _match_field(body, "year") or published_at),
         arxiv_id=frontmatter.get("arxiv_id", "") or _match_arxiv(body),
         doi=frontmatter.get("doi", "") or _match_doi(body),
         tags=_split_csv(frontmatter.get("tags", "")),
@@ -1413,7 +2079,7 @@ def _extract_markdown_metadata(path: Path) -> ExtractedPaperMetadata:
         authority_level=frontmatter.get("authority_level", ""),
         organization=frontmatter.get("organization", ""),
         version=frontmatter.get("version", ""),
-        published_at=frontmatter.get("published_at", "") or frontmatter.get("date", ""),
+        published_at=published_at,
         implementation_status=frontmatter.get("implementation_status", ""),
         topic_tags=_split_csv(frontmatter.get("topic_tags", "")),
         tech_stack=_split_csv(frontmatter.get("tech_stack", "")),
@@ -1468,8 +2134,16 @@ def _parse_simple_frontmatter(raw: str) -> dict[str, str]:
         key, value = line.split(":", 1)
         current_key = key.strip().lower().replace("-", "_")
         list_items = []
-        data[current_key] = value.strip().strip("\"'")
+        data[current_key] = _clean_metadata_scalar(value)
     return data
+
+
+def _frontmatter_first(frontmatter: dict[str, str], *keys: str) -> str:
+    for key in keys:
+        value = frontmatter.get(key, "")
+        if value:
+            return value
+    return ""
 
 
 def _split_csv(value: str) -> list[str]:
@@ -1496,6 +2170,51 @@ def _match_field(text: str, field: str) -> str:
 
 def _match_authors(text: str) -> list[str]:
     return _split_authors(_match_field(text, "authors") or _match_field(text, "author"))
+
+
+def _match_author_byline(text: str) -> list[str]:
+    for line in text.splitlines()[:40]:
+        clean = _strip_markdown_label(line)
+        match = re.match(r"^(?:by|written by)\s+(.+?)\s*$", clean, re.IGNORECASE)
+        if match:
+            authors = _split_authors(match.group(1))
+            if authors:
+                return authors
+    return []
+
+
+def _match_markdown_date(text: str) -> str:
+    for line in text.splitlines()[:60]:
+        clean = _strip_markdown_label(line)
+        field = _match_date_label(clean)
+        if field:
+            return field
+        prose = re.match(
+            r"^(?:published|published on|posted|posted on|updated|updated on)\s+(.+?)\s*$",
+            clean,
+            re.IGNORECASE,
+        )
+        if prose:
+            return _clean_metadata_scalar(prose.group(1))
+    return ""
+
+
+def _match_date_label(line: str) -> str:
+    match = re.match(
+        r"^(?:date|published|published at|published on|publication date|date published|datepublished|posted|posted on|updated|updated on)\s*[:：]\s*(.+?)\s*$",
+        line,
+        re.IGNORECASE,
+    )
+    return _clean_metadata_scalar(match.group(1)) if match else ""
+
+
+def _strip_markdown_label(line: str) -> str:
+    clean = line.strip()
+    clean = re.sub(r"^\s*(?:[-*+]\s+|>\s*)", "", clean)
+    clean = re.sub(r"^\*\*([^*]+)\*\*", r"\1", clean)
+    clean = re.sub(r"^__([^_]+)__", r"\1", clean)
+    clean = clean.strip().strip("*_`").strip()
+    return clean
 
 
 def _match_doi(text: str) -> str:

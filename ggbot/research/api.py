@@ -8,7 +8,9 @@ runtime state rather than a standalone backend.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -40,12 +42,16 @@ def _paper_batch_service(
         return service
     from ggbot.research.papers.batch import PaperBatchIngestService
 
+    research = getattr(getattr(getattr(gateway, "agent_loop", None), "config", None), "research", None)
     service = PaperBatchIngestService(
         workspace=_research_workspace(gateway),
         paper_store=paper_store,
         rag_client=rag_client,
         memory_store=memory_store,
         metadata_enricher=getattr(gateway, "_paper_metadata_enricher", None),
+        prepare_concurrency=getattr(research, "paper_batch_prepare_concurrency", 4),
+        metadata_concurrency=getattr(research, "paper_batch_metadata_concurrency", 1),
+        index_concurrency=getattr(research, "paper_batch_index_concurrency", 1),
     )
     gateway._paper_batch_ingest_service = service
     return service
@@ -57,19 +63,23 @@ async def _index_imported_paper_background(
     rag_client: Any,
     memory_store: Any,
     paper: Any,
+    batch_service: Any = None,
 ) -> None:
     try:
-        from ggbot.research.papers.ingest import index_paper_for_rag
+        if batch_service is not None and hasattr(batch_service, "index_paper"):
+            await batch_service.index_paper(paper)
+        else:
+            from ggbot.research.papers.ingest import index_paper_for_rag
 
-        await index_paper_for_rag(
-            store=paper_store,
-            rag_client=rag_client,
-            paper=paper,
-            source_path=paper.pdf_path,
-            parsed_text_path=str(paper.extra.get("parsed_text_path", "")),
-            evidence_metadata=_rag_metadata_from_paper_extra(paper.extra),
-            memory_store=memory_store,
-        )
+            await index_paper_for_rag(
+                store=paper_store,
+                rag_client=rag_client,
+                paper=paper,
+                source_path=paper.pdf_path,
+                parsed_text_path=str(paper.extra.get("parsed_text_path", "")),
+                evidence_metadata=_rag_metadata_from_paper_extra(paper.extra),
+                memory_store=memory_store,
+            )
     except Exception as exc:
         logger.exception("Background RAG indexing failed for paper %s", getattr(paper, "paper_id", ""))
         try:
@@ -129,6 +139,26 @@ def _safe_upload_stem(filename: str) -> str:
     return (safe or "paper")[:80]
 
 
+async def _stage_paper_upload(upload: UploadFile, dest_dir: Path, suffix: str) -> dict[str, Any]:
+    filename = upload.filename or "paper"
+    safe_stem = _safe_upload_stem(filename)
+    dest = dest_dir / f"upload-{uuid.uuid4().hex[:12]}-{safe_stem}{suffix}"
+    content = await upload.read()
+    dest.write_bytes(content)
+    return {
+        "source_path": str(dest),
+        "source_filename": filename,
+    }
+
+
+def _cleanup_staged_paper_items(items: list[dict[str, Any]]) -> None:
+    for item in items:
+        path = Path(str(item.get("source_path", "")))
+        with contextlib.suppress(OSError):
+            if path.exists() and path.is_file():
+                path.unlink()
+
+
 def _read_markdown_library_file(path: str, workspace: Path) -> str:
     """Read an imported Markdown paper from the managed library."""
     if not path:
@@ -176,12 +206,20 @@ def _collection_path_from_request(
 ) -> str:
     """Resolve a stable collection id to the legacy path accepted by ingestion."""
     clean_id = collection_id.strip()
-    if not clean_id:
-        return collection.strip()
-    node = paper_store.get_collection(clean_id)
+    clean_collection = collection.strip()
+    if not clean_id and not clean_collection:
+        return ""
+    node = (
+        paper_store.get_collection(clean_id)
+        if clean_id
+        else paper_store.find_collection(clean_collection)
+    )
     if node is None:
-        raise HTTPException(status_code=400, detail="collection not found")
-    return paper_store.collection_path(clean_id)
+        raise HTTPException(
+            status_code=400,
+            detail="collection not found; choose an existing collection_id or leave it empty",
+        )
+    return paper_store.collection_path(node.collection_id)
 
 
 def _body_list(value: Any) -> list[str]:
@@ -444,8 +482,6 @@ def register_routes(gateway: Any) -> None:
         collection_id = None
         if "collection" in body:
             collection = str(body.get("collection", "")).strip()
-            if collection and paper_store.find_collection(collection) is None:
-                paper_store.create_collection(collection)
         if "collection_id" in body:
             collection_id = str(body.get("collection_id", "")).strip()
             if collection_id and paper_store.get_collection(collection_id) is None:
@@ -457,7 +493,42 @@ def register_routes(gateway: Any) -> None:
             if not isinstance(raw_tags, list):
                 raise HTTPException(status_code=400, detail="tags must be a list")
             tags = [str(tag).strip() for tag in raw_tags if str(tag).strip()]
+
+        update_authors = "authors" in body
+        authors = None
+        if update_authors:
+            raw_authors = body.get("authors")
+            if not isinstance(raw_authors, list):
+                raise HTTPException(status_code=400, detail="authors must be a list")
+            authors = [str(author).strip() for author in raw_authors if str(author).strip()]
+
+        update_year = "year" in body
+        year = None
+        if update_year:
+            raw_year = body.get("year")
+            if raw_year is not None:
+                if isinstance(raw_year, bool) or not isinstance(raw_year, int):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="year must be a four-digit integer or null",
+                    )
+                if raw_year < 1000 or raw_year > 9999:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="year must be a four-digit integer or null",
+                    )
+                year = raw_year
+
         extra = _evidence_update_from_body(body, current.extra)
+        extra_remove: set[str] = set()
+        if update_year:
+            extra = dict(extra or {})
+            if year is None:
+                extra["year_status"] = "needs_review"
+                extra_remove.add("year_source")
+            else:
+                extra["year_source"] = "manual"
+                extra_remove.add("year_status")
 
         old_collection = current.collection
         try:
@@ -466,7 +537,12 @@ def register_routes(gateway: Any) -> None:
                 collection=collection,
                 collection_id=collection_id,
                 tags=tags,
+                authors=authors,
+                update_authors=update_authors,
+                year=year,
+                update_year=update_year,
                 extra=extra,
+                extra_remove=extra_remove,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -481,6 +557,12 @@ def register_routes(gateway: Any) -> None:
                     collection=paper.collection if collection is not None or collection_id is not None else None,
                     metadata={
                         **({"tags": paper.tags} if tags is not None else {}),
+                        **({"authors": paper.authors} if update_authors else {}),
+                        **({
+                            "year": paper.year,
+                            "year_source": paper.extra.get("year_source"),
+                            "year_status": paper.extra.get("year_status"),
+                        } if update_year else {}),
                         **({"collection_id": paper.collection_id} if collection is not None or collection_id is not None else {}),
                         **(extra or {}),
                     } or None,
@@ -679,7 +761,6 @@ def register_routes(gateway: Any) -> None:
         workspace = _research_workspace(gateway)
         dest_dir = workspace / "research" / "papers" / "files"
         dest_dir.mkdir(parents=True, exist_ok=True)
-        import uuid
 
         safe_stem = _safe_upload_stem(filename)
         dest = dest_dir / f"upload-{uuid.uuid4().hex[:12]}-{safe_stem}{suffix}"
@@ -724,14 +805,22 @@ def register_routes(gateway: Any) -> None:
                 index_rag=not rag_background,
             )
         except (FileNotFoundError, ValueError) as exc:
+            _cleanup_staged_paper_items([{"source_path": str(dest)}])
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if rag_background and not result.duplicate and result.rag.get("indexing"):
+            batch_service = _paper_batch_service(
+                gateway=gateway,
+                paper_store=paper_store,
+                rag_client=rag_client,
+                memory_store=memory_store,
+            )
             asyncio.create_task(
                 _index_imported_paper_background(
                     paper_store=paper_store,
                     rag_client=rag_client,
                     memory_store=memory_store,
                     paper=result.paper,
+                    batch_service=batch_service,
                 )
             )
         return {**result.paper.to_dict(), "rag": result.rag, "filename": filename, "size": len(content)}
@@ -774,33 +863,32 @@ def register_routes(gateway: Any) -> None:
         workspace = _research_workspace(gateway)
         dest_dir = workspace / "research" / "papers" / "files"
         dest_dir.mkdir(parents=True, exist_ok=True)
-        import uuid
 
-        items: list[dict[str, Any]] = []
+        upload_specs: list[tuple[UploadFile, str]] = []
         for upload in files:
             filename = upload.filename or "paper"
             suffix = Path(filename).suffix.lower()
             if suffix not in ALLOWED_PAPER_EXTENSIONS:
                 raise HTTPException(status_code=400, detail=f"Only PDF and Markdown files can be imported: {filename}")
-            safe_stem = _safe_upload_stem(filename)
-            dest = dest_dir / f"upload-{uuid.uuid4().hex[:12]}-{safe_stem}{suffix}"
-            content = await upload.read()
-            dest.write_bytes(content)
-            item = {
-                "source_path": str(dest),
-                "source_filename": filename,
-            }
-            if len(files) == 1:
-                item.update({
-                    "title": title.strip(),
-                    "authors": [item.strip() for item in authors.split(",") if item.strip()],
-                    "venue": venue,
-                    "year": year,
-                    "arxiv_id": arxiv_id or None,
-                    "doi": doi or None,
-                    "source_url": source_url,
-                })
+            upload_specs.append((upload, suffix))
+        items: list[dict[str, Any]] = []
+        for upload, suffix in upload_specs:
+            try:
+                item = await _stage_paper_upload(upload, dest_dir, suffix)
+            except Exception as exc:
+                _cleanup_staged_paper_items(items)
+                raise HTTPException(status_code=400, detail=f"Failed to stage paper upload: {exc}") from exc
             items.append(item)
+        if len(items) == 1:
+            items[0].update({
+                "title": title.strip(),
+                "authors": [item.strip() for item in authors.split(",") if item.strip()],
+                "venue": venue,
+                "year": year,
+                "arxiv_id": arxiv_id or None,
+                "doi": doi or None,
+                "source_url": source_url,
+            })
 
         try:
             resolved_collection = _collection_path_from_request(
@@ -835,7 +923,9 @@ def register_routes(gateway: Any) -> None:
                 },
                 start=True,
             )
+            await asyncio.sleep(0)
         except ValueError as exc:
+            _cleanup_staged_paper_items(items)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return job
 
@@ -1203,7 +1293,11 @@ def register_routes(gateway: Any) -> None:
         from ggbot.bus.events import InboundMessage
         from ggbot.research.watcher.workspace import watcher_background_metadata
 
-        prompt = watcher_workspace.report_prompt({"report_type": report_type})
+        schedule = watcher_workspace.get_report_schedule(report_type) or {"report_type": report_type}
+        prompt = watcher_workspace.report_prompt(schedule).replace(
+            "{{cron_scheduled_run_at}}",
+            datetime.now(UTC).isoformat(),
+        )
         await gateway.publish(InboundMessage(
             text=prompt,
             channel="webui",
@@ -1269,13 +1363,20 @@ def register_routes(gateway: Any) -> None:
     async def ingest_watcher_item(item_id: str, body: dict[str, Any] | None = None):
         if watcher_store is None:
             raise HTTPException(status_code=503, detail="Watcher store not available")
-        collection = str((body or {}).get("collection", ""))
-        if not watcher_store.ingest(item_id, collection):
+        payload = body or {}
+        collection_id = str(payload.get("collection_id", "")).strip()
+        collection = _collection_path_from_request(
+            paper_store,
+            collection=str(payload.get("collection", "")),
+            collection_id=collection_id,
+        )
+        if not watcher_store.ingest(item_id, collection, collection_id):
             raise HTTPException(status_code=404, detail=f"Watcher item '{item_id}' not found")
         return {
             "item_id": item_id,
             "status": watcher_store.get_status(item_id),
             "collection": collection,
+            "collection_id": collection_id,
         }
 
     # ------------------------------------------------------------------

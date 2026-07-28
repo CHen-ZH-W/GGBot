@@ -129,6 +129,84 @@ def _register_research_memory(gateway: Any, workspace: Path) -> Any:
         return None
 
 
+async def _notify_paper_batch_completion(gateway: Any, job: dict[str, Any]) -> bool:
+    """Return a durable, compact batch summary to the originating session."""
+    from ggbot.research.papers.batch import format_batch_completion_message
+
+    origin = job.get("origin", {})
+    session_key = str(origin.get("session_key", "") or "")
+    notify_session = getattr(gateway, "notify_session", None)
+    if not session_key or not callable(notify_session):
+        return False
+    batch_id = str(job.get("batch_id", "") or "")
+    return bool(await notify_session(
+        session_key,
+        format_batch_completion_message(
+            job,
+            language="zh" if _session_uses_chinese(gateway, session_key) else "en",
+        ),
+        channel_name=str(origin.get("channel", "") or ""),
+        event_id=f"paper_batch:{batch_id}:completed",
+        metadata=_paper_batch_notification_metadata(job),
+    ))
+
+
+def _paper_batch_notification_metadata(job: dict[str, Any]) -> dict[str, Any]:
+    """Build a compact structured payload for collapsed WebUI process details."""
+    summary = job.get("summary", {})
+    detail_items: list[dict[str, str]] = []
+    for item in job.get("items", []):
+        status = str(item.get("status", "") or "")
+        if status not in {"duplicate", "failed"}:
+            continue
+        detail_items.append({
+            "status": status,
+            "source": str(
+                item.get("source_filename")
+                or item.get("source_url")
+                or item.get("source_path")
+                or item.get("item_id")
+                or "unknown source"
+            ),
+            "title": str(item.get("title", "") or ""),
+            "reason": str(
+                item.get("duplicate_reason")
+                or item.get("error")
+                or "unknown"
+            )[:300],
+        })
+        if len(detail_items) >= 5:
+            break
+    return {
+        "background_event": "paper_batch_completed",
+        "presentation": "collapsed_process_detail",
+        "batch_id": str(job.get("batch_id", "") or ""),
+        "batch_status": str(job.get("status", "") or ""),
+        "batch_summary": {
+            "total": int(summary.get("total", 0) or 0),
+            "imported": int(summary.get("imported", 0) or 0),
+            "duplicates": int(summary.get("duplicates", 0) or 0),
+            "failed": int(summary.get("failed", 0) or 0),
+        },
+        "batch_items": detail_items,
+    }
+
+
+def _session_uses_chinese(gateway: Any, session_key: str) -> bool:
+    agent_loop = getattr(gateway, "agent_loop", None)
+    session_manager = getattr(agent_loop, "session_manager", None)
+    session = session_manager.get(session_key) if session_manager is not None else None
+    if session is None:
+        return False
+    for message in reversed(getattr(session, "messages", [])):
+        role = getattr(message, "role", "")
+        role_value = role.value if hasattr(role, "value") else str(role)
+        if role_value != "user":
+            continue
+        return any("\u3400" <= char <= "\u9fff" for char in message.content)
+    return False
+
+
 def _register_paper_tools(gateway: Any, workspace: Path, config: Any) -> None:
     """Create paper store and register paper tools into ToolRegistry."""
     try:
@@ -165,6 +243,13 @@ def _register_paper_tools(gateway: Any, workspace: Path, config: Any) -> None:
             rag_client=rag_client,
             memory_store=getattr(gateway, "_research_memory_store", None),
             metadata_enricher=metadata_enricher,
+            completion_callback=lambda job: _notify_paper_batch_completion(
+                gateway,
+                job,
+            ),
+            prepare_concurrency=getattr(research, "paper_batch_prepare_concurrency", 4),
+            metadata_concurrency=getattr(research, "paper_batch_metadata_concurrency", 1),
+            index_concurrency=getattr(research, "paper_batch_index_concurrency", 1),
         )
         gateway._paper_batch_ingest_service = batch_service  # type: ignore[attr-defined]
 

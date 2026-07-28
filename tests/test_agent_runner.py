@@ -359,6 +359,45 @@ class TestContextGovernance:
         assert len(cleaned) == 2
         assert all(m.role != MessageRole.TOOL for m in cleaned)
 
+    def test_new_messages_survive_context_budget_trimming(
+        self,
+        runner,
+        tool_registry,
+        tool_context,
+    ):
+        async def run() -> None:
+            provider = MockProvider([
+                ChatResponse(
+                    content=None,
+                    tool_calls=[ToolCall(id="c1", name="echo", arguments={"text": "checkpoint"})],
+                    finish_reason="tool_calls",
+                ),
+                ChatResponse(content="finished after trimming"),
+            ])
+            spec = RunSpec(
+                messages=[
+                    AgentMessage(role=MessageRole.USER, content="old context " * 40),
+                    AgentMessage(role=MessageRole.USER, content="do the work"),
+                ],
+                provider=provider,
+                tool_registry=tool_registry,
+                tool_context=tool_context,
+                max_iterations=5,
+                token_budget=30,
+            )
+
+            result = await runner.run(spec)
+
+            assert result.stop_reason == StopReason.COMPLETED
+            assert [message.role for message in result.new_messages] == [
+                MessageRole.ASSISTANT,
+                MessageRole.TOOL,
+                MessageRole.ASSISTANT,
+            ]
+            assert result.new_messages[-1].content == "finished after trimming"
+
+        asyncio.run(run())
+
     @pytest.mark.asyncio
     async def test_backfills_missing_tool_results(self, runner):
         messages = [

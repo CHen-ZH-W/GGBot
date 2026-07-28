@@ -147,7 +147,10 @@ class WebFetchTool(Tool):
                         return _error(
                             "Redirect blocked: target is an internal address (SSRF protection)."
                         )
-                    resp = await client.send(resp.next_request())
+                    next_request = resp.next_request
+                    if next_request is None:
+                        return _error("Redirect target is missing.")
+                    resp = await client.send(next_request)
                     redirect_count += 1
 
                 if resp.is_redirect:

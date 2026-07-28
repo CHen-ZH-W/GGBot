@@ -27,6 +27,7 @@ class AnthropicProvider(LLMProvider):
         model: str | None = None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        on_delta=None,
     ) -> LLMResponse:
         raise NotImplementedError(
             "Anthropic provider is not yet implemented. "

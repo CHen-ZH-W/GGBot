@@ -79,8 +79,13 @@ class WatcherStore:
         self._save()
         return True
 
-    def ingest(self, item_id: str, collection: str = "") -> bool:
-        """Mark as ingested and optionally add to PaperStore."""
+    def ingest(
+        self,
+        item_id: str,
+        collection: str = "",
+        collection_id: str = "",
+    ) -> bool:
+        """Mark as ingested and optionally add it to an existing paper collection."""
         if item_id not in self._items:
             return False
 
@@ -105,13 +110,14 @@ class WatcherStore:
                     authors=item.authors,
                     source_url=item.url,
                     collection=collection,
+                    collection_id=collection_id,
                     arxiv_id=item.arxiv_id or "",
                     doi=item.doi or "",
                     extra={"source": item.source, "published_at": item.published_at},
                 )
                 self._paper_store.add(paper)
             except Exception:
-                logger.exception("Failed to auto-ingest item %s into paper store", item_id)
+                logger.exception("Failed to ingest item %s into paper store", item_id)
                 return False
         self._statuses[item_id] = "ingested"
         self._save()

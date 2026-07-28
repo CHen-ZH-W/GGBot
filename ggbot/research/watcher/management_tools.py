@@ -27,8 +27,8 @@ class WatcherMonitorCreateTool(Tool):
     def description(self) -> str:
         return (
             "Create a scheduled research monitor through the shared Cron/Agent runtime. "
-            "Auto-ingest may target an existing paper collection, or stay unclassified "
-            "when no collection_id/collection is provided."
+            "When auto-ingest is enabled, each matched paper is classified independently "
+            "against the collections that exist when the monitor runs."
         )
 
     @property
@@ -52,8 +52,6 @@ class WatcherMonitorCreateTool(Tool):
                 "timezone": {"type": "string", "default": self.store.default_timezone},
                 "weekday": {"type": "integer", "minimum": 0, "maximum": 6},
                 "auto_ingest": {"type": "boolean", "default": False},
-                "collection_id": {"type": "string"},
-                "collection": {"type": "string", "description": "Existing collection path or unique name."},
                 "enabled": {"type": "boolean", "default": True},
             },
             "required": ["title", "prompt"],
@@ -94,8 +92,6 @@ class WatcherMonitorUpdateTool(Tool):
                 "timezone": {"type": "string"},
                 "weekday": {"type": "integer"},
                 "auto_ingest": {"type": "boolean"},
-                "collection_id": {"type": "string"},
-                "collection": {"type": "string", "description": "Existing collection path or unique name."},
                 "enabled": {"type": "boolean"},
             },
             "required": ["task_id"],
@@ -349,6 +345,59 @@ class WatcherReportContextTool(Tool):
             return _result(self.name, str(exc), error=True)
 
 
+class WatcherReportPrepareRunTool(Tool):
+    def __init__(self, workspace: WatcherWorkspace) -> None:
+        self.store = workspace
+
+    @property
+    def name(self) -> str:
+        return "watcher_report_prepare_run"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Prepare the exact backend-owned date window and grounded context "
+            "for a scheduled or manual Watcher report."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "report_type": {"type": "string", "enum": ["daily", "weekly", "monthly"]},
+                "scheduled_run_at": {
+                    "type": "string",
+                    "description": "ISO timestamp of the scheduled Cron slot, if available.",
+                },
+                "period_end": {
+                    "type": "string",
+                    "description": "Optional explicit YYYY-MM-DD period end.",
+                },
+                "timezone": {"type": "string", "default": self.store.default_timezone},
+            },
+            "required": ["report_type"],
+        }
+
+    @property
+    def read_only(self) -> bool:
+        return True
+
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        try:
+            return _result(
+                self.name,
+                self.store.prepare_report_run(
+                    str(arguments["report_type"]),
+                    scheduled_run_at=str(arguments.get("scheduled_run_at", "")) or None,
+                    period_end=str(arguments.get("period_end", "")) or None,
+                    timezone=str(arguments.get("timezone", "")) or None,
+                ),
+            )
+        except ValueError as exc:
+            return _result(self.name, str(exc), error=True)
+
+
 class WatcherReportListTool(Tool):
     def __init__(self, workspace: WatcherWorkspace) -> None:
         self.store = workspace
@@ -408,7 +457,7 @@ class WatcherReportSaveTool(Tool):
                 "period_end": {"type": "string"},
                 "content": {"type": "string", "description": "Complete Markdown report."},
             },
-            "required": ["report_type", "content"],
+            "required": ["report_type", "period_end", "content"],
         }
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -464,6 +513,7 @@ def create_management_tools(workspace: WatcherWorkspace) -> list[Tool]:
         WatcherDailyTaskTool(workspace, "update"),
         WatcherDailyTaskTool(workspace, "list"),
         WatcherDailyTaskTool(workspace, "delete"),
+        WatcherReportPrepareRunTool(workspace),
         WatcherReportContextTool(workspace),
         WatcherReportListTool(workspace),
         WatcherReportSaveTool(workspace),

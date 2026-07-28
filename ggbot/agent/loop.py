@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -47,6 +48,49 @@ class StopRequested(Exception):
 
 class AgentLoop:
     """Orchestrates one full turn of the agent for a single session."""
+
+    _GATED_RESEARCH_TOOL_NAMES = {
+        "web_search",
+        "web_fetch",
+    }
+    _GATED_RESEARCH_TOOL_PREFIXES = (
+        "paper_",
+        "research_",
+        "watcher_",
+        "deepresearch_",
+    )
+    _RESEARCH_TOOL_INTENT_RE = re.compile(
+        r"("
+        r"\b(web|online|internet|browse|browsing|search|fetch|url|http|https)\b|"
+        r"\b(latest|recent|today|yesterday|news|up-to-date|current sources?)\b|"
+        r"\b(paper|papers|arxiv|doi|literature|citation|source|sources|rag|knowledge base)\b|"
+        r"\b(research memory|watcher|monitor|deep research)\b|"
+        r"联网|上网|搜索|搜一下|查找|查一下|查资料|检索|抓取|网页|链接|网址|"
+        r"最新|最近|今天|昨天|新闻|论文|文献|引用|来源|资料库|知识库|"
+        r"研究记忆|记忆|监控|深度研究|日报|周报|月报"
+        r")",
+        re.IGNORECASE,
+    )
+    _RESEARCH_OPERATION_INTENT_RE = re.compile(
+        r"("
+        r"\b(?:paper_ingest|paper_batch_ingest|paper_batch_status|web_fetch|web_search)\b|"
+        r"(?:论文|文献|文章|网页|页面|链接|网址|[一二三四五六七八九十百\d]+\s*篇)"
+        r"[\s\S]{0,120}?"
+        r"(?:导入|入库|重试|重新导入|抓取|访问|可访问|重定向|下载)|"
+        r"(?:导入|入库|重试|重新导入|抓取|访问|可访问|重定向|下载)"
+        r"[\s\S]{0,120}?"
+        r"(?:论文|文献|文章|网页|页面|链接|网址|[一二三四五六七八九十百\d]+\s*篇)"
+        r")",
+        re.IGNORECASE,
+    )
+    _RESEARCH_CONTINUATION_RE = re.compile(
+        r"^\s*(?:"
+        r"好(?:的)?|可以|行|明白|继续|请继续|继续处理|接着|"
+        r"再试(?:一次)?|重试|开始|就这么做|按这个|"
+        r"continue|try again|go ahead"
+        r")(?:[\s，,。.!！]|$)",
+        re.IGNORECASE,
+    )
 
     def __init__(
         self,
@@ -99,6 +143,46 @@ class AgentLoop:
     def get_session_status(self, session_key: str) -> dict[str, Any]:
         """Return runtime status for a session."""
         return self._status.get(session_key, {"status": "IDLE"})
+
+    async def append_background_message(
+        self,
+        session_key: str,
+        text: str,
+        *,
+        metadata: dict[str, Any] | None = None,
+        event_id: str = "",
+    ) -> bool:
+        """Persist one background completion message after the active turn.
+
+        The per-session lock keeps a fast background job from inserting its
+        completion notice before the foreground tool result and final reply.
+        ``event_id`` makes retries safe when live delivery fails after the
+        durable message was already saved.
+        """
+        if not session_key or not text:
+            return False
+        lock = self._get_lock(session_key)
+        async with lock:
+            session = self.session_manager.get(session_key)
+            if session is None:
+                return False
+            if event_id and any(
+                message.metadata.get("background_event_id") == event_id
+                for message in session.messages
+            ):
+                return True
+            message_metadata = dict(metadata or {})
+            if event_id:
+                message_metadata["background_event_id"] = event_id
+            self.session_manager.append_message(
+                session,
+                AgentMessage(
+                    role=MessageRole.ASSISTANT,
+                    content=text,
+                    metadata=message_metadata,
+                ),
+            )
+        return True
 
     async def run_once(
         self,
@@ -210,12 +294,22 @@ class AgentLoop:
 
         # ---- RUN ----
         self._set_phase(session_key, "RUN")
-        result = await self._phase_run(inbound, session, messages, reply)
+        result, checkpointed_count = await self._phase_run(
+            inbound,
+            session,
+            messages,
+            reply,
+        )
 
         # ---- SAVE ----
         self._set_phase(session_key, "SAVE")
         if not ephemeral:
-            self._phase_save(session, messages, result)
+            self._phase_save(
+                session,
+                messages,
+                result,
+                checkpointed_count=checkpointed_count,
+            )
 
         # ---- RESPOND ----
         self._set_phase(session_key, "RESPOND")
@@ -316,10 +410,12 @@ class AgentLoop:
         session: Any,
         messages: list[AgentMessage],
         reply: ChannelCallback,
-    ) -> Any:
+    ) -> tuple[Any, int]:
         """Execute the agent runner."""
         session_key = inbound.derive_session_key()
         background = self._suppress_background_callbacks(inbound)
+        ephemeral = self._is_ephemeral(inbound)
+        checkpointed_count = 0
 
         # Build hooks with cooperative stop + progress callbacks
         async def _before_iteration(i: int, msgs: list[AgentMessage]) -> None:
@@ -328,14 +424,24 @@ class AgentLoop:
 
         async def _after_iteration(i: int, response: Any) -> None:
             if self._callbacks.get("on_progress") and not background:
-                await self._callbacks["on_progress"](
-                    f"Iteration {i + 1} complete", session_key
-                )
+                await _emit_progress(f"Iteration {i + 1} complete")
 
         async def _before_tools(tool_calls: list[Any]) -> None:
             if self._callbacks.get("on_progress") and not background:
                 names = ", ".join(tc.name for tc in tool_calls)
-                await self._callbacks["on_progress"](f"Executing tools: {names}", session_key)
+                await _emit_progress(f"Executing tools: {names}")
+
+        async def _emit_progress(text: str) -> None:
+            callback = self._callbacks.get("on_progress")
+            if callback is None:
+                return
+            try:
+                await callback(text, session_key)
+            except Exception:
+                logger.exception(
+                    "Progress callback failed for %s; continuing agent run",
+                    session_key,
+                )
 
         stream_cb = self._callbacks.get("on_stream")
         stream_cb_accepts_session = False
@@ -349,23 +455,50 @@ class AgentLoop:
                 return
             if background:
                 return
-            if stream_cb_accepts_session:
-                await stream_cb(text, session_key)
-            else:
-                await stream_cb(text)
+            try:
+                if stream_cb_accepts_session:
+                    await stream_cb(text, session_key)
+                else:
+                    await stream_cb(text)
+            except Exception:
+                logger.exception(
+                    "Stream callback failed for %s; continuing agent run",
+                    session_key,
+                )
+
+        async def _checkpoint_run_messages(new_messages: list[AgentMessage]) -> None:
+            nonlocal checkpointed_count
+            if ephemeral or len(new_messages) <= checkpointed_count:
+                return
+            pending = new_messages[checkpointed_count:]
+            # Mark in-memory messages as accounted for before the disk write.
+            # A later checkpoint/final save will retry the complete session if
+            # persistence itself fails, without appending duplicates.
+            self._append_persistable_messages(session, pending)
+            checkpointed_count = len(new_messages)
+            try:
+                self.session_manager.save(session)
+            except Exception:
+                logger.exception(
+                    "Run checkpoint save failed for %s; continuing agent run",
+                    session_key,
+                )
 
         hooks = AgentHooks(
             before_iteration=_before_iteration,
             after_iteration=_after_iteration,
             before_execute_tools=_before_tools,
             on_stream=_emit_stream,
-            on_reasoning=_emit_stream,
+            # Provider reasoning remains available to internal/specialized
+            # callers, but it must never share the user-visible answer stream.
+            on_reasoning=None,
+            on_checkpoint=_checkpoint_run_messages,
         )
 
         spec = RunSpec(
             messages=list(messages),  # copy
             provider=self.provider,
-            tool_registry=self.tool_registry,
+            tool_registry=self._tool_registry_for_run(inbound, messages),
             tool_context=ToolContext(
                 workspace=self.config.workspace_path,
                 channel=inbound.channel,
@@ -379,13 +512,110 @@ class AgentLoop:
 
         runner = AgentRunner()
         result = await runner.run(spec)
-        return result
+        return result, checkpointed_count
+
+    def _tool_registry_for_run(
+        self,
+        inbound: InboundMessage,
+        messages: list[AgentMessage] | None = None,
+    ) -> ToolRegistry:
+        if self._should_expose_research_tools(inbound, messages):
+            return self.tool_registry
+
+        available = set(self.tool_registry.list_tools())
+        allowed = {
+            name
+            for name in available
+            if not self._is_gated_research_tool(name)
+        }
+        if len(allowed) == len(available):
+            return self.tool_registry
+        return self.tool_registry.scoped(allowed)
+
+    @classmethod
+    def _is_gated_research_tool(cls, name: str) -> bool:
+        return (
+            name in cls._GATED_RESEARCH_TOOL_NAMES
+            or any(name.startswith(prefix) for prefix in cls._GATED_RESEARCH_TOOL_PREFIXES)
+        )
+
+    @classmethod
+    def _should_expose_research_tools(
+        cls,
+        inbound: InboundMessage,
+        messages: list[AgentMessage] | None = None,
+    ) -> bool:
+        metadata = inbound.metadata or {}
+        if (
+            metadata.get("background_run")
+            or metadata.get("watcher_task_id")
+            or metadata.get("watcher_report_type")
+            or metadata.get("deepresearch_run_id")
+        ):
+            return True
+        if inbound.channel.startswith("deepresearch"):
+            return True
+        text = inbound.text or ""
+        if cls._has_direct_research_intent(text):
+            return True
+        if not messages or not cls._RESEARCH_CONTINUATION_RE.search(text):
+            return False
+        return any(
+            cls._has_direct_research_intent(previous)
+            for previous in cls._recent_conversation_texts(
+                messages,
+                current_text=text,
+                limit=2,
+            )
+        )
+
+    @classmethod
+    def _has_direct_research_intent(cls, text: str) -> bool:
+        return bool(
+            cls._RESEARCH_TOOL_INTENT_RE.search(text)
+            or cls._RESEARCH_OPERATION_INTENT_RE.search(text)
+        )
+
+    @staticmethod
+    def _recent_conversation_texts(
+        messages: list[AgentMessage],
+        *,
+        current_text: str,
+        limit: int,
+    ) -> list[str]:
+        """Return only the nearest prior user/assistant messages.
+
+        The current user message is already present at the end of the context,
+        so skip it once. Keeping this window small prevents one old research
+        request from enabling slow tools for the rest of the session.
+        """
+        recent: list[str] = []
+        skipped_current = False
+        current = current_text.strip()
+        for message in reversed(messages):
+            if message.role not in {MessageRole.USER, MessageRole.ASSISTANT}:
+                continue
+            content = (message.content or "").strip()
+            if (
+                not skipped_current
+                and message.role == MessageRole.USER
+                and content == current
+            ):
+                skipped_current = True
+                continue
+            if content:
+                recent.append(content)
+                if len(recent) >= limit:
+                    break
+        return recent
 
     def _phase_save(
         self,
         session: Any,
         input_messages: list[AgentMessage],
         result: Any,
+        *,
+        checkpointed_count: int = 0,
     ) -> None:
         """Persist new messages produced during the run.
 
@@ -393,26 +623,38 @@ class AgentLoop:
         after the original input list).  Strips Runtime Context from
         any system messages before persisting.
         """
-        original_count = len(input_messages)
-        new_messages: list[AgentMessage] = []
-        for msg in result.messages[original_count:]:
-            # Strip runtime context from system messages before saving
+        produced = getattr(result, "new_messages", None)
+        if produced is None:
+            # Compatibility fallback for custom/older runner results.
+            original_count = len(input_messages)
+            produced = list(result.messages[original_count:])
+        pending = list(produced[checkpointed_count:])
+        if pending:
+            self._append_persistable_messages(session, pending)
+        # Always retry the complete atomic save here.  Intermediate checkpoint
+        # writes are intentionally best-effort so a transient write issue does
+        # not abort model/tool execution.
+        self.session_manager.save(session)
+
+    def _append_persistable_messages(
+        self,
+        session: Any,
+        messages: list[AgentMessage],
+    ) -> None:
+        for msg in messages:
+            # Strip runtime context from system messages before saving.
             if msg.role == MessageRole.SYSTEM and "<runtime_context" in msg.content:
-                cleaned = self._strip_runtime_context(msg.content)
                 msg = AgentMessage(
                     role=msg.role,
-                    content=cleaned,
+                    content=self._strip_runtime_context(msg.content),
                     tool_calls=list(msg.tool_calls),
                     tool_call_id=msg.tool_call_id,
                     name=msg.name,
                     attachments=list(msg.attachments),
                     timestamp=msg.timestamp,
+                    metadata=dict(msg.metadata),
                 )
-            new_messages.append(msg)
-
-        for msg in new_messages:
             self.session_manager.append_message(session, msg, auto_save=False)
-        self.session_manager.save(session)
 
     async def _phase_respond(
         self,

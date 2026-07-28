@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -49,6 +50,14 @@ class PaperCollection:
         )
 
 
+@dataclass(frozen=True)
+class PaperDuplicateMatch:
+    """An existing paper together with the identifier that matched it."""
+
+    paper: Paper
+    matched_by: str
+
+
 class PaperStore:
     """CRUD store for paper metadata backed by a JSONL file."""
 
@@ -59,6 +68,7 @@ class PaperStore:
         self._collections_path = self._dir / _COLLECTIONS_FILE
         self._papers: dict[str, Paper] = {}
         self._collections: dict[str, PaperCollection] = {}
+        self._lock = threading.RLock()
         self._load()
         self._load_collections()
         self._migrate_collections()
@@ -69,19 +79,22 @@ class PaperStore:
 
     def add(self, paper: Paper) -> Paper:
         """Insert or update a paper (keyed by paper_id)."""
-        if paper.collection_id or paper.collection.strip():
-            collection = self._resolve_or_create_collection(
-                collection_id=paper.collection_id,
-                collection=paper.collection,
-            )
-            paper.collection_id = collection.collection_id
-            paper.collection = self.collection_path(collection.collection_id)
-        else:
-            paper.collection_id = ""
-            paper.collection = ""
-        self._papers[paper.paper_id] = paper
-        self._save()
-        return paper
+        with self._lock:
+            if paper.collection_id or paper.collection.strip():
+                collection = self.resolve_collection(
+                    collection_id=paper.collection_id,
+                    collection=paper.collection,
+                )
+                if collection is None:
+                    raise ValueError("collection not found")
+                paper.collection_id = collection.collection_id
+                paper.collection = self.collection_path(collection.collection_id)
+            else:
+                paper.collection_id = ""
+                paper.collection = ""
+            self._papers[paper.paper_id] = paper
+            self._save()
+            return paper
 
     def get(self, paper_id: str) -> Paper | None:
         return self._papers.get(paper_id)
@@ -94,22 +107,40 @@ class PaperStore:
         source_url: str = "",
         title: str = "",
     ) -> Paper | None:
-        """Find an existing paper by stable identifiers, then exact normalised title."""
+        """Find an existing paper while preserving the historical return type."""
+        match = self.find_duplicate_match(
+            arxiv_id=arxiv_id,
+            doi=doi,
+            source_url=source_url,
+            title=title,
+        )
+        return match.paper if match is not None else None
+
+    def find_duplicate_match(
+        self,
+        *,
+        arxiv_id: str | None = None,
+        doi: str | None = None,
+        source_url: str = "",
+        title: str = "",
+    ) -> PaperDuplicateMatch | None:
+        """Find an existing paper and report which normalised field matched."""
         clean_arxiv = self._normalise_arxiv_id(arxiv_id)
         clean_doi = self._normalise_doi(doi)
         clean_url = self._normalise_url(source_url)
         clean_title = self._normalise_title(title)
-        for paper in self._papers.values():
-            if clean_doi and self._normalise_doi(paper.doi) == clean_doi:
-                return paper
-            if clean_arxiv and self._normalise_arxiv_id(paper.arxiv_id) == clean_arxiv:
-                return paper
-            if clean_url and self._normalise_url(paper.source_url) == clean_url:
-                return paper
-        if clean_title and not (clean_doi or clean_arxiv or clean_url):
+        with self._lock:
             for paper in self._papers.values():
-                if self._normalise_title(paper.title) == clean_title:
-                    return paper
+                if clean_doi and self._normalise_doi(paper.doi) == clean_doi:
+                    return PaperDuplicateMatch(paper=paper, matched_by="doi")
+                if clean_arxiv and self._normalise_arxiv_id(paper.arxiv_id) == clean_arxiv:
+                    return PaperDuplicateMatch(paper=paper, matched_by="arxiv_id")
+                if clean_url and self._normalise_url(paper.source_url) == clean_url:
+                    return PaperDuplicateMatch(paper=paper, matched_by="source_url")
+            if clean_title and not (clean_doi or clean_arxiv or clean_url):
+                for paper in self._papers.values():
+                    if self._normalise_title(paper.title) == clean_title:
+                        return PaperDuplicateMatch(paper=paper, matched_by="title")
         return None
 
     def list(
@@ -171,25 +202,26 @@ class PaperStore:
 
     def create_collection(self, name: str, parent_id: str | None = None) -> dict[str, Any]:
         """Create a directory below ``parent_id`` or return its existing sibling."""
-        collection = name.strip()
-        if not collection:
-            raise ValueError("collection name is required")
-        if "/" in collection:
-            raise ValueError("collection name cannot contain '/'")
-        if parent_id is not None and parent_id not in self._collections:
-            raise ValueError("parent collection not found")
-        existing = self._find_sibling(collection, parent_id)
-        if existing is None:
-            node = PaperCollection(
-                collection_id=f"col_{uuid.uuid4().hex[:12]}",
-                name=collection,
-                parent_id=parent_id,
-            )
-            self._collections[node.collection_id] = node
-            self._save()
-        else:
-            node = existing
-        return self.collection_dict(node.collection_id)
+        with self._lock:
+            collection = name.strip()
+            if not collection:
+                raise ValueError("collection name is required")
+            if "/" in collection:
+                raise ValueError("collection name cannot contain '/'")
+            if parent_id is not None and parent_id not in self._collections:
+                raise ValueError("parent collection not found")
+            existing = self._find_sibling(collection, parent_id)
+            if existing is None:
+                node = PaperCollection(
+                    collection_id=f"col_{uuid.uuid4().hex[:12]}",
+                    name=collection,
+                    parent_id=parent_id,
+                )
+                self._collections[node.collection_id] = node
+                self._save()
+            else:
+                node = existing
+            return self.collection_dict(node.collection_id)
 
     def get_collection(self, collection_id: str) -> PaperCollection | None:
         return self._collections.get(collection_id)
@@ -209,6 +241,24 @@ class PaperStore:
             if node.parent_id is None and node.name == value
         ]
         return roots[0] if len(roots) == 1 else None
+
+    def resolve_collection(
+        self,
+        *,
+        collection_id: str = "",
+        collection: str = "",
+    ) -> PaperCollection | None:
+        """Resolve an existing collection without creating one as a side effect."""
+        clean_id = collection_id.strip()
+        clean_collection = collection.strip()
+        if not clean_id and not clean_collection:
+            return None
+        node = self.get_collection(clean_id) if clean_id else self.find_collection(clean_collection)
+        if node is None:
+            raise ValueError(
+                "collection not found; choose an existing collection_id or leave it empty"
+            )
+        return node
 
     def collection_dict(self, collection_id: str) -> dict[str, Any]:
         node = self._collections.get(collection_id)
@@ -259,58 +309,61 @@ class PaperStore:
         name: str | None = None,
         parent_id: str | None | object = ...,
     ) -> dict[str, Any]:
-        node = self._collections.get(collection_id)
-        if node is None:
-            raise ValueError("collection not found")
-        next_name = node.name if name is None else name.strip()
-        if not next_name:
-            raise ValueError("collection name is required")
-        if "/" in next_name:
-            raise ValueError("collection name cannot contain '/'")
-        next_parent = node.parent_id if parent_id is ... else parent_id
-        if next_parent == collection_id:
-            raise ValueError("collection cannot be its own parent")
-        if next_parent is not None and next_parent not in self._collections:
-            raise ValueError("parent collection not found")
-        if next_parent in self.descendant_ids(collection_id):
-            raise ValueError("collection cannot be moved into its descendant")
-        sibling = self._find_sibling(next_name, next_parent)
-        if sibling is not None and sibling.collection_id != collection_id:
-            raise ValueError("a collection with this name already exists here")
-        node.name = next_name
-        node.parent_id = next_parent
-        node.updated_at = datetime.now(UTC).isoformat()
-        self._refresh_paper_collection_paths(collection_id)
-        self._save()
-        return self.collection_dict(collection_id)
+        with self._lock:
+            node = self._collections.get(collection_id)
+            if node is None:
+                raise ValueError("collection not found")
+            next_name = node.name if name is None else name.strip()
+            if not next_name:
+                raise ValueError("collection name is required")
+            if "/" in next_name:
+                raise ValueError("collection name cannot contain '/'")
+            next_parent = node.parent_id if parent_id is ... else parent_id
+            if next_parent == collection_id:
+                raise ValueError("collection cannot be its own parent")
+            if next_parent is not None and next_parent not in self._collections:
+                raise ValueError("parent collection not found")
+            if next_parent in self.descendant_ids(collection_id):
+                raise ValueError("collection cannot be moved into its descendant")
+            sibling = self._find_sibling(next_name, next_parent)
+            if sibling is not None and sibling.collection_id != collection_id:
+                raise ValueError("a collection with this name already exists here")
+            node.name = next_name
+            node.parent_id = next_parent
+            node.updated_at = datetime.now(UTC).isoformat()
+            self._refresh_paper_collection_paths(collection_id)
+            self._save()
+            return self.collection_dict(collection_id)
 
     def delete_collection(self, collection_id: str) -> dict[str, int]:
         """Remove a collection subtree and keep its papers in the library."""
-        if collection_id not in self._collections:
-            raise ValueError("collection not found")
-        removed_ids = self.descendant_ids(collection_id, include_self=True)
-        moved_papers = 0
-        for paper in self._papers.values():
-            if paper.collection_id in removed_ids:
-                paper.collection_id = ""
-                paper.collection = ""
-                paper.updated_at = datetime.now(UTC).isoformat()
-                moved_papers += 1
-        for removed_id in removed_ids:
-            self._collections.pop(removed_id, None)
-        self._save()
-        return {
-            "collection_count": len(removed_ids),
-            "paper_count": moved_papers,
-        }
+        with self._lock:
+            if collection_id not in self._collections:
+                raise ValueError("collection not found")
+            removed_ids = self.descendant_ids(collection_id, include_self=True)
+            moved_papers = 0
+            for paper in self._papers.values():
+                if paper.collection_id in removed_ids:
+                    paper.collection_id = ""
+                    paper.collection = ""
+                    paper.updated_at = datetime.now(UTC).isoformat()
+                    moved_papers += 1
+            for removed_id in removed_ids:
+                self._collections.pop(removed_id, None)
+            self._save()
+            return {
+                "collection_count": len(removed_ids),
+                "paper_count": moved_papers,
+            }
 
     def update_status(self, paper_id: str, status: ReadingStatus) -> Paper | None:
-        p = self._papers.get(paper_id)
-        if p is None:
-            return None
-        p.reading_status = status
-        self._save()
-        return p
+        with self._lock:
+            p = self._papers.get(paper_id)
+            if p is None:
+                return None
+            p.reading_status = status
+            self._save()
+            return p
 
     def update_metadata(
         self,
@@ -319,46 +372,64 @@ class PaperStore:
         collection: str | None = None,
         collection_id: str | None = None,
         tags: list[str] | None = None,
+        authors: list[str] | None = None,
+        update_authors: bool = False,
+        year: int | None = None,
+        update_year: bool = False,
         extra: dict[str, Any] | None = None,
+        extra_remove: set[str] | None = None,
     ) -> Paper | None:
         """Update user-managed library metadata for a paper."""
-        paper = self._papers.get(paper_id)
-        if paper is None or paper.extra.get("collection_marker"):
-            return None
-        if collection is not None or collection_id is not None:
-            if (collection_id or "").strip() or (collection or "").strip():
-                target = self._resolve_or_create_collection(
-                    collection_id=collection_id or "",
-                    collection=collection or "",
-                )
-                paper.collection_id = target.collection_id
-                paper.collection = self.collection_path(target.collection_id)
-            else:
-                paper.collection_id = ""
-                paper.collection = ""
-        if tags is not None:
-            paper.tags = list(dict.fromkeys(tag.strip() for tag in tags if tag.strip()))
-        if extra:
-            paper.extra.update(extra)
-        paper.updated_at = datetime.now(UTC).isoformat()
-        self._save()
-        return paper
+        with self._lock:
+            paper = self._papers.get(paper_id)
+            if paper is None or paper.extra.get("collection_marker"):
+                return None
+            if collection is not None or collection_id is not None:
+                if (collection_id or "").strip() or (collection or "").strip():
+                    target = self.resolve_collection(
+                        collection_id=collection_id or "",
+                        collection=collection or "",
+                    )
+                    if target is None:
+                        raise ValueError("collection not found")
+                    paper.collection_id = target.collection_id
+                    paper.collection = self.collection_path(target.collection_id)
+                else:
+                    paper.collection_id = ""
+                    paper.collection = ""
+            if tags is not None:
+                paper.tags = list(dict.fromkeys(tag.strip() for tag in tags if tag.strip()))
+            if update_authors:
+                paper.authors = list(dict.fromkeys(
+                    author.strip() for author in (authors or []) if author.strip()
+                ))
+            if update_year:
+                paper.year = year
+            for key in extra_remove or set():
+                paper.extra.pop(key, None)
+            if extra:
+                paper.extra.update(extra)
+            paper.updated_at = datetime.now(UTC).isoformat()
+            self._save()
+            return paper
 
     def add_note(self, paper_id: str, note: str) -> Paper | None:
-        p = self._papers.get(paper_id)
-        if p is None:
-            return None
-        existing = p.notes_summary
-        p.notes_summary = (existing + "\n\n" + note).strip()
-        self._save()
-        return p
+        with self._lock:
+            p = self._papers.get(paper_id)
+            if p is None:
+                return None
+            existing = p.notes_summary
+            p.notes_summary = (existing + "\n\n" + note).strip()
+            self._save()
+            return p
 
     def remove(self, paper_id: str) -> bool:
-        if paper_id in self._papers:
-            del self._papers[paper_id]
-            self._save()
-            return True
-        return False
+        with self._lock:
+            if paper_id in self._papers:
+                del self._papers[paper_id]
+                self._save()
+                return True
+            return False
 
     def count(self) -> int:
         return len(self._papers)
@@ -535,12 +606,13 @@ class PaperStore:
         return f"col_{uuid.uuid5(uuid.NAMESPACE_URL, f'ggbot:paper-collection:{name}').hex[:12]}"
 
     def _save(self) -> None:
-        try:
-            with open(self._path, "w", encoding="utf-8") as f:
-                for paper in self._papers.values():
-                    f.write(json.dumps(paper.to_dict(), ensure_ascii=False) + "\n")
-            with open(self._collections_path, "w", encoding="utf-8") as f:
-                for node in self._collections.values():
-                    f.write(json.dumps(node.to_dict(), ensure_ascii=False) + "\n")
-        except OSError:
-            logger.exception("Failed to save paper store")
+        with self._lock:
+            try:
+                with open(self._path, "w", encoding="utf-8") as f:
+                    for paper in self._papers.values():
+                        f.write(json.dumps(paper.to_dict(), ensure_ascii=False) + "\n")
+                with open(self._collections_path, "w", encoding="utf-8") as f:
+                    for node in self._collections.values():
+                        f.write(json.dumps(node.to_dict(), ensure_ascii=False) + "\n")
+            except OSError:
+                logger.exception("Failed to save paper store")

@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from ggbot.bus.events import ChatResponse, ToolCall
+import httpx
+import pytest
+
+import ggbot.research.papers.batch as batch_module
+import ggbot.research.papers.ingest as ingest_module
+from ggbot.bus.events import ChatResponse
+from ggbot.research.papers import Paper
 from ggbot.research.papers.batch import PaperBatchIngestService
-from ggbot.research.papers.ingest import PaperMetadataEnricher
+from ggbot.research.papers.ingest import PaperMetadataEnricher, ingest_paper
 from ggbot.research.papers.store import PaperStore
-from ggbot.research.papers.tools import PaperBatchIngestTool, PaperBatchStatusTool, PaperIngestTool, PaperSearchTool
+from ggbot.research.papers.tools import (
+    PaperBatchIngestTool,
+    PaperBatchStatusTool,
+    PaperCollectionListTool,
+    PaperIngestTool,
+    PaperSearchTool,
+)
 from ggbot.research.pdf import extract_pdf
 from ggbot.research.rag.client import RAGClient
 from ggbot.research.rag.embeddings import EmbeddingProvider
@@ -32,6 +45,24 @@ class StaticChatProvider:
         return ChatResponse(content=self.content)
 
 
+class SlowTrackingChatProvider:
+    def __init__(self, delay: float = 0.02) -> None:
+        self.delay = delay
+        self.calls = 0
+        self.active = 0
+        self.max_active = 0
+
+    async def chat(self, messages: list[Any], **kwargs: Any) -> ChatResponse:
+        self.calls += 1
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(self.delay)
+            return ChatResponse(content="{}")
+        finally:
+            self.active -= 1
+
+
 class SequenceChatProvider:
     def __init__(self, contents: list[str]) -> None:
         self.contents = contents
@@ -41,30 +72,6 @@ class SequenceChatProvider:
         self.calls.append((messages, kwargs))
         index = min(len(self.calls) - 1, len(self.contents) - 1)
         return ChatResponse(content=self.contents[index])
-
-
-class ToolCallMetadataProvider:
-    def __init__(self) -> None:
-        self.calls: list[tuple[list[Any], dict[str, Any]]] = []
-
-    async def chat(self, messages: list[Any], **kwargs: Any) -> ChatResponse:
-        self.calls.append((messages, kwargs))
-        return ChatResponse(
-            content="metadata is attached as a tool call",
-            tool_calls=[
-                ToolCall(
-                    id="tc_metadata",
-                    name="set_paper_metadata",
-                    arguments={
-                        "title": "Tool Metadata Import",
-                        "authors": ["Ada Lovelace"],
-                        "year": 2026,
-                        "tags": ["structured-output"],
-                        "source_type": "paper",
-                    },
-                )
-            ],
-        )
 
 
 def test_local_rag_ingests_and_searches_text_file(tmp_path: Path):
@@ -160,13 +167,13 @@ def test_local_rag_updates_collection_and_tags(tmp_path: Path):
         "Metadata should stay aligned between papers and retrieval chunks.",
         document_id="paper-1",
         collection="inbox",
-        metadata={"tags": ["old"]},
+        metadata={"tags": ["old"], "year": 2024},
     )
 
     updated = store.update_document_metadata(
         doc.doc_id,
         collection="reviewed",
-        metadata={"tags": ["rag", "agents"]},
+        metadata={"tags": ["rag", "agents"], "year": None},
     )
 
     assert updated is True
@@ -174,10 +181,12 @@ def test_local_rag_updates_collection_and_tags(tmp_path: Path):
     summary = store.get_document_summary(doc.doc_id, collection="reviewed")
     assert summary is not None
     assert summary.metadata["tags"] == ["rag", "agents"]
+    assert "year" not in summary.metadata
     chunks = store.get_document_chunks(doc.doc_id, collection="reviewed")
     assert chunks
     assert all(chunk.collection == "reviewed" for chunk in chunks)
     assert all(chunk.metadata["tags"] == ["rag", "agents"] for chunk in chunks)
+    assert all("year" not in chunk.metadata for chunk in chunks)
 
 
 def test_rag_client_summary_uses_local_chunks(tmp_path: Path):
@@ -337,6 +346,7 @@ def test_paper_ingest_indexes_local_file_for_paper_search(tmp_path: Path):
         encoding="utf-8",
     )
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(paper_store, rag_client)
     search_tool = PaperSearchTool(paper_store, rag_client)
@@ -369,12 +379,211 @@ def test_paper_ingest_indexes_local_file_for_paper_search(tmp_path: Path):
     assert "BM25=" in search_result.output
 
 
+def test_paper_ingest_uses_only_existing_collection_ids(tmp_path: Path):
+    classified_source = tmp_path / "classified.md"
+    unclassified_source = tmp_path / "unclassified.md"
+    classified_source.write_text("# Classified\n\nAgent systems.", encoding="utf-8")
+    unclassified_source.write_text("# Unclassified\n\nNo clear category.", encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    existing = paper_store.create_collection("Agents")
+    list_tool = PaperCollectionListTool(paper_store)
+    ingest_tool = PaperIngestTool(paper_store)
+    ingest_properties = ingest_tool.parameters["properties"]
+    assert "collection_id" in ingest_properties
+    assert "collection" not in ingest_properties
+    ctx = ToolContext(workspace=tmp_path)
+
+    async def _run():
+        listed = await list_tool.execute({}, ctx)
+        rejected = await ingest_tool.execute(
+            {
+                "title": "Should not create a directory",
+                "pdf_path": str(classified_source),
+                "collection": "Invented by the model",
+            },
+            ctx,
+        )
+        classified = await ingest_tool.execute(
+            {
+                "title": "Existing collection match",
+                "pdf_path": str(classified_source),
+                "collection_id": existing["collection_id"],
+            },
+            ctx,
+        )
+        unclassified = await ingest_tool.execute(
+            {
+                "title": "No existing collection match",
+                "pdf_path": str(unclassified_source),
+            },
+            ctx,
+        )
+        return listed, rejected, classified, unclassified
+
+    listed, rejected, classified, unclassified = asyncio.run(_run())
+
+    assert existing["collection_id"] in listed.output
+    assert rejected.is_error
+    assert "choose an existing collection_id or leave it empty" in rejected.output
+    assert not classified.is_error
+    assert not unclassified.is_error
+    assert [item["path"] for item in paper_store.list_collections()] == ["Agents"]
+    papers = {paper.title: paper for paper in paper_store.list()}
+    assert papers["Existing collection match"].collection_id == existing["collection_id"]
+    assert papers["No existing collection match"].collection_id == ""
+
+
 def test_paper_batch_ingest_tool_returns_compact_batch_summary(tmp_path: Path):
     source_one = tmp_path / "first.md"
     source_two = tmp_path / "second.md"
     source_one.write_text("# First Batch Tool Paper\n\nBatch import retrieval text.", encoding="utf-8")
     source_two.write_text("# Second Batch Tool Paper\n\nBatch import memory text.", encoding="utf-8")
     paper_store = PaperStore(tmp_path)
+    batch_collection = paper_store.create_collection("batch-tools")
+    rag_client = RAGClient(workspace=tmp_path)
+    completions: list[dict[str, Any]] = []
+
+    async def on_completion(job: dict[str, Any]) -> bool:
+        completions.append(job)
+        return True
+
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=rag_client,
+        completion_callback=on_completion,
+    )
+    ingest_tool = PaperBatchIngestTool(paper_store, rag_client, batch_service=batch_service)
+    status_tool = PaperBatchStatusTool(paper_store, rag_client, batch_service=batch_service)
+    batch_properties = ingest_tool.parameters["properties"]
+    assert "collection" not in batch_properties
+    assert "collection_id" not in batch_properties
+    assert "tags" not in batch_properties
+    assert "collection_id" in batch_properties["sources"]["items"]["properties"]
+
+    async def _run():
+        ctx = ToolContext(
+            workspace=tmp_path,
+            channel="webui",
+            session_key="webui:batch-chat",
+        )
+        rejected = await ingest_tool.execute(
+            {
+                "sources": [{"source_path": str(source_one)}],
+                "collection_id": batch_collection["collection_id"],
+            },
+            ctx,
+        )
+        rejected_tags = await ingest_tool.execute(
+            {
+                "sources": [
+                    {
+                        "source_path": str(source_one),
+                        "title": "First Batch Tool Paper",
+                        "collection_id": batch_collection["collection_id"],
+                    },
+                    {
+                        "source_path": str(source_two),
+                        "title": "Second Batch Tool Paper",
+                        "collection_id": batch_collection["collection_id"],
+                    },
+                ],
+                "tags": ["batch"],
+            },
+            ctx,
+        )
+        result = await ingest_tool.execute(
+            {
+                "sources": [
+                    {
+                        "source_path": str(source_one),
+                        "title": "First Batch Tool Paper",
+                        "collection_id": batch_collection["collection_id"],
+                    },
+                    {
+                        "source_path": str(source_two),
+                        "title": "Second Batch Tool Paper",
+                        "collection_id": batch_collection["collection_id"],
+                    },
+                ],
+                "metadata_model": False,
+            },
+            ctx,
+        )
+        batch_id = result.output.split("Batch ID: ", 1)[1].split(".", 1)[0]
+        status = None
+        for _ in range(30):
+            status = await status_tool.execute({"batch_id": batch_id}, ctx)
+            if "completed" in status.output:
+                break
+            await asyncio.sleep(0.02)
+        await batch_service.run_batch(batch_id)
+        return rejected, rejected_tags, result, status
+
+    rejected, rejected_tags, result, status = asyncio.run(_run())
+
+    assert rejected.is_error
+    assert "Batch-level collection binding is not supported" in rejected.output
+    assert rejected_tags.is_error
+    assert "each paper must be classified from its own content" in rejected_tags.output
+    assert not result.is_error
+    assert "Paper batch queued: 2 item(s)." in result.output
+    assert "continuing in the background" in result.output
+    assert "completion summary will be posted here automatically" in result.output
+    assert "First Batch Tool Paper" not in result.output
+    assert status is not None
+    assert "imported=2" in status.output
+    assert paper_store.count() == 2
+    assert len(completions) == 1
+    assert completions[0]["origin"] == {
+        "session_key": "webui:batch-chat",
+        "channel": "webui",
+    }
+    public_job = batch_service.get_status(completions[0]["batch_id"])
+    assert public_job is not None
+    assert "origin" not in public_job
+
+
+def test_paper_batch_ingest_accepts_html_article_urls(tmp_path: Path, monkeypatch):
+    html_by_url = {
+        "https://example.com/engineering/one": (
+            "<html><head><title>First HTML Article</title></head><body>"
+            "<article><h1>First HTML Article</h1><p>Agent batch import text.</p></article>"
+            "</body></html>"
+        ),
+        "https://example.com/engineering/two": (
+            "<html><head><title>Second HTML Article</title></head><body>"
+            "<article><h1>Second HTML Article</h1><p>Watcher monitor import text.</p></article>"
+            "</body></html>"
+        ),
+    }
+
+    class FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                text=html_by_url[url],
+                request=httpx.Request("GET", url),
+            )
+
+        async def send(self, request: httpx.Request) -> httpx.Response:
+            return await self.get(str(request.url))
+
+    monkeypatch.setattr(ingest_module, "_is_blocked_host", lambda url: False)
+    monkeypatch.setattr(ingest_module.httpx, "AsyncClient", FakeAsyncClient)
+
+    paper_store = PaperStore(tmp_path)
+    html_collection = paper_store.create_collection("html-batch")
     rag_client = RAGClient(workspace=tmp_path)
     batch_service = PaperBatchIngestService(
         workspace=tmp_path,
@@ -389,11 +598,16 @@ def test_paper_batch_ingest_tool_returns_compact_batch_summary(tmp_path: Path):
         result = await ingest_tool.execute(
             {
                 "sources": [
-                    {"source_path": str(source_one), "title": "First Batch Tool Paper"},
-                    {"source_path": str(source_two), "title": "Second Batch Tool Paper"},
+                    {
+                        "source_url": "https://example.com/engineering/one",
+                        "collection_id": html_collection["collection_id"],
+                    },
+                    {
+                        "source_url": "https://example.com/engineering/two",
+                        "collection_id": html_collection["collection_id"],
+                    },
                 ],
-                "collection": "batch-tools",
-                "tags": ["batch"],
+                "metadata_model": False,
             },
             ctx,
         )
@@ -407,13 +621,421 @@ def test_paper_batch_ingest_tool_returns_compact_batch_summary(tmp_path: Path):
         return result, status
 
     result, status = asyncio.run(_run())
+    papers = paper_store.list(collection="html-batch")
 
     assert not result.is_error
-    assert "Paper batch queued: 2 item(s)." in result.output
-    assert "First Batch Tool Paper" not in result.output
     assert status is not None
+    assert "completed" in status.output
     assert "imported=2" in status.output
-    assert paper_store.count() == 2
+    assert "failed=0" in status.output
+    assert {paper.title for paper in papers} == {"First HTML Article", "Second HTML Article"}
+    assert all(Path(paper.pdf_path).suffix == ".md" for paper in papers)
+    assert any(
+        "Agent batch import text" in Path(paper.pdf_path).read_text(encoding="utf-8")
+        for paper in papers
+    )
+
+
+def test_download_paper_source_retries_transient_proxy_connection_failure(
+    tmp_path: Path,
+    monkeypatch,
+):
+    url = "https://example.com/engineering/transient"
+    calls = 0
+
+    class FlakyAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FlakyAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, request_url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            request = httpx.Request("GET", request_url)
+            if calls < 3:
+                raise httpx.ConnectError("", request=request)
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                text="<html><head><title>Recovered Article</title></head>"
+                "<body><article><h1>Recovered Article</h1><p>Body.</p></article></body></html>",
+                request=request,
+            )
+
+        async def send(self, request: httpx.Request) -> httpx.Response:
+            raise AssertionError("redirect not expected")
+
+    monkeypatch.setattr(ingest_module, "_is_blocked_host", lambda request_url: False)
+    monkeypatch.setattr(ingest_module, "_PAPER_DOWNLOAD_RETRY_DELAYS", (0.0, 0.0))
+    monkeypatch.setattr(ingest_module.httpx, "AsyncClient", FlakyAsyncClient)
+
+    downloaded = asyncio.run(ingest_module.download_paper_source(url, tmp_path))
+
+    assert calls == 3
+    assert downloaded.suffix == ".md"
+    assert "# Recovered Article" in downloaded.read_text(encoding="utf-8")
+
+
+def test_download_paper_source_reports_empty_proxy_connection_error(
+    tmp_path: Path,
+    monkeypatch,
+):
+    url = "https://example.com/engineering/unreachable"
+    calls = 0
+
+    class FailingAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FailingAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, request_url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            raise httpx.ConnectError("", request=httpx.Request("GET", request_url))
+
+        async def send(self, request: httpx.Request) -> httpx.Response:
+            raise AssertionError("redirect not expected")
+
+    monkeypatch.setattr(ingest_module, "_is_blocked_host", lambda request_url: False)
+    monkeypatch.setattr(ingest_module, "_PAPER_DOWNLOAD_RETRY_DELAYS", (0.0, 0.0))
+    monkeypatch.setattr(ingest_module.httpx, "AsyncClient", FailingAsyncClient)
+
+    with pytest.raises(ingest_module.PaperSourceDownloadError) as error:
+        asyncio.run(ingest_module.download_paper_source(url, tmp_path))
+
+    assert calls == 3
+    assert url in str(error.value)
+    assert "ConnectError" in str(error.value)
+    assert "HTTPS proxy" in str(error.value)
+
+
+def test_html_article_conversion_preserves_markdown_structure():
+    converted = ingest_module._html_to_markdown_document(
+        """
+        <html>
+          <head><title>Structured Agent Article</title></head>
+          <body>
+            <nav>Home Pricing Sign in</nav>
+            <main>
+              <section><p>Published Mar 25, 2026</p></section>
+              <article>
+                <header>
+                  <h1>Structured Agent Article</h1>
+                  <p>By Ada Example</p>
+                </header>
+                <p>An <strong>important</strong> result with
+                  <a href="/research/result">supporting evidence</a>.</p>
+                <h2><div>Key findings</div></h2>
+                <ul><li>Preserves lists</li><li>Keeps structure</li></ul>
+                <blockquote><p>Readable imports matter.</p></blockquote>
+                <pre><code class="language-python">print("hello")
+print("world")</code></pre>
+                <figure>
+                  <img src="/images/chart.png" alt="Evaluation chart">
+                  <figcaption>Evaluation results</figcaption>
+                </figure>
+                <table>
+                  <thead><tr><th>Mode</th><th>Score</th></tr></thead>
+                  <tbody><tr><td>Auto</td><td>92</td></tr></tbody>
+                </table>
+              </article>
+            </main>
+            <aside class="related">Related posts</aside>
+            <footer>Copyright</footer>
+          </body>
+        </html>
+        """,
+        source_url="https://example.com/engineering/structured",
+    )
+
+    assert converted.count("# Structured Agent Article") == 1
+    assert (
+        "Source: [https://example.com/engineering/structured]"
+        "(https://example.com/engineering/structured)"
+    ) in converted
+    assert "An **important** result with [supporting evidence]" in converted
+    assert "(https://example.com/research/result)" in converted
+    assert "Published Mar 25, 2026" in converted
+    assert "## Key findings" in converted
+    assert "- Preserves lists\n- Keeps structure" in converted
+    assert "> Readable imports matter." in converted
+    assert '```python\nprint("hello")\nprint("world")\n```' in converted
+    assert "![Evaluation chart](https://example.com/images/chart.png)" in converted
+    assert "*Evaluation results*" in converted
+    assert "| Mode | Score |" in converted
+    assert "| Auto | 92 |" in converted
+    assert "Home Pricing Sign in" not in converted
+    assert "Related posts" not in converted
+    assert "Copyright" not in converted
+
+
+def test_paper_batch_limits_metadata_model_concurrency(tmp_path: Path):
+    sources = []
+    for index in range(3):
+        source = tmp_path / f"metadata-limited-{index}.md"
+        source.write_text(f"# Metadata Limited {index}\n\nBatch metadata test.", encoding="utf-8")
+        sources.append({"source_path": str(source), "title": f"Metadata Limited {index}"})
+    provider = SlowTrackingChatProvider()
+    paper_store = PaperStore(tmp_path)
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=None,
+        metadata_enricher=PaperMetadataEnricher(provider),
+        prepare_concurrency=3,
+        metadata_concurrency=1,
+        index_concurrency=1,
+    )
+
+    async def _run():
+        job = batch_service.create_batch(
+            sources,
+            options={"metadata_model": True, "index_rag": False},
+            start=False,
+        )
+        return await batch_service.run_batch(job["batch_id"])
+
+    result = asyncio.run(_run())
+
+    assert result is not None
+    assert result["status"] == "completed"
+    assert paper_store.count() == 3
+    assert provider.calls == 3
+    assert provider.max_active == 1
+
+
+def test_paper_batch_derives_tags_independently_from_each_item_content(tmp_path: Path):
+    retrieval_source = tmp_path / "retrieval.md"
+    watcher_source = tmp_path / "watcher.md"
+    retrieval_source.write_text(
+        "# Retrieval Routes\n\nBM25 hybrid retrieval and reranking evaluation.",
+        encoding="utf-8",
+    )
+    watcher_source.write_text(
+        "# Watcher Scheduling\n\nCron monitoring, missed-run recovery, and durable reports.",
+        encoding="utf-8",
+    )
+
+    class ContentAwareMetadataProvider:
+        async def chat(self, messages: list[Any], **kwargs: Any) -> ChatResponse:
+            item_input = messages[-1].content
+            tags = (
+                ["hybrid-retrieval", "reranking"]
+                if "BM25 hybrid retrieval" in item_input
+                else ["cron-monitoring", "run-recovery"]
+            )
+            return ChatResponse(
+                content=json.dumps(
+                    {
+                        "title": "",
+                        "authors": [],
+                        "venue": "",
+                        "year": None,
+                        "arxiv_id": "",
+                        "doi": "",
+                        "tags": tags,
+                        "source_type": "paper",
+                        "evidence_type": "",
+                        "authority_level": "unknown",
+                        "organization": "",
+                        "version": "",
+                        "published_at": "",
+                        "implementation_status": "",
+                        "topic_tags": [],
+                        "tech_stack": [],
+                    }
+                )
+            )
+
+    paper_store = PaperStore(tmp_path)
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=None,
+        metadata_enricher=PaperMetadataEnricher(ContentAwareMetadataProvider()),
+        metadata_concurrency=1,
+    )
+
+    async def run() -> None:
+        job = batch_service.create_batch(
+            [
+                {"source_path": str(retrieval_source)},
+                {"source_path": str(watcher_source)},
+            ],
+            options={"metadata_model": True, "index_rag": False},
+            start=False,
+        )
+        result = await batch_service.run_batch(job["batch_id"])
+        assert result is not None
+        assert result["status"] == "completed"
+
+    asyncio.run(run())
+
+    tags_by_title = {paper.title: paper.tags for paper in paper_store.list()}
+    assert tags_by_title == {
+        "Retrieval Routes": ["hybrid-retrieval", "reranking"],
+        "Watcher Scheduling": ["cron-monitoring", "run-recovery"],
+    }
+
+
+def test_paper_batch_retries_transient_item_failure(tmp_path: Path, monkeypatch):
+    source = tmp_path / "transient.md"
+    source.write_text("# Transient Batch Paper\n\nRetry the shared ingest path.", encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=None,
+    )
+    real_ingest = batch_module.ingest_paper
+    calls = 0
+
+    async def flaky_ingest(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("temporary source read failure")
+        return await real_ingest(**kwargs)
+
+    monkeypatch.setattr(batch_module, "ingest_paper", flaky_ingest)
+
+    async def _run():
+        job = batch_service.create_batch(
+            [{"source_path": str(source), "source_filename": source.name}],
+            options={"metadata_model": False, "index_rag": False},
+            start=False,
+        )
+        return await batch_service.run_batch(job["batch_id"])
+
+    result = asyncio.run(_run())
+
+    assert result is not None
+    assert result["status"] == "completed"
+    assert result["summary"]["imported"] == 1
+    assert result["items"][0]["attempts"] == 2
+    assert calls == 2
+
+
+def test_paper_batch_keeps_import_when_metadata_json_is_unusable(tmp_path: Path):
+    source = tmp_path / "metadata-json-fallback.md"
+    source.write_text(
+        "# Metadata JSON Fallback\n\nThe deterministic parser remains available.",
+        encoding="utf-8",
+    )
+    paper_store = PaperStore(tmp_path)
+    provider = StaticChatProvider("this is not JSON")
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=None,
+        metadata_enricher=PaperMetadataEnricher(provider),
+    )
+
+    async def _run():
+        job = batch_service.create_batch(
+            [{"source_path": str(source), "source_filename": source.name}],
+            options={"metadata_model": True, "index_rag": False},
+            start=False,
+        )
+        return await batch_service.run_batch(job["batch_id"])
+
+    result = asyncio.run(_run())
+    paper = paper_store.list()[0]
+
+    assert result is not None
+    assert result["status"] == "completed"
+    assert result["summary"]["imported"] == 1
+    assert paper.title == "Metadata JSON Fallback"
+    assert paper.extra["metadata_parse_method"] == "heuristic"
+    assert paper.extra["metadata_model_error"] == (
+        "metadata model returned unusable structured output after one repair"
+    )
+    assert len(provider.calls) == 2
+
+
+def test_paper_batch_status_exposes_failed_source_and_error(tmp_path: Path):
+    missing = tmp_path / "missing-paper.pdf"
+    paper_store = PaperStore(tmp_path)
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=None,
+    )
+    status_tool = PaperBatchStatusTool(
+        paper_store,
+        batch_service=batch_service,
+    )
+
+    async def _run():
+        job = batch_service.create_batch(
+            [{"source_path": str(missing), "source_filename": missing.name}],
+            options={"metadata_model": False, "index_rag": False},
+            start=False,
+        )
+        await batch_service.run_batch(job["batch_id"])
+        return await status_tool.execute(
+            {"batch_id": job["batch_id"]},
+            ToolContext(workspace=tmp_path),
+        )
+
+    status = asyncio.run(_run())
+
+    assert "failed=1" in status.output
+    assert "missing-paper.pdf" in status.output
+    assert "Paper file not found" in status.output
+    assert "alternate URL" in status.output
+
+
+def test_paper_batch_status_preserves_empty_exception_type(tmp_path: Path, monkeypatch):
+    url = "https://example.com/engineering/unreachable"
+    paper_store = PaperStore(tmp_path)
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=None,
+    )
+    status_tool = PaperBatchStatusTool(
+        paper_store,
+        batch_service=batch_service,
+    )
+
+    async def failing_ingest(**kwargs):
+        raise httpx.ConnectError("", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(batch_module, "ingest_paper", failing_ingest)
+    monkeypatch.setattr(batch_module, "_BATCH_ITEM_RETRY_DELAY_SECONDS", 0.0)
+
+    async def _run():
+        job = batch_service.create_batch(
+            [{"source_url": url}],
+            options={"metadata_model": False, "index_rag": False},
+            start=False,
+        )
+        result = await batch_service.run_batch(job["batch_id"])
+        status = await status_tool.execute(
+            {"batch_id": job["batch_id"]},
+            ToolContext(workspace=tmp_path),
+        )
+        return result, status
+
+    result, status = asyncio.run(_run())
+
+    assert result is not None
+    assert result["items"][0]["attempts"] == 2
+    assert result["items"][0]["error"] == "ConnectError"
+    assert url in status.output
+    assert "ConnectError" in status.output
+    assert "unknown error" not in status.output
 
 
 def test_paper_ingest_records_evidence_metadata_for_filtered_search(tmp_path: Path):
@@ -423,6 +1045,7 @@ def test_paper_ingest_records_evidence_metadata_for_filtered_search(tmp_path: Pa
         encoding="utf-8",
     )
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("reports")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(paper_store, rag_client)
     search_tool = PaperSearchTool(paper_store, rag_client)
@@ -483,6 +1106,7 @@ def test_paper_ingest_uses_source_url_for_low_risk_metadata_without_rule_tags(tm
         encoding="utf-8",
     )
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("reports")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(paper_store, rag_client)
     ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
@@ -536,6 +1160,7 @@ def test_paper_ingest_uses_metadata_model_for_generated_fields(tmp_path: Path):
         '"tech_stack":["DeltaGraph"]}'
     )
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(
         paper_store,
@@ -563,6 +1188,173 @@ def test_paper_ingest_uses_metadata_model_for_generated_fields(tmp_path: Path):
     assert chunks[0].metadata["metadata_parse_method"] == "model"
 
 
+def test_paper_ingest_falls_back_to_topic_tags_when_primary_tags_are_empty(tmp_path: Path):
+    source = tmp_path / "topic-only.md"
+    source.write_text(
+        "# Topic-only Metadata\n\nMCP code execution improves agent tool efficiency.",
+        encoding="utf-8",
+    )
+    provider = StaticChatProvider(
+        '{"title":"","authors":[],"venue":"","year":null,"arxiv_id":"","doi":"",'
+        '"tags":["ai","model"],"source_type":"company_blog","evidence_type":"practice",'
+        '"authority_level":"official","organization":"","version":"","published_at":"",'
+        '"implementation_status":"","topic_tags":["mcp","code-execution","tool-calling"],'
+        '"tech_stack":[]}'
+    )
+    paper_store = PaperStore(tmp_path)
+    rag_client = RAGClient(workspace=tmp_path)
+    ingest_tool = PaperIngestTool(
+        paper_store,
+        rag_client,
+        metadata_enricher=PaperMetadataEnricher(provider),
+    )
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    result = asyncio.run(ingest_tool.execute({"pdf_path": str(source)}, ctx))
+    paper = paper_store.list()[0]
+    chunks = rag_client.store.get_document_chunks(paper.paper_id)
+
+    assert not result.is_error
+    assert paper.tags == ["mcp", "code-execution", "tool-calling"]
+    assert paper.extra["topic_tags"] == paper.tags
+    assert paper.extra["tags_source"] == "topic_tags"
+    assert chunks[0].metadata["tags"] == paper.tags
+
+
+def test_remote_article_uses_parsed_title_over_conflicting_model_title(tmp_path: Path):
+    existing_source = tmp_path / "existing.md"
+    existing_source.write_text("# Demystifying evals for AI agents\n", encoding="utf-8")
+    remote_source = tmp_path / "think-tool.md"
+    remote_source.write_text(
+        "# The think tool: Enabling Claude to stop and think\n\n"
+        "The article describes deliberate reasoning during complex tool use.",
+        encoding="utf-8",
+    )
+    paper_store = PaperStore(tmp_path)
+    provider = StaticChatProvider(
+        '{"title":"Demystifying evals for AI agents","authors":[],"venue":"","year":null,'
+        '"arxiv_id":"","doi":"","tags":["tool-use"],"source_type":"company_blog",'
+        '"evidence_type":"practice","authority_level":"official","organization":"Anthropic",'
+        '"version":"","published_at":"","implementation_status":"","topic_tags":["reasoning"],'
+        '"tech_stack":[]}'
+    )
+
+    async def _run():
+        first = await ingest_paper(
+            store=paper_store,
+            rag_client=None,
+            title="Demystifying evals for AI agents",
+            source_path=existing_source,
+            workspace=tmp_path,
+            index_rag=False,
+        )
+        second = await ingest_paper(
+            store=paper_store,
+            rag_client=None,
+            title="",
+            source_path=remote_source,
+            source_url="https://example.com/engineering/think-tool",
+            workspace=tmp_path,
+            metadata_enricher=PaperMetadataEnricher(provider),
+            index_rag=False,
+        )
+        return first, second
+
+    first, second = asyncio.run(_run())
+
+    assert not first.duplicate
+    assert not second.duplicate
+    assert second.paper.title == "The think tool: Enabling Claude to stop and think"
+    assert second.paper.extra["title_source"] == "parsed"
+    assert paper_store.count() == 2
+
+
+def test_paper_ingest_reports_duplicate_match_reason(tmp_path: Path):
+    first_source = tmp_path / "first.md"
+    second_source = tmp_path / "second.md"
+    first_source.write_text("# First title\n", encoding="utf-8")
+    second_source.write_text("# Different title\n", encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    source_url = "https://example.com/article?b=2&a=1"
+
+    async def _run():
+        first = await ingest_paper(
+            store=paper_store,
+            rag_client=None,
+            title="First title",
+            source_path=first_source,
+            source_url=source_url,
+            workspace=tmp_path,
+            index_rag=False,
+        )
+        duplicate = await ingest_paper(
+            store=paper_store,
+            rag_client=None,
+            title="Different title",
+            source_path=second_source,
+            source_url="https://example.com/article?a=1&b=2",
+            workspace=tmp_path,
+            index_rag=False,
+        )
+        return first, duplicate
+
+    first, duplicate = asyncio.run(_run())
+
+    assert not first.duplicate
+    assert duplicate.duplicate
+    assert duplicate.paper.paper_id == first.paper.paper_id
+    assert duplicate.rag["duplicate_reason"] == "source_url"
+    assert paper_store.count() == 1
+
+
+def test_paper_batch_status_shows_duplicate_source_and_reason(tmp_path: Path):
+    source = tmp_path / "duplicate.md"
+    source.write_text("# Duplicate source\n", encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    paper_store.add(
+        Paper(
+            paper_id="existing-paper",
+            title="Existing article",
+            source_url="https://example.com/existing",
+        )
+    )
+    batch_service = PaperBatchIngestService(
+        workspace=tmp_path,
+        paper_store=paper_store,
+        rag_client=None,
+    )
+    status_tool = PaperBatchStatusTool(
+        paper_store,
+        batch_service=batch_service,
+    )
+
+    async def _run():
+        job = batch_service.create_batch(
+            [{
+                "source_path": str(source),
+                "source_url": "https://example.com/existing",
+            }],
+            options={"metadata_model": False, "index_rag": False},
+            start=False,
+        )
+        await batch_service.run_batch(job["batch_id"])
+        status = await status_tool.execute(
+            {"batch_id": job["batch_id"]},
+            ToolContext(workspace=tmp_path),
+        )
+        return job, status
+
+    job, status = asyncio.run(_run())
+    public_job = batch_service.get_status(job["batch_id"])
+
+    assert not status.is_error
+    assert "Duplicate items:" in status.output
+    assert "https://example.com/existing" in status.output
+    assert "by source_url" in status.output
+    assert public_job is not None
+    assert public_job["items"][0]["duplicate_reason"] == "source_url"
+
+
 def test_metadata_model_accepts_loose_field_text() -> None:
     provider = StaticChatProvider(
         "Title: Loose Metadata Import\n"
@@ -586,18 +1378,64 @@ def test_metadata_model_accepts_loose_field_text() -> None:
     assert metadata.authority_level == "peer_reviewed"
 
 
-def test_metadata_model_prefers_tool_call_arguments() -> None:
-    provider = ToolCallMetadataProvider()
+def test_metadata_model_requests_complete_json_without_tools() -> None:
+    provider = StaticChatProvider(
+        '{"title":"Prompted JSON Import",'
+        '"authors":["Ada Lovelace"],'
+        '"venue":"",'
+        '"year":2026,'
+        '"arxiv_id":"",'
+        '"doi":"",'
+        '"tags":["structured-output"],'
+        '"source_type":"paper",'
+        '"evidence_type":"",'
+        '"authority_level":"",'
+        '"organization":"",'
+        '"version":"",'
+        '"published_at":"",'
+        '"implementation_status":"",'
+        '"topic_tags":[],'
+        '"tech_stack":[]}'
+    )
     enricher = PaperMetadataEnricher(provider)
 
-    metadata = asyncio.run(enricher.enrich(text_preview="Structured tool output."))
+    metadata = asyncio.run(enricher.enrich(text_preview="Structured JSON output."))
 
     assert provider.calls
-    assert provider.calls[0][1]["tools"][0]["name"] == "set_paper_metadata"
-    assert metadata.title == "Tool Metadata Import"
+    assert provider.calls[0][1]["tools"] is None
+    assert provider.calls[0][1]["max_tokens"] is None
+    assert "Fill this exact JSON template" in provider.calls[0][0][1].content
+    assert metadata.title == "Prompted JSON Import"
     assert metadata.authors == ["Ada Lovelace"]
     assert metadata.year == 2026
     assert metadata.tags == ["structured-output"]
+    assert metadata.source_type == "paper"
+
+
+def test_metadata_model_repairs_incomplete_json_once() -> None:
+    provider = SequenceChatProvider(
+        [
+            '{"title":"Recovered Metadata", "authors":["Mira Chen"]',
+            (
+                '{"title":"Recovered Metadata","authors":["Mira Chen"],'
+                '"venue":"","year":null,"arxiv_id":"","doi":"","tags":[],'
+                '"source_type":"paper","evidence_type":"","authority_level":"",'
+                '"organization":"","version":"","published_at":"",'
+                '"implementation_status":"","topic_tags":[],"tech_stack":[]}'
+            ),
+        ]
+    )
+    enricher = PaperMetadataEnricher(provider)
+
+    metadata = asyncio.run(enricher.enrich(text_preview="Repair this metadata."))
+
+    assert len(provider.calls) == 2
+    assert provider.calls[1][1]["tools"] is None
+    assert "previous response was not one complete valid JSON object" in (
+        provider.calls[1][0][-1].content
+    )
+    assert metadata.title == "Recovered Metadata"
+    assert metadata.authors == ["Mira Chen"]
     assert metadata.source_type == "paper"
 
 
@@ -613,6 +1451,7 @@ def test_paper_ingest_extracts_markdown_metadata_without_manual_title(tmp_path: 
         encoding="utf-8",
     )
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(paper_store, rag_client)
     ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
@@ -630,6 +1469,97 @@ def test_paper_ingest_extracts_markdown_metadata_without_manual_title(tmp_path: 
     assert paper.title == "Metadata Paper"
     assert paper.authors == ["A. Author", "B. Builder"]
     assert paper.year == 2025
+
+
+def test_paper_ingest_extracts_markdown_body_date_and_byline(tmp_path: Path):
+    source = tmp_path / "web-article.md"
+    source.write_text(
+        "# Practical RAG Routing\n\n"
+        "By Mira Chen and Noah Patel\n\n"
+        "Published: 2024-05-01\n\n"
+        "This article discusses router evaluation and retrieval traces.",
+        encoding="utf-8",
+    )
+    paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("articles")
+    ingest_tool = PaperIngestTool(paper_store, RAGClient(workspace=tmp_path))
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    result = asyncio.run(ingest_tool.execute(
+        {"pdf_path": str(source), "collection": "articles"},
+        ctx,
+    ))
+    paper = paper_store.list()[0]
+
+    assert not result.is_error
+    assert paper.authors == ["Mira Chen", "Noah Patel"]
+    assert paper.year == 2024
+    assert paper.extra["published_at"] == "2024-05-01"
+    assert paper.extra["year_source"] == "parsed"
+
+
+def test_paper_ingest_extracts_markdown_frontmatter_date_alias_with_crlf_and_bom(tmp_path: Path):
+    source = tmp_path / "frontmatter-article.md"
+    source.write_text(
+        "\ufeff---\r\n"
+        "title: Frontmatter Article\r\n"
+        "authors: Ada Lovelace, Grace Hopper\r\n"
+        "publication_date: 2023-11-15\r\n"
+        "---\r\n"
+        "\r\n"
+        "Article text.",
+        encoding="utf-8",
+    )
+    paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("articles")
+    ingest_tool = PaperIngestTool(paper_store, RAGClient(workspace=tmp_path))
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    result = asyncio.run(ingest_tool.execute(
+        {"pdf_path": str(source), "collection": "articles"},
+        ctx,
+    ))
+    paper = paper_store.list()[0]
+
+    assert not result.is_error
+    assert paper.title == "Frontmatter Article"
+    assert paper.authors == ["Ada Lovelace", "Grace Hopper"]
+    assert paper.year == 2023
+    assert paper.extra["published_at"] == "2023-11-15"
+
+
+def test_paper_ingest_ignores_unknown_model_date_when_markdown_has_date(tmp_path: Path):
+    source = tmp_path / "model-placeholder-date.md"
+    source.write_text(
+        "---\n"
+        "date: 2022-08-09\n"
+        "---\n"
+        "# Model Placeholder Date\n\n"
+        "A web article with an explicit frontmatter date.",
+        encoding="utf-8",
+    )
+    provider = StaticChatProvider(
+        '{"published_at":"Unknown","tags":["retrieval-routing"]}'
+    )
+    paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("articles")
+    ingest_tool = PaperIngestTool(
+        paper_store,
+        RAGClient(workspace=tmp_path),
+        metadata_enricher=PaperMetadataEnricher(provider),
+    )
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    result = asyncio.run(ingest_tool.execute(
+        {"pdf_path": str(source), "collection": "articles"},
+        ctx,
+    ))
+    paper = paper_store.list()[0]
+
+    assert not result.is_error
+    assert paper.year == 2022
+    assert paper.extra["published_at"] == "2022-08-09"
+    assert paper.extra["year_source"] == "parsed"
 
 
 def test_paper_ingest_indexes_pdf_file_with_pypdf_reader(tmp_path: Path, monkeypatch):
@@ -658,6 +1588,7 @@ def test_paper_ingest_indexes_pdf_file_with_pypdf_reader(tmp_path: Path, monkeyp
     source = tmp_path / "pdf-rag-paper.pdf"
     source.write_bytes(b"%PDF-1.4\n% fake test pdf\n")
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(paper_store, rag_client)
     search_tool = PaperSearchTool(paper_store, rag_client)
@@ -709,6 +1640,7 @@ def test_paper_ingest_does_not_guess_pdf_year_from_body_text(tmp_path: Path, mon
     source = tmp_path / "pdf-rag-paper.pdf"
     source.write_bytes(b"%PDF-1.4\n% fake test pdf\n")
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     ingest_tool = PaperIngestTool(paper_store, RAGClient(workspace=tmp_path))
     ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
 
@@ -754,6 +1686,7 @@ def test_paper_ingest_model_corrects_pdf_year_and_improves_tags(tmp_path: Path, 
         '"tech_stack":["RAG"]}'
     )
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     ingest_tool = PaperIngestTool(
         paper_store,
         RAGClient(workspace=tmp_path),
@@ -797,6 +1730,7 @@ def test_paper_ingest_derives_year_from_arxiv_id(tmp_path: Path, monkeypatch):
     source = tmp_path / "hybrid-retrieval.pdf"
     source.write_bytes(b"%PDF-1.4\n% fake test pdf\n")
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     ingest_tool = PaperIngestTool(paper_store, RAGClient(workspace=tmp_path))
     ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
 
@@ -834,6 +1768,7 @@ def test_paper_ingest_extracts_pdf_year_from_publication_context(tmp_path: Path,
     source = tmp_path / "hybrid-retrieval.pdf"
     source.write_bytes(b"%PDF-1.4\n% fake test pdf\n")
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     ingest_tool = PaperIngestTool(paper_store, RAGClient(workspace=tmp_path))
     ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
 
@@ -873,6 +1808,7 @@ def test_paper_ingest_uses_model_corrected_pdf_text_for_rag(tmp_path: Path, monk
         "{}",
     ])
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(
         paper_store,
@@ -933,6 +1869,7 @@ def test_paper_ingest_skips_pdf_text_model_by_default(tmp_path: Path, monkeypatc
         '{"tags":["hybrid-retrieval"],"topic_tags":["retrieval"],"tech_stack":["BM25"]}'
     )
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(
         paper_store,
@@ -1096,6 +2033,7 @@ def test_paper_ingest_uses_frontmatter_evidence_metadata_for_tags(tmp_path: Path
         encoding="utf-8",
     )
     paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("reports")
     rag_client = RAGClient(workspace=tmp_path)
     ingest_tool = PaperIngestTool(paper_store, rag_client)
     ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")

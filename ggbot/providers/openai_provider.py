@@ -124,8 +124,10 @@ class OpenAIProvider(LLMProvider):
     ) -> LLMResponse:
         """Send request with stream=True and parse SSE chunks."""
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tool_call_buf: dict[int, dict[str, Any]] = {}
         finish_reason = "stop"
+        usage: dict[str, int] = {}
 
         async with self._http.stream(
             "POST",
@@ -145,7 +147,19 @@ class OpenAIProvider(LLMProvider):
                 except json.JSONDecodeError:
                     continue
 
-                choice = chunk.get("choices", [{}])[0]
+                chunk_usage = chunk.get("usage")
+                if isinstance(chunk_usage, dict):
+                    usage = {
+                        str(key): value
+                        for key, value in chunk_usage.items()
+                        if isinstance(value, int)
+                    }
+                choices = chunk.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                choice = choices[0]
+                if not isinstance(choice, dict):
+                    continue
                 delta = choice.get("delta", {})
                 finish = choice.get("finish_reason")
                 if finish:
@@ -156,6 +170,10 @@ class OpenAIProvider(LLMProvider):
                 if content_delta:
                     content_parts.append(content_delta)
                     await on_delta(content_delta)
+
+                reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                if reasoning_delta:
+                    reasoning_parts.append(reasoning_delta)
 
                 # Tool call deltas (accumulate)
                 for tc_delta in delta.get("tool_calls", []):
@@ -187,9 +205,10 @@ class OpenAIProvider(LLMProvider):
         content = "".join(content_parts) or None
         return LLMResponse(
             content=content,
+            reasoning="".join(reasoning_parts) or None,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
-            usage={},
+            usage=usage,
         )
 
     # ------------------------------------------------------------------
@@ -258,6 +277,7 @@ class OpenAIProvider(LLMProvider):
         message = choice["message"]
 
         content = message.get("content")
+        reasoning = message.get("reasoning_content") or message.get("reasoning")
         tool_calls: list[ToolCall] = []
         for tc in message.get("tool_calls", []):
             if tc.get("type") == "function":
@@ -276,6 +296,7 @@ class OpenAIProvider(LLMProvider):
         usage = data.get("usage", {})
         return LLMResponse(
             content=content,
+            reasoning=reasoning,
             tool_calls=tool_calls,
             finish_reason=choice.get("finish_reason", "stop"),
             usage=usage,

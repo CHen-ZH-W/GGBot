@@ -32,7 +32,8 @@ class TestSystemPrompt:
         messages = builder.build(inbound, [])
         system = messages[0]
         assert system.role == MessageRole.SYSTEM
-        assert "helpful personal assistant" in system.content
+        assert "research-oriented personal AI assistant" in system.content
+        assert "不要展示内部思考过程" in system.content
 
     def test_includes_long_term_memory(self, builder: ContextBuilder):
         inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")

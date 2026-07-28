@@ -15,6 +15,7 @@ import logging
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 from ggbot.agent.context import ContextBuilder
 from ggbot.agent.loop import AgentLoop
@@ -37,6 +38,17 @@ from ggbot.tools.loader import build_mcp_client, load_builtin_tools
 from ggbot.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_title_model(config: Any) -> str | None:
+    explicit = getattr(config.agents, "title_model", None)
+    if explicit:
+        return str(explicit)
+    default_model = str(getattr(config.default_provider, "model", "") or "")
+    if default_model.casefold() == "deepseek-reasoner":
+        return "deepseek-chat"
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Shared pipeline builder
@@ -135,6 +147,25 @@ def cmd_webui(args: argparse.Namespace) -> int:
     http_config = {
         "host": args.host or getattr(config.api, "host", "127.0.0.1"),
         "port": int(args.port or getattr(config.api, "port", 8080)),
+        "websocket_send_timeout_seconds": getattr(
+            config.channels,
+            "websocket_send_timeout_seconds",
+            1.0,
+        ),
+        "title_model": _resolve_title_model(config),
+        "title_max_tokens": getattr(config.agents, "title_max_tokens", None),
+        "title_initial_delay_seconds": getattr(
+            config.agents,
+            "title_initial_delay_seconds",
+            0.0,
+        ),
+        "title_timeout_seconds": getattr(config.agents, "title_timeout_seconds", None),
+        "title_retry_timeout_seconds": getattr(
+            config.agents,
+            "title_retry_timeout_seconds",
+            None,
+        ),
+        "title_empty_retry_seconds": getattr(config.agents, "title_empty_retry_seconds", 300.0),
     }
     auth_token = args.token or getattr(config.api, "auth_token", None)
     if auth_token:

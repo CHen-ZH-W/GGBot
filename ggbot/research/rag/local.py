@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -141,6 +142,7 @@ class LocalRAGStore:
         self._chunks_path = self._dir / "chunks.jsonl"
         self._documents: dict[str, LocalDocument] = {}
         self._chunks: dict[str, LocalChunk] = {}
+        self._lock = threading.RLock()
         self._load()
 
     def ingest_path(
@@ -192,29 +194,30 @@ class LocalRAGStore:
         content_hash: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> LocalDocument:
-        if not text.strip():
-            raise ValueError("Cannot ingest empty text into RAG")
-        actual_hash = content_hash or hashlib.sha256(text.encode("utf-8")).hexdigest()
-        doc_id = document_id or self._document_id(source_path or title or "document", actual_hash)
-        doc = LocalDocument(
-            doc_id=doc_id,
-            title=title or doc_id,
-            source_path=source_path,
-            collection=collection,
-            content_hash=actual_hash,
-            metadata=dict(metadata or {}),
-        )
-        chunks = self._chunk_document(doc, text)
-        self._documents[doc.doc_id] = doc
-        self._chunks = {
-            chunk_id: chunk
-            for chunk_id, chunk in self._chunks.items()
-            if not (chunk.document_id == doc.doc_id and chunk.collection == collection)
-        }
-        for chunk in chunks:
-            self._chunks[chunk.chunk_id] = chunk
-        self._save()
-        return doc
+        with self._lock:
+            if not text.strip():
+                raise ValueError("Cannot ingest empty text into RAG")
+            actual_hash = content_hash or hashlib.sha256(text.encode("utf-8")).hexdigest()
+            doc_id = document_id or self._document_id(source_path or title or "document", actual_hash)
+            doc = LocalDocument(
+                doc_id=doc_id,
+                title=title or doc_id,
+                source_path=source_path,
+                collection=collection,
+                content_hash=actual_hash,
+                metadata=dict(metadata or {}),
+            )
+            chunks = self._chunk_document(doc, text)
+            self._documents[doc.doc_id] = doc
+            self._chunks = {
+                chunk_id: chunk
+                for chunk_id, chunk in self._chunks.items()
+                if not (chunk.document_id == doc.doc_id and chunk.collection == collection)
+            }
+            for chunk in chunks:
+                self._chunks[chunk.chunk_id] = chunk
+            self._save()
+            return doc
 
     def search(
         self,
@@ -369,11 +372,12 @@ class LocalRAGStore:
         ]
 
     def update_chunk_embeddings(self, embeddings: dict[str, list[float]]) -> None:
-        for chunk_id, embedding in embeddings.items():
-            chunk = self._chunks.get(chunk_id)
-            if chunk is not None:
-                chunk.embedding = embedding
-        self._save()
+        with self._lock:
+            for chunk_id, embedding in embeddings.items():
+                chunk = self._chunks.get(chunk_id)
+                if chunk is not None:
+                    chunk.embedding = embedding
+            self._save()
 
     def update_chunks(
         self,
@@ -381,21 +385,22 @@ class LocalRAGStore:
         *,
         refresh_local_embeddings: bool = True,
     ) -> None:
-        for chunk_id, update in updates.items():
-            chunk = self._chunks.get(chunk_id)
-            if chunk is None:
-                continue
-            if "text" in update:
-                chunk.text = str(update["text"])
-                if refresh_local_embeddings:
-                    chunk.embedding = self.local_embedding(
-                        chunk.text,
-                        dimensions=self.embedding_dimensions,
-                    )
-            metadata = update.get("metadata")
-            if isinstance(metadata, dict):
-                chunk.metadata.update(metadata)
-        self._save()
+        with self._lock:
+            for chunk_id, update in updates.items():
+                chunk = self._chunks.get(chunk_id)
+                if chunk is None:
+                    continue
+                if "text" in update:
+                    chunk.text = str(update["text"])
+                    if refresh_local_embeddings:
+                        chunk.embedding = self.local_embedding(
+                            chunk.text,
+                            dimensions=self.embedding_dimensions,
+                        )
+                metadata = update.get("metadata")
+                if isinstance(metadata, dict):
+                    chunk.metadata.update(metadata)
+            self._save()
 
     def list_collections(self, include_stats: bool = False) -> list[dict[str, Any]]:
         collections: dict[str, dict[str, Any]] = {}
@@ -492,25 +497,26 @@ class LocalRAGStore:
         return self._chunks.get(chunk_id)
 
     def remove_document(self, doc_id: str, *, collection: str | None = None) -> bool:
-        doc = self._documents.get(doc_id)
-        if doc is None:
-            return False
-        if collection is not None and doc.collection != collection:
-            return False
-        chunks = [
-            chunk
-            for chunk in self._chunks.values()
-            if chunk.document_id == doc_id and (collection is None or chunk.collection == collection)
-        ]
-        self._delete_owned_image_files(doc, chunks)
-        del self._documents[doc_id]
-        self._chunks = {
-            chunk_id: chunk
-            for chunk_id, chunk in self._chunks.items()
-            if not (chunk.document_id == doc_id and (collection is None or chunk.collection == collection))
-        }
-        self._save()
-        return True
+        with self._lock:
+            doc = self._documents.get(doc_id)
+            if doc is None:
+                return False
+            if collection is not None and doc.collection != collection:
+                return False
+            chunks = [
+                chunk
+                for chunk in self._chunks.values()
+                if chunk.document_id == doc_id and (collection is None or chunk.collection == collection)
+            ]
+            self._delete_owned_image_files(doc, chunks)
+            del self._documents[doc_id]
+            self._chunks = {
+                chunk_id: chunk
+                for chunk_id, chunk in self._chunks.items()
+                if not (chunk.document_id == doc_id and (collection is None or chunk.collection == collection))
+            }
+            self._save()
+            return True
 
     def _delete_owned_image_files(self, doc: LocalDocument, chunks: list[LocalChunk]) -> None:
         image_root = (self._dir / "images").resolve()
@@ -548,23 +554,32 @@ class LocalRAGStore:
         collection: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> bool:
-        doc = self._documents.get(doc_id)
-        if doc is None:
-            return False
-        if collection is not None:
-            doc.collection = collection
-        if metadata:
-            doc.metadata.update(metadata)
-        for chunk in self._chunks.values():
-            if chunk.document_id != doc_id:
-                continue
+        with self._lock:
+            doc = self._documents.get(doc_id)
+            if doc is None:
+                return False
             if collection is not None:
-                chunk.collection = collection
-                chunk.metadata["collection"] = collection
+                doc.collection = collection
             if metadata:
-                chunk.metadata.update(metadata)
-        self._save()
-        return True
+                for key, value in metadata.items():
+                    if value is None:
+                        doc.metadata.pop(key, None)
+                    else:
+                        doc.metadata[key] = value
+            for chunk in self._chunks.values():
+                if chunk.document_id != doc_id:
+                    continue
+                if collection is not None:
+                    chunk.collection = collection
+                    chunk.metadata["collection"] = collection
+                if metadata:
+                    for key, value in metadata.items():
+                        if value is None:
+                            chunk.metadata.pop(key, None)
+                        else:
+                            chunk.metadata[key] = value
+            self._save()
+            return True
 
     def count_chunks(self, collection: str | None = None) -> int:
         return sum(1 for chunk in self._chunks.values() if collection is None or chunk.collection == collection)
@@ -801,12 +816,13 @@ class LocalRAGStore:
                     self._chunks[chunk.chunk_id] = chunk
 
     def _save(self) -> None:
-        with open(self._documents_path, "w", encoding="utf-8") as f:
-            for doc in sorted(self._documents.values(), key=lambda item: item.doc_id):
-                f.write(json.dumps(doc.to_dict(), ensure_ascii=False) + "\n")
-        with open(self._chunks_path, "w", encoding="utf-8") as f:
-            for chunk in sorted(self._chunks.values(), key=lambda item: item.chunk_id):
-                f.write(json.dumps(chunk.to_dict(), ensure_ascii=False) + "\n")
+        with self._lock:
+            with open(self._documents_path, "w", encoding="utf-8") as f:
+                for doc in sorted(self._documents.values(), key=lambda item: item.doc_id):
+                    f.write(json.dumps(doc.to_dict(), ensure_ascii=False) + "\n")
+            with open(self._chunks_path, "w", encoding="utf-8") as f:
+                for chunk in sorted(self._chunks.values(), key=lambda item: item.chunk_id):
+                    f.write(json.dumps(chunk.to_dict(), ensure_ascii=False) + "\n")
 
     @staticmethod
     def _read_jsonl(path: Path) -> list[dict[str, Any]]:

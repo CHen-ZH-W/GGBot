@@ -21,6 +21,7 @@ class MockAgentLoop:
 
     def __init__(self) -> None:
         self.runs: list[tuple[InboundMessage, Any]] = []
+        self.background_messages: list[dict[str, Any]] = []
         self._stream_cb: Any = None
         import tempfile
         from pathlib import Path
@@ -41,6 +42,17 @@ class MockAgentLoop:
     async def simulate_stream(self, text: str, session_key: str) -> None:
         if self._stream_cb is not None:
             await self._stream_cb(text, session_key)
+
+    async def append_background_message(
+        self,
+        session_key: str,
+        text: str,
+        **kwargs: Any,
+    ) -> bool:
+        self.background_messages.append(
+            {"session_key": session_key, "text": text, **kwargs}
+        )
+        return True
 
 
 class MockChannel(BaseChannel):
@@ -66,6 +78,34 @@ class MockChannel(BaseChannel):
 
     async def send_delta(self, message: OutboundMessage) -> None:
         self.deltas.append(message)
+
+
+class FlakyDeltaChannel(MockChannel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures_remaining = 1
+
+    async def send_delta(self, message: OutboundMessage) -> None:
+        if self.failures_remaining:
+            self.failures_remaining -= 1
+            raise RuntimeError("temporary websocket delivery failure")
+        await super().send_delta(message)
+
+
+class BlockingFlakyDeltaChannel(MockChannel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def send_delta(self, message: OutboundMessage) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            self.started.set()
+            await self.release.wait()
+            raise RuntimeError("first delivery failed")
+        await super().send_delta(message)
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +189,39 @@ class TestAuthorization:
         assert "user1" in gateway.list_authorized("slack")["slack"]
 
 
+class TestBackgroundNotifications:
+    def test_notification_is_persisted_before_live_delivery(
+        self,
+        gateway: Gateway,
+        mock_channel: MockChannel,
+    ):
+        async def run() -> None:
+            gateway.register_channel(mock_channel)
+
+            delivered = await gateway.notify_session(
+                "mock:paper-chat",
+                "Paper batch completed.",
+                channel_name="mock",
+                event_id="paper_batch:batch_1:completed",
+                metadata={"batch_id": "batch_1"},
+            )
+
+            assert delivered is True
+            assert gateway.agent_loop.background_messages == [
+                {
+                    "session_key": "mock:paper-chat",
+                    "text": "Paper batch completed.",
+                    "metadata": {"batch_id": "batch_1"},
+                    "event_id": "paper_batch:batch_1:completed",
+                }
+            ]
+            assert len(mock_channel.sent) == 1
+            assert mock_channel.sent[0].chat_id == "paper-chat"
+            assert mock_channel.sent[0].text == "Paper batch completed."
+
+        asyncio.run(run())
+
+
 class TestAgentRunner:
     @pytest.mark.asyncio
     async def test_runs_agent_loop(self, gateway: Gateway, mock_channel: MockChannel):
@@ -179,6 +252,61 @@ class TestAgentRunner:
 
 
 class TestDeltaMerging:
+    def test_failed_delta_is_retained_and_retryable(
+        self,
+        gateway: Gateway,
+    ):
+        async def run() -> None:
+            channel = FlakyDeltaChannel()
+            gateway.register_channel(channel)
+            gateway._delta_buffers["mock:c1"] = "retained text"
+
+            await gateway._flush_delta("mock:c1")
+            assert gateway._delta_buffers["mock:c1"] == "retained text"
+
+            await gateway._flush_delta("mock:c1")
+            assert "mock:c1" not in gateway._delta_buffers
+            assert [message.text for message in channel.deltas] == ["retained text"]
+
+        asyncio.run(run())
+
+    def test_timer_flush_failure_is_retrieved_and_retained(
+        self,
+        gateway: Gateway,
+    ):
+        async def run() -> None:
+            channel = FlakyDeltaChannel()
+            gateway.register_channel(channel)
+            await gateway._on_stream("buffer me", "mock:c1")
+            await asyncio.sleep(0.1)
+
+            assert gateway._delta_buffers["mock:c1"] == "buffer me"
+            assert not gateway._delta_flush_tasks
+
+        asyncio.run(run())
+
+    def test_overlapping_flushes_preserve_delta_order(
+        self,
+        gateway: Gateway,
+    ):
+        async def run() -> None:
+            channel = BlockingFlakyDeltaChannel()
+            gateway.register_channel(channel)
+            gateway._delta_buffers["mock:c1"] = "A"
+
+            first = asyncio.create_task(gateway._flush_delta("mock:c1"))
+            await channel.started.wait()
+            gateway._delta_buffers["mock:c1"] = "B"
+            second = asyncio.create_task(gateway._flush_delta("mock:c1"))
+
+            channel.release.set()
+            await asyncio.gather(first, second)
+
+            assert "mock:c1" not in gateway._delta_buffers
+            assert [message.text for message in channel.deltas] == ["AB"]
+
+        asyncio.run(run())
+
     @pytest.mark.asyncio
     async def test_delta_buffered_and_flushed(self, gateway: Gateway, mock_channel: MockChannel):
         gateway.register_channel(mock_channel)

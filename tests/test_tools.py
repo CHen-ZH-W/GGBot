@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -328,6 +329,74 @@ class TestWebTools:
         tool = WebSearchTool()
         result = await tool.execute({"query": ""}, ctx)
         assert result.is_error
+
+    def test_web_fetch_follows_safe_redirect(self, ctx: ToolContext):
+        class FakeURL:
+            def __init__(self, url: str) -> None:
+                self.url = url
+
+            def join(self, location: str) -> str:
+                return location
+
+            def __str__(self) -> str:
+                return self.url
+
+        class FakeRequest:
+            def __init__(self, url: str) -> None:
+                self.url = FakeURL(url)
+
+        class FakeResponse:
+            def __init__(
+                self,
+                *,
+                url: str,
+                text: str = "",
+                redirect_to: str | None = None,
+            ) -> None:
+                self.request = FakeRequest(url)
+                self.text = text
+                self.headers = {"content-type": "text/plain"}
+                if redirect_to:
+                    self.headers["location"] = redirect_to
+                self._redirect_to = redirect_to
+
+            @property
+            def is_redirect(self) -> bool:
+                return self._redirect_to is not None
+
+            @property
+            def next_request(self) -> FakeRequest | None:
+                if self._redirect_to is None:
+                    return None
+                return FakeRequest(self._redirect_to)
+
+            def raise_for_status(self) -> None:
+                return None
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb) -> None:
+                return None
+
+            async def get(self, url: str, headers: dict[str, str]):
+                return FakeResponse(url=url, redirect_to="https://example.test/final")
+
+            async def send(self, request: FakeRequest):
+                return FakeResponse(url=str(request.url), text="redirect ok")
+
+        with (
+            patch("ggbot.tools.web_tool._is_blocked_host", return_value=False),
+            patch("ggbot.tools.web_tool.httpx.AsyncClient", FakeAsyncClient),
+        ):
+            result = asyncio.run(WebFetchTool().execute({"url": "https://example.test/start"}, ctx))
+
+        assert not result.is_error
+        assert "redirect ok" in result.output
 
 
 # ---------------------------------------------------------------------------

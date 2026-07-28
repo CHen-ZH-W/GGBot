@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -124,6 +125,26 @@ class TestCronManager:
         assert gw.published[0].text == "Remind me"
         assert gw.published[0].metadata.get("is_cron") is True
         assert gw.published[0].metadata.get("background_run") is True
+        assert "cron_scheduled_run_at" in gw.published[0].metadata
+
+    @pytest.mark.asyncio
+    async def test_check_and_execute_replaces_scheduled_run_token(self, cron_mgr: CronManager):
+        gw = MockGateway()
+        job = cron_mgr.add_job(
+            "c1",
+            "webui",
+            "Run scheduled at {{cron_scheduled_run_at}}",
+            3600,
+        )
+        scheduled_run = time.time() - 60
+        job.next_run = scheduled_run
+
+        executed = await cron_mgr.check_and_execute(gw)
+
+        assert executed == 1
+        expected = datetime.fromtimestamp(scheduled_run, UTC).isoformat()
+        assert gw.published[0].text == f"Run scheduled at {expected}"
+        assert gw.published[0].metadata["cron_scheduled_run_at"] == expected
 
     @pytest.mark.asyncio
     async def test_check_and_execute_not_due(self, cron_mgr: CronManager):

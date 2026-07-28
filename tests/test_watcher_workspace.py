@@ -13,6 +13,10 @@ from ggbot.cron import CronManager
 from ggbot.research.papers.store import PaperStore
 from ggbot.research.papers.ingest import ingest_paper
 from ggbot.research.memory import ResearchMemoryStore
+from ggbot.research.watcher.management_tools import (
+    WatcherMonitorCreateTool,
+    WatcherMonitorUpdateTool,
+)
 from ggbot.research.watcher.workspace import WatcherWorkspace
 from ggbot.research.watcher.sources import WatchItem
 from ggbot.research.watcher.store import WatcherStore
@@ -34,8 +38,7 @@ def _workspace(tmp_path: Path) -> tuple[WatcherWorkspace, CronManager, PaperStor
 
 
 def test_monitor_task_binds_updates_and_removes_calendar_job(tmp_path: Path):
-    watcher, cron, papers, _ = _workspace(tmp_path)
-    collection = papers.create_collection("Agents")
+    watcher, cron, _, _ = _workspace(tmp_path)
 
     task = watcher.create_monitor_task({
         "title": "Agent papers",
@@ -47,7 +50,6 @@ def test_monitor_task_binds_updates_and_removes_calendar_job(tmp_path: Path):
         "timezone": "Asia/Shanghai",
         "weekday": 2,
         "auto_ingest": True,
-        "collection_id": collection["collection_id"],
     })
 
     job = cron.get_job(task["cron_job_id"])
@@ -57,7 +59,8 @@ def test_monitor_task_binds_updates_and_removes_calendar_job(tmp_path: Path):
     assert job.timezone == "Asia/Shanghai"
     assert job.metadata["background_run"] is True
     assert job.metadata["watcher_task_id"] == task["task_id"]
-    assert task["collection"] == "Agents"
+    assert "collection" not in task
+    assert "collection_id" not in task
     assert "watcher_monitor_prepare_run" in job.text
     listed = watcher.list_monitor_tasks()[0]
     assert listed["next_run"] == job.next_run
@@ -72,24 +75,74 @@ def test_monitor_task_binds_updates_and_removes_calendar_job(tmp_path: Path):
     assert cron.get_job(task["cron_job_id"]) is None
 
 
-def test_auto_ingest_without_collection_stays_unclassified(tmp_path: Path):
+def test_auto_ingest_classifies_each_paper_against_existing_collections_at_run_time(tmp_path: Path):
     watcher, _, papers, _ = _workspace(tmp_path)
+    collection = papers.create_collection("Agents")
 
     task = watcher.create_monitor_task({
-        "title": "Unclassified ingest",
+        "title": "Per-paper classification",
         "target_urls": ["https://example.org"],
         "prompt": "Anything new",
         "auto_ingest": True,
+        # Legacy task-level selectors must no longer bind the monitor.
+        "collection_id": collection["collection_id"],
     })
 
-    assert task["collection"] == ""
-    assert task["collection_id"] == ""
+    assert "collection" not in task
+    assert "collection_id" not in task
     assert task["timezone"] == "local"
     assert task["timezone_source"] == "default"
-    assert papers.list_collections() == []
     prompt = watcher.monitor_prompt(task)
-    assert "no collection" in prompt
-    assert "remains unclassified" in prompt
+    assert "call paper_collection_list once" in prompt
+    assert "For each qualifying article independently" in prompt
+    assert "otherwise omit collection_id" in prompt
+    assert "Never create, guess" in prompt
+
+    updated = watcher.update_monitor_task(
+        task["task_id"],
+        {"collection_id": "all_papers"},
+    )
+    assert "collection" not in updated
+    assert "collection_id" not in updated
+    assert [item["collection_id"] for item in papers.list_collections()] == [
+        collection["collection_id"]
+    ]
+
+
+def test_monitor_tools_and_saved_tasks_do_not_bind_collections(tmp_path: Path):
+    watcher, cron, papers, sessions = _workspace(tmp_path)
+    properties = WatcherMonitorCreateTool(watcher).parameters["properties"]
+    update_properties = WatcherMonitorUpdateTool(watcher).parameters["properties"]
+    assert "collection" not in properties
+    assert "collection_id" not in properties
+    assert "collection" not in update_properties
+    assert "collection_id" not in update_properties
+
+    task = watcher.create_monitor_task({
+        "title": "Legacy binding migration",
+        "prompt": "Find relevant papers.",
+        "auto_ingest": True,
+    })
+    tasks_path = tmp_path / "research" / "watcher" / "monitor_tasks.json"
+    saved = json.loads(tasks_path.read_text(encoding="utf-8"))
+    saved[0]["collection"] = "Legacy"
+    saved[0]["collection_id"] = "col_legacy"
+    tasks_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    restored = WatcherWorkspace(
+        tmp_path,
+        cron_manager=cron,
+        paper_store=papers,
+        session_store=sessions.store,
+    )
+
+    migrated = restored.get_monitor_task(task["task_id"])
+    assert migrated is not None
+    assert "collection" not in migrated
+    assert "collection_id" not in migrated
+    persisted = json.loads(tasks_path.read_text(encoding="utf-8"))
+    assert "collection" not in persisted[0]
+    assert "collection_id" not in persisted[0]
 
 
 def test_daily_tasks_runs_and_report_context_share_one_workspace(tmp_path: Path):
@@ -128,6 +181,7 @@ def test_daily_tasks_runs_and_report_context_share_one_workspace(tmp_path: Path)
     report = watcher.save_report({
         "report_type": "daily",
         "title": "科研日报 — 2026-07-18",
+        "period_end": today,
         "content": "## Evidence\n\nOne monitored update and one completed reading task.",
     })
     assert report["title"] == "Daily research report"
@@ -144,6 +198,7 @@ def test_saved_report_sediments_stage_conclusion(tmp_path: Path):
     report = watcher.save_report({
         "report_type": "weekly",
         "title": "Weekly research review",
+        "period_end": "2026-07-26",
         "content": "本周确认 reranker 评估作为下周重点，并整理了两个候选 baseline。",
     })
 
@@ -208,6 +263,7 @@ def test_restart_preserves_overdue_monitor_for_immediate_catch_up(tmp_path: Path
 
 def test_paper_ingest_skips_duplicate_doi_and_arxiv_variants(tmp_path: Path):
     store = PaperStore(tmp_path)
+    store.create_collection("Agents")
 
     async def _run():
         first = await ingest_paper(
@@ -241,6 +297,7 @@ def test_paper_ingest_skips_duplicate_doi_and_arxiv_variants(tmp_path: Path):
 
 def test_legacy_watcher_ingest_also_refuses_library_duplicates(tmp_path: Path):
     papers = PaperStore(tmp_path)
+    papers.create_collection("Agents")
     watcher = WatcherStore(tmp_path, paper_store=papers)
     watcher.add_items([
         WatchItem(item_id="source:a", title="Paper A", doi="10.1000/same"),
@@ -449,6 +506,108 @@ def test_startup_restores_missed_local_report_that_was_pushed_future(tmp_path: P
     assert cron.get_job(report_job.job_id).next_run <= time.time()
 
 
+def test_startup_retries_report_when_cron_fired_but_report_missing(tmp_path: Path):
+    cron = CronManager(tmp_path)
+    report_job = cron.add_job(
+        "watcher-report-daily",
+        "webui",
+        "Report",
+        86400,
+        schedule_kind="daily",
+        schedule_time="00:10",
+        timezone="UTC",
+    )
+    missed_at = report_job.previous_scheduled_run()
+    report_job.last_run = missed_at + 60
+    report_job.next_run = time.time() + 24 * 3600
+    cron._save()
+
+    watcher_dir = tmp_path / "research" / "watcher"
+    watcher_dir.mkdir(parents=True)
+    (watcher_dir / "report_schedules.json").write_text(
+        json.dumps([
+            {
+                "schedule_id": "report_schedule_failed",
+                "report_type": "daily",
+                "cron_job_id": report_job.job_id,
+                "enabled": True,
+                "schedule_time": "00:10",
+                "timezone": "UTC",
+                "timezone_source": "user",
+                "weekday": 6,
+                "day_of_month": 1,
+                "period_end_policy": "previous_day",
+                "created_at": "2026-07-01T00:00:00+00:00",
+                "updated_at": "2026-07-01T00:00:00+00:00",
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    WatcherWorkspace(tmp_path, cron_manager=cron)
+
+    assert cron.get_job(report_job.job_id).next_run == missed_at
+    assert cron.get_job(report_job.job_id).is_due()
+
+
+def test_startup_does_not_retry_report_when_period_was_saved(tmp_path: Path):
+    cron = CronManager(tmp_path)
+    report_job = cron.add_job(
+        "watcher-report-daily",
+        "webui",
+        "Report",
+        86400,
+        schedule_kind="daily",
+        schedule_time="00:10",
+        timezone="UTC",
+    )
+    missed_at = report_job.previous_scheduled_run()
+    period_end = (
+        datetime.fromtimestamp(missed_at, UTC).date() - timedelta(days=1)
+    ).isoformat()
+    report_job.last_run = missed_at + 60
+    report_job.next_run = time.time() + 24 * 3600
+    cron._save()
+
+    watcher_dir = tmp_path / "research" / "watcher"
+    watcher_dir.mkdir(parents=True)
+    (watcher_dir / "report_schedules.json").write_text(
+        json.dumps([
+            {
+                "schedule_id": "report_schedule_saved",
+                "report_type": "daily",
+                "cron_job_id": report_job.job_id,
+                "enabled": True,
+                "schedule_time": "00:10",
+                "timezone": "UTC",
+                "timezone_source": "user",
+                "weekday": 6,
+                "day_of_month": 1,
+                "period_end_policy": "previous_day",
+                "created_at": "2026-07-01T00:00:00+00:00",
+                "updated_at": "2026-07-01T00:00:00+00:00",
+            }
+        ]),
+        encoding="utf-8",
+    )
+    (watcher_dir / "reports.jsonl").write_text(
+        json.dumps({
+            "report_id": "report_saved",
+            "report_type": "daily",
+            "title": "Daily research report",
+            "period_start": period_end,
+            "period_end": period_end,
+            "content": "# 科研日报\n\n已保存。",
+            "created_at": datetime.now(UTC).isoformat(),
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    WatcherWorkspace(tmp_path, cron_manager=cron)
+
+    assert cron.get_job(report_job.job_id).next_run > time.time()
+
+
 def test_report_context_defaults_to_last_complete_period(tmp_path: Path):
     watcher, _, _, _ = _workspace(tmp_path)
 
@@ -457,6 +616,39 @@ def test_report_context_defaults_to_last_complete_period(tmp_path: Path):
 
     assert datetime.fromisoformat(context["period_end"]).date().toordinal() == yesterday
     assert context["period_start"] == context["period_end"]
+
+
+def test_report_prepare_run_uses_scheduled_timezone_and_save_requires_period(tmp_path: Path):
+    watcher, _, _, _ = _workspace(tmp_path)
+    watcher.configure_report_schedule({
+        "report_type": "daily",
+        "schedule_time": "00:10",
+        "timezone": "Asia/Shanghai",
+    })
+
+    context = watcher.prepare_report_run(
+        "daily",
+        scheduled_run_at="2026-07-26T16:10:00+00:00",
+    )
+
+    assert context["timezone"] == "Asia/Shanghai"
+    assert context["period_start"] == "2026-07-26"
+    assert context["period_end"] == "2026-07-26"
+    report = watcher.save_report({
+        "report_type": "daily",
+        "period_end": context["period_end"],
+        "content": "# 科研日报 — 2026-07-26\n\n本周期暂无可总结记录。",
+    })
+    assert report["period_end"] == "2026-07-26"
+    try:
+        watcher.save_report({
+            "report_type": "daily",
+            "content": "# 科研日报\n\n缺少日期。",
+        })
+    except ValueError as exc:
+        assert "period_end is required" in str(exc)
+    else:
+        raise AssertionError("save_report should require period_end")
 
 
 def test_report_prompt_uses_distinct_research_review_templates(tmp_path: Path):
@@ -471,8 +663,9 @@ def test_report_prompt_uses_distinct_research_review_templates(tmp_path: Path):
 
     assert "日报要短，偏执行" in daily
     assert "明日建议最多 3 条" in daily
-    assert "调用 watcher_report_context 时必须传入 period_end" in daily
-    assert "watcher_report_context 返回的 period_start 和 period_end" in daily
+    assert "watcher_report_prepare_run" in daily
+    assert "scheduled_run_at='{{cron_scheduled_run_at}}'" in daily
+    assert "watcher_report_prepare_run 返回的 period_start 和 period_end" in daily
     assert "周报要中等篇幅，偏复盘" in weekly
     assert "重要发现与阅读队列" in weekly
     assert "月报可以更完整，偏战略" in monthly
@@ -482,4 +675,4 @@ def test_report_prompt_uses_distinct_research_review_templates(tmp_path: Path):
     assert "不要建议“配置自动日报/周报/月报”" in daily
     assert "有序列表必须使用递增编号" in daily
     assert "不要把默认 watcher_fetch 数据源描述为用户配置的监控器" in weekly
-    assert "调用 watcher_report_context 时必须传入 period_end" in monthly
+    assert "watcher_report_prepare_run" in monthly

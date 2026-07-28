@@ -46,12 +46,22 @@ class AgentConfig(BaseModel):
     system_prompt: str = Field(
         default=(
             "You are ggbot, a local research-oriented personal AI assistant. "
-            "Help with papers, notes, retrieval, monitoring, and careful analysis."
+            "Help with papers, notes, retrieval, monitoring, and careful analysis. "
+            "回答用中文。不要展示内部思考过程，只输出结论、依据和必要说明。"
         ),
         alias="systemPrompt",
     )
     max_iterations: int = Field(default=10, alias="maxIterations")
     temperature: float = 0.7
+    title_model: str | None = Field(default=None, alias="titleModel")
+    title_max_tokens: int | None = Field(default=None, alias="titleMaxTokens")
+    title_initial_delay_seconds: float = Field(default=0.0, alias="titleInitialDelaySeconds")
+    title_timeout_seconds: float | None = Field(default=None, alias="titleTimeoutSeconds")
+    title_retry_timeout_seconds: float | None = Field(
+        default=None,
+        alias="titleRetryTimeoutSeconds",
+    )
+    title_empty_retry_seconds: float = Field(default=300.0, alias="titleEmptyRetrySeconds")
 
 
 class ProviderConfig(BaseModel):
@@ -117,6 +127,10 @@ class ChannelConfig(BaseModel):
     enabled: list[str] = Field(default_factory=lambda: ["webui"])
     cli_color: bool = Field(default=True, alias="cliColor")
     websocket_port: int = Field(default=8765, alias="websocketPort")
+    websocket_send_timeout_seconds: float = Field(
+        default=1.0,
+        alias="websocketSendTimeoutSeconds",
+    )
     http_port: int = Field(default=8080, alias="httpPort")
     allowed_channels: list[str] = Field(
         default_factory=lambda: ["webui", "api"],
@@ -176,6 +190,9 @@ class ResearchConfig(BaseModel):
     metadata_preview_chars: int = Field(default=4000, alias="metadataPreviewChars")
     pdf_parse_model_enabled: bool = Field(default=False, alias="pdfParseModelEnabled")
     pdf_parse_max_chars: int = Field(default=60000, alias="pdfParseMaxChars")
+    paper_batch_prepare_concurrency: int = Field(default=4, alias="paperBatchPrepareConcurrency")
+    paper_batch_metadata_concurrency: int = Field(default=1, alias="paperBatchMetadataConcurrency")
+    paper_batch_index_concurrency: int = Field(default=1, alias="paperBatchIndexConcurrency")
 
 
 class GatewayConfig(BaseModel):

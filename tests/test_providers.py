@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 import respx
@@ -57,6 +59,46 @@ class TestOpenAIProvider:
         assert result.usage["total_tokens"] == 15
         assert result.tool_calls == []
         assert route.called
+        await provider.close()
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_streaming_chat_collects_visible_content_and_usage(self):
+        body = "\n\n".join(
+            [
+                'data: {"choices":[{"delta":{"content":"修复"},"finish_reason":null}]}',
+                'data: {"choices":[{"delta":{"content":"标题流"},"finish_reason":"stop"}]}',
+                'data: {"choices":[],"usage":{"completion_tokens":4,"total_tokens":20}}',
+                "data: [DONE]",
+                "",
+            ]
+        )
+        route = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=Response(
+                200,
+                text=body,
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        provider = OpenAIProvider(api_key="sk-test")
+        deltas: list[str] = []
+
+        async def on_delta(text: str) -> None:
+            deltas.append(text)
+
+        result = await provider.chat(
+            [AgentMessage(role=MessageRole.USER, content="生成标题")],
+            max_tokens=80,
+            on_delta=on_delta,
+        )
+
+        assert result.content == "修复标题流"
+        assert result.finish_reason == "stop"
+        assert result.usage == {"completion_tokens": 4, "total_tokens": 20}
+        assert deltas == ["修复", "标题流"]
+        payload = json.loads(route.calls[0].request.content)
+        assert payload["stream"] is True
+        assert payload["max_tokens"] == 80
         await provider.close()
 
     @respx.mock
@@ -247,6 +289,31 @@ class TestFallbackProvider:
         fb = FallbackProvider([OK()])
         result = await fb.chat([AgentMessage(role=MessageRole.USER, content="hi")])
         assert result.content == "yes"
+
+    @pytest.mark.asyncio
+    async def test_forwards_stream_callback(self):
+        seen: list[str] = []
+
+        class Streaming(LLMProvider):
+            @property
+            def name(self):
+                return "streaming"
+
+            async def chat(self, messages, **kwargs):
+                await kwargs["on_delta"]("title")
+                return LLMResponse(content="title")
+
+        async def on_delta(text: str) -> None:
+            seen.append(text)
+
+        fb = FallbackProvider([Streaming()])
+        result = await fb.chat(
+            [AgentMessage(role=MessageRole.USER, content="hi")],
+            on_delta=on_delta,
+        )
+
+        assert result.content == "title"
+        assert seen == ["title"]
 
     def test_empty_providers_rejected(self):
         with pytest.raises(ValueError):

@@ -40,6 +40,7 @@ class FallbackProvider(LLMProvider):
         model: str | None = None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        on_delta=None,
     ) -> LLMResponse:
         last_error: BaseException | None = None
         for provider in self.providers:
@@ -50,6 +51,7 @@ class FallbackProvider(LLMProvider):
                     model=model,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    on_delta=on_delta,
                 )
             except Exception as exc:
                 logger.warning(

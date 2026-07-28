@@ -226,6 +226,49 @@ def test_paper_collections_can_be_created_and_listed(tmp_path: Path):
     assert listed.json()["collections"] == [created.json()]
 
 
+def test_paper_ingest_rejects_implicit_collection_creation(tmp_path: Path):
+    app, gateway = _app(tmp_path)
+
+    async def _run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            existing = await client.post(
+                "/api/research/papers/collections",
+                json={"name": "Agents"},
+            )
+            rejected = await client.post(
+                "/api/research/papers/ingest",
+                json={
+                    "title": "Invented collection",
+                    "collection": "Created as an ingest side effect",
+                },
+            )
+            classified = await client.post(
+                "/api/research/papers/ingest",
+                json={
+                    "title": "Existing collection",
+                    "collection_id": existing.json()["collection_id"],
+                },
+            )
+            unclassified = await client.post(
+                "/api/research/papers/ingest",
+                json={"title": "No clear collection"},
+            )
+            return existing, rejected, classified, unclassified
+
+    existing, rejected, classified, unclassified = asyncio.run(_run())
+
+    assert rejected.status_code == 400
+    assert "choose an existing collection_id or leave it empty" in rejected.json()["detail"]
+    assert classified.status_code == 200
+    assert classified.json()["collection_id"] == existing.json()["collection_id"]
+    assert unclassified.status_code == 200
+    assert unclassified.json()["collection_id"] == ""
+    assert [item["path"] for item in gateway._paper_store.list_collections()] == ["Agents"]
+
+
 def test_legacy_collection_markers_migrate_to_directory_nodes(tmp_path: Path):
     papers_dir = tmp_path / "research" / "papers"
     papers_dir.mkdir(parents=True)
@@ -377,6 +420,7 @@ def test_paper_collection_delete_keeps_papers(tmp_path: Path):
 
 def test_paper_file_import_accepts_markdown_only_path(tmp_path: Path):
     app, gateway = _app(tmp_path)
+    gateway._paper_store.create_collection("agents")
 
     async def _run():
         async with httpx.AsyncClient(
@@ -465,6 +509,7 @@ def test_paper_file_import_can_queue_background_rag_indexing(tmp_path: Path):
 
 def test_paper_batch_file_import_queues_multiple_files_with_compact_status(tmp_path: Path):
     app, gateway = _app(tmp_path)
+    gateway._paper_store.create_collection("batch")
 
     async def _run():
         async with httpx.AsyncClient(
@@ -504,6 +549,7 @@ def test_paper_batch_file_import_queues_multiple_files_with_compact_status(tmp_p
 
 def test_paper_file_import_uses_source_url_for_auto_evidence_metadata(tmp_path: Path):
     app, gateway = _app(tmp_path)
+    gateway._paper_store.create_collection("reports")
 
     async def _run():
         async with httpx.AsyncClient(
@@ -540,6 +586,7 @@ def test_paper_file_import_uses_source_url_for_auto_evidence_metadata(tmp_path: 
 
 def test_paper_file_import_derives_year_from_upload_filename(tmp_path: Path):
     app, gateway = _app(tmp_path)
+    gateway._paper_store.create_collection("vision")
 
     async def _run():
         async with httpx.AsyncClient(
@@ -572,6 +619,7 @@ def test_paper_file_import_derives_year_from_upload_filename(tmp_path: Path):
 
 def test_paper_file_import_uses_metadata_model_for_generated_fields(tmp_path: Path):
     app, gateway = _app(tmp_path)
+    gateway._paper_store.create_collection("modeled")
     provider = StaticChatProvider(
         '{"title":"Model Parsed Import",'
         '"authors":["Dana Scully"],'
@@ -619,6 +667,8 @@ def test_paper_file_import_uses_metadata_model_for_generated_fields(tmp_path: Pa
 
 def test_paper_metadata_can_move_collection_and_replace_tags(tmp_path: Path):
     app, gateway = _app(tmp_path)
+    gateway._paper_store.create_collection("inbox")
+    gateway._paper_store.create_collection("reviewed")
 
     async def _run():
         async with httpx.AsyncClient(
@@ -656,8 +706,101 @@ def test_paper_metadata_can_move_collection_and_replace_tags(tmp_path: Path):
     assert paper.tags == ["rag", "agents"]
 
 
+def test_paper_metadata_can_update_and_delete_year_and_authors(tmp_path: Path):
+    app, gateway = _app(tmp_path)
+
+    markdown = (
+        "---\n"
+        "authors: Original Author\n"
+        "year: 2024\n"
+        "---\n"
+        "# Editable Metadata\n\n"
+        "Research content."
+    ).encode()
+
+    async def _run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            imported = await client.post(
+                "/api/research/papers/import",
+                files={"file": ("editable.md", markdown, "text/markdown")},
+            )
+            paper_id = imported.json()["paper_id"]
+            updated = await client.patch(
+                f"/api/research/papers/{paper_id}",
+                json={
+                    "year": 2026,
+                    "authors": ["Ada Lovelace", "Ada Lovelace", "Grace Hopper"],
+                },
+            )
+            updated_doc = gateway._rag_client.store.get_document_summary(paper_id)
+            updated_rag = dict(updated_doc.metadata) if updated_doc is not None else None
+            deleted = await client.patch(
+                f"/api/research/papers/{paper_id}",
+                json={"year": None, "authors": []},
+            )
+            deleted_doc = gateway._rag_client.store.get_document_summary(paper_id)
+            deleted_rag = dict(deleted_doc.metadata) if deleted_doc is not None else None
+            return updated, updated_rag, deleted, deleted_rag
+
+    updated, updated_rag, deleted, deleted_rag = asyncio.run(_run())
+
+    assert updated.status_code == 200
+    assert updated.json()["year"] == 2026
+    assert updated.json()["authors"] == ["Ada Lovelace", "Grace Hopper"]
+    assert updated.json()["extra"]["year_source"] == "manual"
+    assert "year_status" not in updated.json()["extra"]
+    assert updated_rag is not None
+    assert updated_rag["year"] == 2026
+    assert updated_rag["authors"] == ["Ada Lovelace", "Grace Hopper"]
+
+    assert deleted.status_code == 200
+    assert deleted.json()["year"] is None
+    assert deleted.json()["authors"] == []
+    assert deleted.json()["extra"]["year_status"] == "needs_review"
+    assert "year_source" not in deleted.json()["extra"]
+    assert deleted_rag is not None
+    assert "year" not in deleted_rag
+    assert deleted_rag["authors"] == []
+    assert deleted_rag["year_status"] == "needs_review"
+
+
+def test_paper_metadata_rejects_invalid_year_and_authors(tmp_path: Path):
+    app, _ = _app(tmp_path)
+
+    async def _run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            created = await client.post(
+                "/api/research/papers/ingest",
+                json={"title": "Validation"},
+            )
+            paper_id = created.json()["paper_id"]
+            invalid_year = await client.patch(
+                f"/api/research/papers/{paper_id}",
+                json={"year": "2026"},
+            )
+            invalid_authors = await client.patch(
+                f"/api/research/papers/{paper_id}",
+                json={"authors": "Ada Lovelace"},
+            )
+            return invalid_year, invalid_authors
+
+    invalid_year, invalid_authors = asyncio.run(_run())
+
+    assert invalid_year.status_code == 400
+    assert invalid_year.json()["detail"] == "year must be a four-digit integer or null"
+    assert invalid_authors.status_code == 400
+    assert invalid_authors.json()["detail"] == "authors must be a list"
+
+
 def test_paper_file_import_extracts_markdown_metadata_and_delete(tmp_path: Path):
     app, gateway = _app(tmp_path)
+    gateway._paper_store.create_collection("parsed")
 
     markdown = (
         "---\n"
@@ -707,6 +850,7 @@ def test_paper_file_import_extracts_markdown_metadata_and_delete(tmp_path: Path)
 
 def test_rag_status_debug_search_reindex_and_evaluate(tmp_path: Path):
     app, gateway = _app(tmp_path)
+    gateway._paper_store.create_collection("rag")
 
     async def _run():
         async with httpx.AsyncClient(
@@ -816,7 +960,7 @@ def test_watcher_items_and_actions(tmp_path: Path):
                 ),
                 await client.post(
                     "/api/research/watcher/items/arxiv:1234.5678/ingest",
-                    json={"collection": "daily"},
+                    json={},
                 ),
             )
 
@@ -828,6 +972,7 @@ def test_watcher_items_and_actions(tmp_path: Path):
     assert accepted.json()["status"] == "accepted"
     assert accepted_only.json()["count"] == 1
     assert ingested.status_code == 200
+    assert ingested.json()["collection_id"] == ""
     assert gateway._paper_store.count() == 1
 
 
@@ -911,6 +1056,7 @@ def test_watcher_report_delete(tmp_path: Path):
     report = gateway._watcher_workspace.save_report({
         "report_type": "daily",
         "title": "Daily review",
+        "period_end": gateway._watcher_workspace.today(),
         "content": "## 摘要\n\n测试报告。",
     })
 
@@ -930,6 +1076,29 @@ def test_watcher_report_delete(tmp_path: Path):
     assert deleted.json()["deleted"] is True
     assert missing.status_code == 404
     assert dashboard.json()["reports"] == []
+
+
+def test_watcher_manual_report_generate_uses_concrete_scheduled_time(tmp_path: Path):
+    app, gateway = _app(tmp_path)
+
+    async def _run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            return await client.post(
+                "/api/research/watcher/reports/generate",
+                json={"report_type": "daily"},
+            )
+
+    resp = asyncio.run(_run())
+
+    assert resp.status_code == 200
+    assert resp.json()["queued"] is True
+    assert len(gateway.published) == 1
+    assert "watcher_report_prepare_run" in gateway.published[0].text
+    assert "{{cron_scheduled_run_at}}" not in gateway.published[0].text
+    assert gateway.published[0].metadata["watcher_report_type"] == "daily"
 
 
 def test_deepresearch_workflow_api_queues_background_run(tmp_path: Path):

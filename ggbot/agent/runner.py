@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 from ggbot.bus.events import (
@@ -51,6 +51,10 @@ class AgentRunResult:
     usage: dict[str, int]
     stop_reason: StopReason
     error: str | None = None
+    # Messages produced by this run only.  Keep this separate from ``messages``
+    # because context governance may trim older input messages, making
+    # position-based slicing unsafe for persistence.
+    new_messages: list[AgentMessage] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +71,7 @@ class AgentHooks:
     after_iteration: Callable[[int, ChatResponse], Awaitable[None]] | None = None
     on_stream: Callable[[str], Awaitable[None]] | None = None
     on_reasoning: Callable[[str], Awaitable[None]] | None = None
+    on_checkpoint: Callable[[list[AgentMessage]], Awaitable[None]] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -100,9 +105,14 @@ class AgentRunner:
     async def run(self, spec: RunSpec) -> AgentRunResult:
         """Run the agent loop until completion or exhaustion."""
         messages = list(spec.messages)  # shallow copy
+        new_messages: list[AgentMessage] = []
         tools_used: list[str] = []
         total_usage: dict[str, int] = {}
         hooks = spec.hooks or AgentHooks()
+
+        async def checkpoint() -> None:
+            if hooks.on_checkpoint:
+                await hooks.on_checkpoint(list(new_messages))
 
         for iteration in range(spec.max_iterations):
             # --- 1. context governance ---
@@ -131,6 +141,7 @@ class AgentRunner:
                     usage=total_usage,
                     stop_reason=StopReason.ERROR,
                     error=str(exc),
+                    new_messages=list(new_messages),
                 )
 
             if hooks.after_iteration:
@@ -148,18 +159,21 @@ class AgentRunner:
             # --- 5. append assistant message ---
             assistant_msg = self._to_assistant_message(response)
             messages.append(assistant_msg)
+            new_messages.append(assistant_msg)
+            await checkpoint()
 
             # --- 6. handle empty response ---
             if not response.content and not response.tool_calls:
                 # Model returned nothing useful — inject a nudge
                 logger.warning("Empty response at iteration %d", iteration)
-                messages.append(
-                    AgentMessage(
-                        role=MessageRole.USER,
-                        content="(System note: your previous response was empty. "
-                                "Please continue or ask for clarification.)",
-                    )
+                nudge = AgentMessage(
+                    role=MessageRole.USER,
+                    content="(System note: your previous response was empty. "
+                            "Please continue or ask for clarification.)",
                 )
+                messages.append(nudge)
+                new_messages.append(nudge)
+                await checkpoint()
                 continue
 
             # --- 7. handle length truncation ---
@@ -171,6 +185,7 @@ class AgentRunner:
                     usage=total_usage,
                     stop_reason=StopReason.LENGTH_TRUNCATED,
                     error="Response was truncated by the model.",
+                    new_messages=list(new_messages),
                 )
 
             # --- 8. execute tools if requested ---
@@ -187,14 +202,15 @@ class AgentRunner:
 
                 # Append tool results as messages
                 for result in results:
-                    messages.append(
-                        AgentMessage(
-                            role=MessageRole.TOOL,
-                            content=result.output,
-                            tool_call_id=result.tool_call_id,
-                            name=result.name,
-                        )
+                    tool_message = AgentMessage(
+                        role=MessageRole.TOOL,
+                        content=result.output,
+                        tool_call_id=result.tool_call_id,
+                        name=result.name,
                     )
+                    messages.append(tool_message)
+                    new_messages.append(tool_message)
+                await checkpoint()
                 continue  # next iteration
 
             # --- 9. no tools → we're done ---
@@ -204,6 +220,7 @@ class AgentRunner:
                 tools_used=list(dict.fromkeys(tools_used)),  # dedupe preserving order
                 usage=total_usage,
                 stop_reason=StopReason.COMPLETED,
+                new_messages=list(new_messages),
             )
 
         # Max iterations exhausted
@@ -214,6 +231,7 @@ class AgentRunner:
             usage=total_usage,
             stop_reason=StopReason.MAX_ITERATIONS,
             error="Maximum iterations reached without completion.",
+            new_messages=list(new_messages),
         )
 
     # ------------------------------------------------------------------

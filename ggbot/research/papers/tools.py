@@ -13,6 +13,8 @@ Exposes paper and RAG tools:
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,57 @@ from ggbot.research.papers.batch import PaperBatchIngestService
 from ggbot.research.papers.ingest import ingest_paper
 from ggbot.research.papers.store import PaperStore
 from ggbot.tools.base import Tool, ToolContext
+
+
+# ---------------------------------------------------------------------------
+# paper_collection_list
+# ---------------------------------------------------------------------------
+
+
+class PaperCollectionListTool(Tool):
+    """List the existing paper collections available for classification."""
+
+    def __init__(self, store: PaperStore) -> None:
+        self._store = store
+
+    @property
+    def name(self) -> str:
+        return "paper_collection_list"
+
+    @property
+    def description(self) -> str:
+        return (
+            "List existing paper collections and their stable collection_id values. "
+            "Call this immediately before paper ingestion when classification is needed. "
+            "Choose an existing collection_id only for a clear semantic match; otherwise "
+            "leave the paper unclassified. This tool never creates collections."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {}}
+
+    @property
+    def read_only(self) -> bool:
+        return True
+
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        collections = self._store.list_collections()
+        return ToolResult(
+            tool_call_id="",
+            name=self.name,
+            output=json.dumps(
+                {
+                    "collections": collections,
+                    "count": len(collections),
+                    "classification_rule": (
+                        "Use an existing collection_id only for a clear match; "
+                        "otherwise omit collection_id."
+                    ),
+                },
+                ensure_ascii=False,
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -419,7 +472,10 @@ class PaperIngestTool(Tool):
             "pdf_path is treated as a conversation-created webpage capture and "
             "is removed after successful indexing; the managed library copy is kept. "
             "Provide at minimum a title; optionally provide authors, venue, "
-            "year, tags, and a local PDF/text path."
+            "year, tags, and a local PDF/text path. Before classifying, call "
+            "paper_collection_list and use an existing collection_id only for a "
+            "clear match; omit it to keep the paper unclassified. Ingestion never "
+            "creates collections."
         )
 
     @property
@@ -451,16 +507,19 @@ class PaperIngestTool(Tool):
                 },
                 "source_url": {
                     "type": "string",
-                    "description": "HTTP(S) URL of a PDF or Markdown paper to download and ingest.",
+                    "description": "HTTP(S) URL of a PDF, Markdown file, or HTML article page to download and ingest.",
                 },
                 "image_paths": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional local image paths to caption and stitch into the RAG chunks.",
                 },
-                "collection": {
+                "collection_id": {
                     "type": "string",
-                    "description": "Optional collection name. Omit for unclassified papers.",
+                    "description": (
+                        "Stable ID of an existing collection returned by paper_collection_list. "
+                        "Omit when no existing collection clearly matches."
+                    ),
                 },
                 "tags": {
                     "type": "array",
@@ -541,6 +600,7 @@ class PaperIngestTool(Tool):
                 source_path=arguments.get("pdf_path") or arguments.get("source_path"),
                 source_url=str(arguments.get("source_url", "")),
                 collection=str(arguments.get("collection", "")),
+                collection_id=str(arguments.get("collection_id", "")),
                 tags=arguments.get("tags"),
                 source_type=str(arguments.get("source_type", "")),
                 evidence_type=str(arguments.get("evidence_type", "")),
@@ -580,12 +640,15 @@ class PaperIngestTool(Tool):
             )
         if result.duplicate:
             cleanup_line = "\nTemporary conversation source deleted." if source_deleted else ""
+            reason = str(rag.get("duplicate_reason", "")).strip()
+            reason_line = f" Matched by: {reason}." if reason else ""
             return ToolResult(
                 tool_call_id="",
                 name=self.name,
                 output=(
                     f"Duplicate skipped: **{result.paper.title}** already exists "
-                    f"(ID: {result.paper.paper_id}). No new library or RAG entry was created."
+                    f"(ID: {result.paper.paper_id}).{reason_line} "
+                    "No new library or RAG entry was created."
                     f"{cleanup_line}"
                 ),
             )
@@ -634,10 +697,17 @@ class PaperBatchIngestTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Queue multiple local PDF/Markdown files or paper URLs for import. "
+            "Queue multiple local PDF/Markdown files, HTML article URLs, or paper file URLs for import. "
             "Use this instead of repeated paper_ingest calls when importing several "
             "papers; it returns only a compact batch summary and keeps per-paper "
-            "details in the batch status store."
+            "details in the batch status store. The import continues in the background "
+            "and posts a completion summary back to the originating conversation; tell "
+            "the user this immediately instead of repeatedly polling in the same turn. "
+            "Call paper_collection_list first and "
+            "classify each source independently with an existing collection_id only "
+            "when there is a clear match; otherwise omit it. Tags are extracted "
+            "independently from each paper's own content during metadata enrichment; "
+            "do not assign one shared tag list to the batch."
         )
 
     @property
@@ -652,7 +722,10 @@ class PaperBatchIngestTool(Tool):
                         "properties": {
                             "pdf_path": {"type": "string", "description": "Local PDF/Markdown path."},
                             "source_path": {"type": "string", "description": "Alias for pdf_path."},
-                            "source_url": {"type": "string", "description": "HTTP(S) paper URL."},
+                            "source_url": {
+                                "type": "string",
+                                "description": "HTTP(S) PDF, Markdown, or HTML article URL.",
+                            },
                             "title": {"type": "string", "description": "Optional title for this source."},
                             "authors": {
                                 "type": "array",
@@ -662,15 +735,13 @@ class PaperBatchIngestTool(Tool):
                             "doi": {"type": "string", "description": "Optional DOI."},
                             "arxiv_id": {"type": "string", "description": "Optional arXiv ID."},
                             "source_filename": {"type": "string", "description": "Original filename."},
+                            "collection_id": {
+                                "type": "string",
+                                "description": "Existing collection ID for this item.",
+                            },
                         },
                     },
                     "description": "Paper sources to import. Do not include full paper text here.",
-                },
-                "collection": {"type": "string", "description": "Collection applied to every item."},
-                "tags": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Tags applied to every item.",
                 },
                 "metadata_model": {
                     "type": "boolean",
@@ -704,6 +775,28 @@ class PaperBatchIngestTool(Tool):
                 output="At least one paper source is required.",
                 is_error=True,
             )
+        if arguments.get("collection_id") or arguments.get("collection"):
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    "Batch-level collection binding is not supported. Call "
+                    "paper_collection_list and set collection_id independently on each source "
+                    "only when that paper clearly matches an existing collection."
+                ),
+                is_error=True,
+            )
+        if arguments.get("tags"):
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    "Batch-level tags are not supported because each paper must be "
+                    "classified from its own content. Omit tags and let the per-paper "
+                    "metadata pass derive them independently."
+                ),
+                is_error=True,
+            )
         items = []
         for index, source in enumerate(raw_sources, 1):
             if not isinstance(source, dict):
@@ -720,10 +813,24 @@ class PaperBatchIngestTool(Tool):
                     output=f"Source {index} needs pdf_path, source_path, or source_url.",
                     is_error=True,
                 )
-            items.append(dict(source))
+            item = dict(source)
+            try:
+                target = self._store.resolve_collection(
+                    collection_id=str(item.get("collection_id", "")),
+                    collection=str(item.get("collection", "")),
+                )
+            except ValueError as exc:
+                return ToolResult(
+                    tool_call_id="",
+                    name=self.name,
+                    output=f"Source {index}: {exc}",
+                    is_error=True,
+                )
+            if target is not None:
+                item["collection_id"] = target.collection_id
+                item["collection"] = self._store.collection_path(target.collection_id)
+            items.append(item)
         options = {
-            "collection": str(arguments.get("collection", "")),
-            "tags": arguments.get("tags", []),
             "metadata_model": arguments.get("metadata_model", True),
             "metadata_preview_chars": arguments.get("metadata_preview_chars", 2500),
             "pdf_text_correction": arguments.get("pdf_text_correction", False),
@@ -731,7 +838,16 @@ class PaperBatchIngestTool(Tool):
         }
         try:
             service = self._service(ctx)
-            job = service.create_batch(items, options=options, start=True)
+            job = service.create_batch(
+                items,
+                options=options,
+                origin={
+                    "session_key": ctx.session_key,
+                    "channel": ctx.channel,
+                },
+                start=True,
+            )
+            await asyncio.sleep(0)
         except ValueError as exc:
             return ToolResult(tool_call_id="", name=self.name, output=str(exc), is_error=True)
         summary = job.get("summary", {})
@@ -741,7 +857,9 @@ class PaperBatchIngestTool(Tool):
             output=(
                 f"Paper batch queued: {summary.get('total', len(items))} item(s). "
                 f"Batch ID: {job.get('batch_id')}. "
-                "Use paper_batch_status with this ID for progress."
+                "Import is continuing in the background. The user can keep using "
+                "this conversation, and a completion summary will be posted here "
+                "automatically. Use paper_batch_status with this ID for on-demand progress."
             ),
         )
 
@@ -780,7 +898,11 @@ class PaperBatchStatusTool(Tool):
 
     @property
     def description(self) -> str:
-        return "Check a compact status summary for a queued paper batch import."
+        return (
+            "Check a compact status summary for a queued paper batch import. "
+            "If items failed, the result includes their source and error so they can be "
+            "retried with paper_ingest or an alternate source URL instead of being abandoned."
+        )
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -810,6 +932,52 @@ class PaperBatchStatusTool(Tool):
                 is_error=True,
             )
         summary = job.get("summary", {})
+        failures = [
+            item
+            for item in job.get("items", [])
+            if item.get("status") == "failed"
+        ]
+        duplicates = [
+            item
+            for item in job.get("items", [])
+            if item.get("status") == "duplicate"
+        ]
+        failure_lines = []
+        for item in failures[:5]:
+            source = (
+                item.get("source_filename")
+                or item.get("source_url")
+                or item.get("source_path")
+                or item.get("item_id")
+                or "unknown source"
+            )
+            failure_lines.append(
+                f"- {source}: {str(item.get('error') or 'unknown error')[:240]}"
+            )
+        failure_detail = (
+            "\nFailed items (retry these with paper_ingest or an alternate URL):\n"
+            + "\n".join(failure_lines)
+            if failure_lines
+            else ""
+        )
+        duplicate_lines = []
+        for item in duplicates[:5]:
+            source = (
+                item.get("source_filename")
+                or item.get("source_url")
+                or item.get("source_path")
+                or item.get("item_id")
+                or "unknown source"
+            )
+            reason = str(item.get("duplicate_reason") or "unknown").strip()
+            duplicate_lines.append(
+                f"- {source}: matched existing '{item.get('title') or item.get('paper_id')}' by {reason}"
+            )
+        duplicate_detail = (
+            "\nDuplicate items:\n" + "\n".join(duplicate_lines)
+            if duplicate_lines
+            else ""
+        )
         return ToolResult(
             tool_call_id="",
             name=self.name,
@@ -817,11 +985,17 @@ class PaperBatchStatusTool(Tool):
                 f"Paper batch {batch_id}: {job.get('status')} | "
                 f"total={summary.get('total', 0)}, "
                 f"queued={summary.get('queued', 0)}, "
+                f"preparing={summary.get('preparing', 0)}, "
+                f"retrying={summary.get('retrying', 0)}, "
+                f"metadata={summary.get('metadata', 0)}, "
+                f"text_correction={summary.get('text_correction', 0)}, "
                 f"running={summary.get('running', 0)}, "
                 f"indexing={summary.get('indexing', 0)}, "
                 f"imported={summary.get('imported', 0)}, "
                 f"duplicates={summary.get('duplicates', 0)}, "
                 f"failed={summary.get('failed', 0)}."
+                f"{duplicate_detail}"
+                f"{failure_detail}"
             ),
         )
 
@@ -1117,6 +1291,7 @@ def create_paper_tools(
 ) -> list[Tool]:
     """Create all paper tools bound to the given store and RAG client."""
     return [
+        PaperCollectionListTool(store),
         PaperSearchTool(store, rag_client),
         PaperListTool(store),
         PaperReadTool(store),

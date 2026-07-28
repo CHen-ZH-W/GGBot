@@ -20,6 +20,7 @@ from ggbot.config import (
     save_config,
     write_default_config,
 )
+from ggbot.cli import _resolve_title_model
 from ggbot.research.rag.embeddings import (
     LocalHashEmbeddingProvider,
     OpenAICompatibleEmbeddingProvider,
@@ -38,11 +39,16 @@ class TestDefaultConfig:
         assert cfg.agents.name == "default"
         assert cfg.agents.max_iterations == 10
         assert cfg.agents.temperature == 0.7
+        assert cfg.agents.title_initial_delay_seconds == 0.0
+        assert cfg.agents.title_max_tokens is None
+        assert cfg.agents.title_timeout_seconds is None
+        assert cfg.agents.title_retry_timeout_seconds is None
         assert len(cfg.providers) == 1
         assert cfg.providers[0].name == "openai"
         assert cfg.providers[0].model == "gpt-4o-mini"
         assert cfg.tools.enabled == ["file", "shell"]
         assert cfg.channels.enabled == ["webui"]
+        assert cfg.channels.websocket_send_timeout_seconds == 1.0
         assert cfg.api.host == "127.0.0.1"
         assert cfg.gateway.ssrf_protection is True
         assert cfg.research.timezone == "local"
@@ -60,6 +66,9 @@ class TestDefaultConfig:
         assert cfg.research.multimodal_enabled is False
         assert cfg.research.pdf_parse_model_enabled is False
         assert cfg.research.pdf_parse_max_chars == 60000
+        assert cfg.research.paper_batch_prepare_concurrency == 4
+        assert cfg.research.paper_batch_metadata_concurrency == 1
+        assert cfg.research.paper_batch_index_concurrency == 1
 
     def test_bge_m3_embedding_provider_config(self):
         cfg = generate_default_config()
@@ -129,6 +138,15 @@ class TestDefaultConfig:
         cfg = generate_default_config()
         da = cfg.default_agent
         assert da.name == "default"
+
+    def test_reasoning_main_model_uses_fast_deepseek_title_model(self):
+        cfg = generate_default_config()
+        cfg.providers[0].model = "deepseek-reasoner"
+
+        assert _resolve_title_model(cfg) == "deepseek-chat"
+
+        cfg.agents.title_model = "my-fast-title-model"
+        assert _resolve_title_model(cfg) == "my-fast-title-model"
 
 
 # ---------------------------------------------------------------------------

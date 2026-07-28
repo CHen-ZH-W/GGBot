@@ -107,9 +107,6 @@ class WatcherWorkspace:
             timezone=timezone,
             default=default_start,
         )
-        collection_value = str(data.get("collection_id") or data.get("collection") or "").strip()
-        collection = self._resolve_collection(collection_value)
-
         task = {
             "task_id": _id("watch"),
             "title": title,
@@ -125,8 +122,6 @@ class WatcherWorkspace:
             "weekday": max(0, min(6, int(data.get("weekday", 0)))),
             "enabled": bool(data.get("enabled", True)),
             "auto_ingest": auto_ingest,
-            "collection_id": collection.get("collection_id", "") if collection else "",
-            "collection": collection.get("path", "") if collection else "",
             "cron_job_id": "",
             "last_run_at": "",
             "last_status": "never",
@@ -171,12 +166,6 @@ class WatcherWorkspace:
             candidate["weekday"] = max(0, min(6, int(data["weekday"])))
         if "schedule_kind" in data:
             candidate["schedule_kind"] = self._schedule_kind(data["schedule_kind"])
-        if "collection_id" in data or "collection" in data:
-            collection = self._resolve_collection(
-                str(data.get("collection_id") or data.get("collection") or "").strip()
-            )
-            candidate["collection_id"] = collection.get("collection_id", "") if collection else ""
-            candidate["collection"] = collection.get("path", "") if collection else ""
         if not candidate.get("title") or not candidate.get("prompt"):
             raise ValueError("title and prompt are required")
         candidate["updated_at"] = _now()
@@ -331,13 +320,24 @@ class WatcherWorkspace:
         content = str(data.get("content", "")).strip()
         if not content:
             raise ValueError("content is required")
-        start, end = self.period_bounds(report_type, str(data.get("period_end", "")) or None)
+        period_end = str(data.get("period_end", "")).strip()
+        if not period_end:
+            raise ValueError(
+                "period_end is required; call watcher_report_prepare_run first "
+                "and save the returned period_end"
+            )
+        start, end = self.period_bounds(report_type, period_end)
+        period_start = str(data.get("period_start", "")).strip()
+        if period_start and period_start != start:
+            raise ValueError(
+                f"period_start must match the {report_type} period for period_end={end}: {start}"
+            )
         report = {
             "report_id": _id("report"),
             "report_type": report_type,
             "title": self._report_display_title(report_type),
-            "period_start": str(data.get("period_start", "")).strip() or start,
-            "period_end": str(data.get("period_end", "")).strip() or end,
+            "period_start": start,
+            "period_end": end,
             "content": content,
             "created_at": _now(),
         }
@@ -379,14 +379,17 @@ class WatcherWorkspace:
             )
         ]
 
+    def get_report_schedule(self, report_type: str) -> dict[str, Any] | None:
+        return next(
+            (item for item in self._report_schedules if item.get("report_type") == report_type),
+            None,
+        )
+
     def configure_report_schedule(self, data: dict[str, Any]) -> dict[str, Any]:
         report_type = str(data.get("report_type", "daily"))
         if report_type not in {"daily", "weekly", "monthly"}:
             raise ValueError("report_type must be daily, weekly, or monthly")
-        schedule = next(
-            (item for item in self._report_schedules if item.get("report_type") == report_type),
-            None,
-        )
+        schedule = self.get_report_schedule(report_type)
         if schedule is None:
             schedule = {
                 "schedule_id": _id("report_schedule"),
@@ -416,6 +419,42 @@ class WatcherWorkspace:
         self._sync_report_job(schedule)
         self._save_list(self._report_schedules_path, self._report_schedules)
         return dict(schedule)
+
+    def prepare_report_run(
+        self,
+        report_type: str,
+        *,
+        scheduled_run_at: str | None = None,
+        period_end: str | None = None,
+        timezone: str | None = None,
+    ) -> dict[str, Any]:
+        if report_type not in {"daily", "weekly", "monthly"}:
+            raise ValueError("report_type must be daily, weekly, or monthly")
+        schedule = self.get_report_schedule(report_type) or {}
+        timezone = self._coerce_timezone(
+            timezone or schedule.get("timezone") or self.default_timezone
+        )
+        policy = str(
+            schedule.get("period_end_policy")
+            or self._default_report_period_end_policy(report_type)
+        )
+        end = str(period_end or "").strip()
+        if not end:
+            run_at = self._parse_datetime(scheduled_run_at)
+            if run_at is not None and policy == "previous_day":
+                end = (
+                    run_at.astimezone(self._timezone_info(timezone)).date()
+                    - timedelta(days=1)
+                ).isoformat()
+        context = self.report_context(
+            report_type,
+            end or None,
+            timezone=timezone,
+        )
+        context["scheduled_run_at"] = str(scheduled_run_at or "").strip()
+        context["period_end_policy"] = policy
+        context["schedule_id"] = str(schedule.get("schedule_id", ""))
+        return context
 
     def report_context(
         self,
@@ -516,10 +555,11 @@ class WatcherWorkspace:
         window_start = str(task.get("cursor_at") or task.get("start_at") or _now())
         window_end = _now()
         collection_rule = (
-            f"Ingest each qualifying article into the existing collection "
-            f"'{task['collection']}' (collection_id={task['collection_id']}) using paper_ingest."
-            if task.get("auto_ingest") and task.get("collection_id")
-            else "Ingest each qualifying article with no collection so it remains unclassified."
+            "Before ingesting, call paper_collection_list once to inspect the collections that "
+            "exist at run time. For each qualifying article independently, choose an existing "
+            "collection_id only when its subject clearly matches that collection; otherwise omit "
+            "collection_id so the article remains unclassified. Never create, guess, or reuse a "
+            "collection merely because another article in this run used it."
             if task.get("auto_ingest")
             else "Do not ingest articles automatically; only record qualifying candidates."
         )
@@ -537,7 +577,7 @@ class WatcherWorkspace:
             f"Coverage window: publication/update time must be after {window_start} and at or before "
             f"{window_end}. This window includes downtime since the last successful run.\n"
             f"Qualification prompt: {task['prompt']}\n"
-            f"{collection_rule} Never create or guess a collection. paper_ingest performs a final "
+            f"{collection_rule} paper_ingest performs a final "
             f"library duplicate check, so report duplicate outcomes rather than inserting them again. "
             f"Finally call watcher_monitor_record_run with this task ID, a success/partial/failed status, "
             f"window_end='{window_end}', a concise factual summary, and every matched item including "
@@ -555,8 +595,8 @@ class WatcherWorkspace:
         period_instruction = ""
         if period_end_policy == "previous_day":
             period_instruction = (
-                "调用 watcher_report_context 时必须传入 period_end，取运行当天的前一天"
-                f"（按该计划的 timezone='{timezone}' 计算），用于总结刚刚结束的完整周期。"
+                "调用 watcher_report_prepare_run 时必须传入 scheduled_run_at，"
+                "后端会按原定触发时间的前一天计算 period_end，用于总结刚刚结束的完整周期。"
             )
         report_guides = {
             "daily": (
@@ -580,10 +620,11 @@ class WatcherWorkspace:
             f"[Research Watcher scheduled report]\n"
             f"请生成 {report_type} 科研报告。你是在写给研究者看的工作复盘，不是系统审计日志。"
             f"报告必须使用中文，标题、正文、小节标题、总结、行动项都必须是中文，不要输出英文报告。"
-            f"首先调用 watcher_report_context，参数 report_type='{report_type}', timezone='{timezone}'。"
+            f"首先调用 watcher_report_prepare_run，参数 report_type='{report_type}', timezone='{timezone}', "
+            f"scheduled_run_at='{{{{cron_scheduled_run_at}}}}'。"
             f"{period_instruction}"
-            f"报告只能基于 watcher_report_context 返回的 monitor_runs、daily_tasks 和 conversations 写作。"
-            f"调用 watcher_report_save 时必须传入 watcher_report_context 返回的 period_start 和 period_end，"
+            f"报告只能基于 watcher_report_prepare_run 返回的 monitor_runs、daily_tasks 和 conversations 写作。"
+            f"调用 watcher_report_save 时必须传入 watcher_report_prepare_run 返回的 period_start 和 period_end，"
             f"不要自行改写保存日期。"
             f"不要调用 watcher_list_sources，不要把默认 watcher_fetch 数据源描述为用户配置的监控器，"
             f"也不要因为存在默认数据源就推断有待拉取论文。不要编造项目名、论文、实验、入库状态或"
@@ -685,6 +726,7 @@ class WatcherWorkspace:
             )
             if catch_up_missed:
                 self._catch_up_missed_job(job_id, previous_last_run, catch_up_after)
+                self._catch_up_missing_report_job(schedule, catch_up_after)
             return
         job = self.cron_manager.add_job(
             chat_id=f"watcher-report-{report_type}",
@@ -693,6 +735,8 @@ class WatcherWorkspace:
             **kwargs,
         )
         schedule["cron_job_id"] = job.job_id
+        if catch_up_missed:
+            self._catch_up_missing_report_job(schedule, catch_up_after)
 
     def _catch_up_missed_job(
         self,
@@ -716,6 +760,65 @@ class WatcherWorkspace:
         job.next_run = missed_at
         self.cron_manager._save()
 
+    def _catch_up_missing_report_job(
+        self,
+        schedule: dict[str, Any],
+        catch_up_after: str = "",
+    ) -> None:
+        """Retry the latest report slot if Cron fired but no report was saved."""
+        if self.cron_manager is None:
+            return
+        job = self.cron_manager.get_job(str(schedule.get("cron_job_id", "")))
+        if job is None or not job.enabled:
+            return
+        missed_at = job.previous_scheduled_run()
+        if not missed_at:
+            return
+        created_at = self._timestamp_seconds(catch_up_after)
+        if created_at and missed_at < created_at:
+            return
+        period = self._scheduled_report_period(schedule, missed_at)
+        if period is None:
+            return
+        start, end = period
+        if self._has_saved_report(
+            str(schedule.get("report_type", "")),
+            start,
+            end,
+        ):
+            return
+        if job.next_run <= missed_at:
+            return
+        job.next_run = missed_at
+        self.cron_manager._save()
+
+    def _scheduled_report_period(
+        self,
+        schedule: dict[str, Any],
+        scheduled_run: float,
+    ) -> tuple[str, str] | None:
+        report_type = str(schedule.get("report_type", ""))
+        if report_type not in {"daily", "weekly", "monthly"}:
+            return None
+        policy = str(
+            schedule.get("period_end_policy")
+            or self._default_report_period_end_policy(report_type)
+        )
+        if policy != "previous_day":
+            return None
+        timezone = self._coerce_timezone(schedule.get("timezone") or self.default_timezone)
+        local_run = datetime.fromtimestamp(scheduled_run, self._timezone_info(timezone))
+        period_end = (local_run.date() - timedelta(days=1)).isoformat()
+        return self.period_bounds(report_type, period_end, timezone=timezone)
+
+    def _has_saved_report(self, report_type: str, period_start: str, period_end: str) -> bool:
+        return any(
+            item.get("report_type") == report_type
+            and item.get("period_start") == period_start
+            and item.get("period_end") == period_end
+            for item in self._load_jsonl(self._reports_path)
+        )
+
     @staticmethod
     def _timestamp_seconds(value: Any) -> float:
         text = str(value or "").strip()
@@ -728,6 +831,19 @@ class WatcherWorkspace:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
         return parsed.timestamp()
+
+    @staticmethod
+    def _parse_datetime(value: Any) -> datetime | None:
+        text = str(value or "").strip()
+        if not text or "{{" in text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed
 
     def _restore_runtime_bindings(self) -> None:
         """Repair missing Cron bindings after restart or manual file recovery."""
@@ -908,20 +1024,14 @@ class WatcherWorkspace:
                 changed = True
         return changed
 
-    def _resolve_collection(self, value: str) -> dict[str, Any]:
-        if not value:
-            return {}
-        if self.paper_store is None:
-            raise ValueError("paper collection not found")
-        node = self.paper_store.get_collection(value) or self.paper_store.find_collection(value)
-        if node is None:
-            raise ValueError("paper collection not found")
-        return self.paper_store.collection_dict(node.collection_id)
-
     def _normalise_loaded_tasks(self) -> bool:
         """Migrate pre-cursor tasks without losing their historical coverage."""
         changed = False
         for task in self._tasks:
+            for legacy_key in ("collection_id", "collection"):
+                if legacy_key in task:
+                    task.pop(legacy_key, None)
+                    changed = True
             recalculate_next_run = False
             timezone = str(task.get("timezone", "")).strip()
             timezone_source = str(task.get("timezone_source", "")).strip()

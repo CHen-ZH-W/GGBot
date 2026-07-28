@@ -318,7 +318,11 @@ class WatcherIngestTool(Tool):
 
     @property
     def description(self) -> str:
-        return "Ingest a watcher item into the local paper library."
+        return (
+            "Ingest a watcher item into the local paper library. Call "
+            "paper_collection_list first and select an existing collection_id only "
+            "for a clear match; otherwise leave it unclassified."
+        )
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -326,9 +330,9 @@ class WatcherIngestTool(Tool):
             "type": "object",
             "properties": {
                 "item_id": {"type": "string", "description": "The item ID to ingest."},
-                "collection": {
+                "collection_id": {
                     "type": "string",
-                    "description": "Optional target collection. Omit for unclassified papers.",
+                    "description": "Optional stable ID of an existing collection.",
                 },
             },
             "required": ["item_id"],
@@ -341,10 +345,19 @@ class WatcherIngestTool(Tool):
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         item_id = str(arguments.get("item_id", ""))
         collection = str(arguments.get("collection", ""))
-        if self._store.ingest(item_id, collection):
-            label = collection or "Unclassified"
+        collection_id = str(arguments.get("collection_id", ""))
+        if self._store.ingest(item_id, collection, collection_id):
+            label = collection_id or collection or "Unclassified"
             return ToolResult(tool_call_id="", name=self.name, output=f"Ingested: {item_id} → collection '{label}'")
-        return ToolResult(tool_call_id="", name=self.name, output=f"Item not found: {item_id}", is_error=True)
+        return ToolResult(
+            tool_call_id="",
+            name=self.name,
+            output=(
+                f"Unable to ingest {item_id}. The item may not exist, or the selected "
+                "collection is not an existing collection_id."
+            ),
+            is_error=True,
+        )
 
 
 # ---------------------------------------------------------------------------

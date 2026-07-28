@@ -113,6 +113,16 @@ class ToolRegistry:
     def get_tool(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
+    def scoped(self, names: set[str]) -> ToolRegistry:
+        """Return a registry view containing only the requested tool names."""
+        scoped = ToolRegistry(self.config)
+        scoped._tools = {
+            name: tool
+            for name, tool in self._tools.items()
+            if name in names
+        }
+        return scoped
+
     # ------------------------------------------------------------------
     # Schema
     # ------------------------------------------------------------------
