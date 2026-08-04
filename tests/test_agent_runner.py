@@ -188,6 +188,7 @@ class TestToolCalling:
         provider = MockProvider([
             ChatResponse(
                 content=None,
+                reasoning="I should read the requested file.",
                 tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "data.txt"})],
                 finish_reason="tool_calls",
             ),
@@ -204,6 +205,9 @@ class TestToolCalling:
         assert result.stop_reason == StopReason.COMPLETED
         assert result.final_content == "The file contains secret data."
         assert "read_file" in result.tools_used
+        tool_call_message = provider.calls[1][-2]
+        assert tool_call_message.role == MessageRole.ASSISTANT
+        assert tool_call_message.reasoning == "I should read the requested file."
 
     @pytest.mark.asyncio
     async def test_multiple_tools_in_one_round(self, runner, tool_registry, tool_context):
@@ -415,6 +419,32 @@ class TestContextGovernance:
         assert "was lost" in tool_msgs[0].content
         assert tool_msgs[0].tool_call_id == "c1"
 
+    def test_sanitize_keeps_tool_results_adjacent_to_their_request(self, runner):
+        messages = [
+            AgentMessage(
+                role=MessageRole.ASSISTANT,
+                content="",
+                tool_calls=[ToolCall(id="c1", name="paper_read", arguments={})],
+            ),
+            AgentMessage(role=MessageRole.USER, content="later user message"),
+            AgentMessage(
+                role=MessageRole.TOOL,
+                content="late orphan",
+                tool_call_id="c1",
+                name="paper_read",
+            ),
+        ]
+
+        cleaned = runner._sanitize_context(messages)
+
+        assert [message.role for message in cleaned] == [
+            MessageRole.ASSISTANT,
+            MessageRole.TOOL,
+            MessageRole.USER,
+        ]
+        assert "was lost" in cleaned[1].content
+        assert "late orphan" not in [message.content for message in cleaned]
+
     @pytest.mark.asyncio
     async def test_trims_to_budget(self, runner):
         messages = [
@@ -423,9 +453,62 @@ class TestContextGovernance:
             AgentMessage(role=MessageRole.ASSISTANT, content="a" * 100),
             AgentMessage(role=MessageRole.USER, content="current"),
         ]
-        trimmed = runner._trim_to_budget(messages, budget=150)
+        trimmed = runner._trim_to_budget(messages, budget=40)
         assert any(m.role == MessageRole.SYSTEM for m in trimmed)
         assert any(m.content == "current" for m in trimmed)
+        assert not any(m.content == "u" * 100 for m in trimmed)
+        assert not any(m.content == "a" * 100 for m in trimmed)
+
+    def test_trims_tool_call_exchange_as_an_atomic_group(self, runner):
+        messages = [
+            AgentMessage(role=MessageRole.USER, content="old" * 20),
+            AgentMessage(
+                role=MessageRole.ASSISTANT,
+                content="",
+                reasoning="read both papers",
+                tool_calls=[
+                    ToolCall(id="c1", name="paper_read", arguments={"paper_id": "one"}),
+                    ToolCall(id="c2", name="paper_read", arguments={"paper_id": "two"}),
+                ],
+            ),
+            AgentMessage(
+                role=MessageRole.TOOL,
+                content="a" * 100,
+                tool_call_id="c1",
+                name="paper_read",
+            ),
+            AgentMessage(
+                role=MessageRole.TOOL,
+                content="b" * 100,
+                tool_call_id="c2",
+                name="paper_read",
+            ),
+            AgentMessage(role=MessageRole.USER, content="current"),
+        ]
+
+        tool_group = messages[1:4]
+        budget = sum(runner._message_cost(message) for message in tool_group)
+        budget += runner._message_cost(messages[-1])
+        trimmed = runner._trim_to_budget(messages, budget=budget)
+
+        tool_call_messages = [message for message in trimmed if message.tool_calls]
+        tool_results = [message for message in trimmed if message.role == MessageRole.TOOL]
+        assert len(tool_call_messages) == 1
+        assert {message.tool_call_id for message in tool_results} == {"c1", "c2"}
+        assert messages[0] not in trimmed
+        assert runner._sanitize_context(trimmed) == trimmed
+
+    def test_message_cost_includes_reasoning_and_tool_arguments(self, runner):
+        message = AgentMessage(
+            role=MessageRole.ASSISTANT,
+            content="",
+            reasoning="private reasoning",
+            tool_calls=[
+                ToolCall(id="c1", name="paper_read", arguments={"query": "formula"}),
+            ],
+        )
+
+        assert runner._message_cost(message) > len(message.content)
 
     @pytest.mark.asyncio
     async def test_trims_keeps_last_user(self, runner):

@@ -11,8 +11,11 @@ those belong in the paper knowledge base (RAG) and the evidence pool.
 
 from __future__ import annotations
 
-import logging
 import hashlib
+import json
+import logging
+import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +79,10 @@ class ResearchProfile:
 
     def __init__(self, path: Path | None = None) -> None:
         self._path = path
+        self._learned_path = (
+            path.with_name("learned_profile.json") if path is not None else None
+        )
+        self._lock = threading.RLock()
         self.interests: list[str] = []
         self.keywords: list[str] = []
         self.dislikes: list[str] = []
@@ -94,7 +101,7 @@ class ResearchProfile:
     # ------------------------------------------------------------------
 
     def _load(self) -> None:
-        """Load from YAML file; create default if missing."""
+        """Load the user-managed YAML plus the learned profile overlay."""
         try:
             import yaml
         except ImportError:
@@ -125,12 +132,31 @@ class ResearchProfile:
         if not isinstance(data, dict):
             data = {}
 
-        self.interests = _as_str_list(data.get("interests", []))
-        self.keywords = _as_str_list(data.get("keywords", []))
-        self.dislikes = _as_str_list(data.get("dislikes", []))
-        self.preferred_methods = _as_str_list(data.get("preferred_methods", []))
-        self.preferred_datasets = _as_str_list(data.get("preferred_datasets", []))
-        self.active_projects = _as_dict_list(data.get("active_projects", []))
+        learned = self._load_learned()
+        self.interests = _merge_strings(
+            _as_str_list(data.get("interests", [])),
+            _as_str_list(learned.get("interests", [])),
+        )
+        self.keywords = _merge_strings(
+            _as_str_list(data.get("keywords", [])),
+            _as_str_list(learned.get("keywords", [])),
+        )
+        self.dislikes = _merge_strings(
+            _as_str_list(data.get("dislikes", [])),
+            _as_str_list(learned.get("dislikes", [])),
+        )
+        self.preferred_methods = _merge_strings(
+            _as_str_list(data.get("preferred_methods", [])),
+            _as_str_list(learned.get("preferred_methods", [])),
+        )
+        self.preferred_datasets = _merge_strings(
+            _as_str_list(data.get("preferred_datasets", [])),
+            _as_str_list(learned.get("preferred_datasets", [])),
+        )
+        self.active_projects = _merge_projects(
+            _as_dict_list(data.get("active_projects", [])),
+            _as_dict_list(learned.get("active_projects", [])),
+        )
         self.watcher_sources = _as_raw_dict_list(data.get("watcher_sources", []))
         self.notes = str(data.get("notes", "")).strip()
         self.is_placeholder = not any([
@@ -143,6 +169,92 @@ class ResearchProfile:
             self.watcher_sources,
             self.notes,
         ])
+
+    def apply_updates(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Merge conversation-derived profile facts into a separate overlay.
+
+        ``profile.yaml`` remains user-managed and is never rewritten. Learned
+        facts live in ``learned_profile.json`` so they can evolve without
+        destroying comments, watcher source configuration, or manual edits.
+        The returned mapping contains only fields that actually changed.
+        """
+        with self._lock:
+            return self._apply_updates_unlocked(updates)
+
+    def _apply_updates_unlocked(self, updates: dict[str, Any]) -> dict[str, Any]:
+        if self._learned_path is None or not isinstance(updates, dict):
+            return {}
+
+        learned = self._load_learned()
+        changed: dict[str, Any] = {}
+        string_fields = (
+            "interests",
+            "keywords",
+            "dislikes",
+            "preferred_methods",
+            "preferred_datasets",
+        )
+        current_by_field = {
+            field: list(getattr(self, field))
+            for field in string_fields
+        }
+        for field in string_fields:
+            additions = _as_str_list(updates.get(field, []))
+            merged_current = _merge_strings(current_by_field[field], additions)
+            actual_additions = [
+                item for item in merged_current
+                if item.casefold() not in {old.casefold() for old in current_by_field[field]}
+            ]
+            if not actual_additions:
+                continue
+            learned[field] = _merge_strings(
+                _as_str_list(learned.get(field, [])),
+                actual_additions,
+            )
+            changed[field] = actual_additions
+
+        projects = _as_dict_list(updates.get("active_projects", []))
+        if projects:
+            before = _project_index(self.active_projects)
+            learned_projects = _as_dict_list(learned.get("active_projects", []))
+            merged_learned = _merge_projects(learned_projects, projects)
+            after = _project_index(_merge_projects(self.active_projects, projects))
+            changed_projects = [
+                project for key, project in after.items()
+                if before.get(key) != project
+            ]
+            if changed_projects:
+                learned["active_projects"] = merged_learned
+                changed["active_projects"] = changed_projects
+
+        if not changed:
+            return {}
+        self._write_learned(learned)
+        self._load()
+        return changed
+
+    def _load_learned(self) -> dict[str, Any]:
+        path = self._learned_path
+        if path is None or not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.exception("Failed to parse learned research profile; ignoring it")
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_learned(self, data: dict[str, Any]) -> None:
+        path = self._learned_path
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(".json.tmp")
+        tmp_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, path)
 
     # ------------------------------------------------------------------
     # System prompt injection
@@ -198,7 +310,7 @@ class ResearchProfile:
 
 def _as_str_list(value: Any) -> list[str]:
     if isinstance(value, list):
-        return [str(v) for v in value]
+        return [str(v).strip() for v in value if str(v).strip()]
     return []
 
 
@@ -221,3 +333,54 @@ def _as_raw_dict_list(value: Any) -> list[dict[str, Any]]:
 def _profile_text_hash(text: str) -> str:
     normalised = text.replace("\r\n", "\n").strip()
     return hashlib.sha256(normalised.encode("utf-8")).hexdigest()
+
+
+def _merge_strings(*groups: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for item in group:
+            clean = str(item).strip()
+            key = clean.casefold()
+            if not clean or key in seen:
+                continue
+            seen.add(key)
+            result.append(clean)
+    return result
+
+
+def _project_index(projects: list[dict[str, str]]) -> dict[str, dict[str, str]]:
+    return {
+        project.get("name", "").strip().casefold(): project
+        for project in projects
+        if project.get("name", "").strip()
+    }
+
+
+def _merge_projects(
+    base: list[dict[str, str]],
+    updates: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    result = [dict(project) for project in base if project.get("name", "").strip()]
+    positions = {
+        project.get("name", "").strip().casefold(): index
+        for index, project in enumerate(result)
+    }
+    for raw in updates:
+        name = str(raw.get("name", "")).strip()
+        if not name:
+            continue
+        project = {
+            "name": name,
+            "description": str(raw.get("description", "")).strip(),
+            "status": str(raw.get("status", "active")).strip() or "active",
+        }
+        key = name.casefold()
+        if key in positions:
+            current = dict(result[positions[key]])
+            current.update({key: value for key, value in project.items() if value})
+            result[positions[key]] = current
+        else:
+            positions[key] = len(result)
+            result.append(project)
+    return result

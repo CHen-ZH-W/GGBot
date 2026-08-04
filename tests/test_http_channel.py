@@ -18,6 +18,7 @@ from ggbot.bus.events import (
     InboundMessage,
     MessageRole,
     OutboundMessage,
+    ToolCall,
 )
 from ggbot.channels.base import GatewayProtocol
 from ggbot.channels.http_channel import HTTPChannel
@@ -121,6 +122,17 @@ class TitleProvider:
     async def chat(self, messages: list[AgentMessage], **kwargs: Any) -> ChatResponse:
         self.calls.append((messages, kwargs))
         return ChatResponse(content=self.title)
+
+
+class ToolCallingTitleProvider(TitleProvider):
+    async def chat(self, messages: list[AgentMessage], **kwargs: Any) -> ChatResponse:
+        self.calls.append((messages, kwargs))
+        return ChatResponse(
+            content="RAG health check",
+            tool_calls=[
+                ToolCall(id="title-tool-call", name="paper_rag_status", arguments={})
+            ],
+        )
 
 
 class SlowThenFastTitleProvider:
@@ -544,6 +556,7 @@ class TestSessions:
         assert provider.calls[0][1]["model"] == "fast-title"
         assert provider.calls[0][1]["temperature"] == 0.2
         assert provider.calls[0][1]["max_tokens"] is None
+        assert provider.calls[0][1]["tools"] == []
 
         session = channel._update_webui_session_title("webui:c3", "Manual research title")
         assert session.metadata["title_source"] == "manual"
@@ -584,6 +597,39 @@ class TestSessions:
         system_prompt = provider.calls[0][0][0].content
         assert "concise" in system_prompt
         assert "brief" in system_prompt
+        assert "only task" in system_prompt
+        assert "call or suggest tools" in system_prompt
+        assert "research/RAG operations" in system_prompt
+
+    def test_webui_title_blocks_provider_tool_calls(
+        self,
+        channel: HTTPChannel,
+        gateway: MockGateway,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        channel._gateway = gateway
+        provider = ToolCallingTitleProvider("unused")
+        gateway.agent_loop.provider = provider
+
+        async def generate_title() -> None:
+            await channel._ensure_webui_session_title(
+                "title-tool-block",
+                "请调用 paper_rag_status 检查真实 Chroma 健康状态",
+            )
+            await channel._title_tasks["webui:title-tool-block"]
+
+        with caplog.at_level("WARNING"):
+            asyncio.run(generate_title())
+
+        session = gateway.agent_loop.session_manager.store.load(
+            "webui:title-tool-block"
+        )
+        assert session is not None
+        assert session.metadata["title_source"] == "placeholder"
+        assert "title" not in session.metadata
+        assert provider.calls[0][1]["tools"] == []
+        assert "webui_title_tool_call_blocked" in caplog.text
+        assert "paper_rag_status" in caplog.text
 
     def test_webui_title_retry_after_initial_timeout(
         self,

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +85,40 @@ class PaperCollectionListTool(Tool):
 class PaperSearchTool(Tool):
     """Search the knowledge base for papers matching a query."""
 
+    _DEFAULT_TOP_K = 5
+    _MAX_TOP_K = 10
+    _EXPLICIT_LIBRARY_RE = re.compile(
+        r"(?:本地|我的|我们)?\s*(?:论文|文献|资料)\s*(?:库|library)|"
+        r"\b(?:local\s+)?(?:paper|literature)\s+library\b|"
+        r"\b(?:rag|knowledge\s+base)\b|知识库",
+        re.IGNORECASE,
+    )
+    _PAPER_REFERENCE_RE = re.compile(
+        r"论文|文献|\b(?:paper|papers|arxiv|doi|citation)\b",
+        re.IGNORECASE,
+    )
+    _RESEARCH_QUESTION_RE = re.compile(
+        r"[?？]|什么|哪些|怎么|如何|为何|为什么|是否|介绍|总结|概括|分析|"
+        r"比较|对比|讲了|内容|方法|实验|结果|结论|贡献|不足|局限|相关|方向|"
+        r"进展|趋势|现状|综述|作者|年份|引用|证据|研究|工作|"
+        r"\b(?:what|which|how|why|explain|summari[sz]e|analy[sz]e|compare|"
+        r"method|experiment|result|conclusion|contribution|limitation|related|"
+        r"direction|progress|trend|survey|review|author|year|citation|evidence|"
+        r"research)\b",
+        re.IGNORECASE,
+    )
+    _MANAGEMENT_ONLY_RE = re.compile(
+        r"导入|入库|上传|删除|移除|移动|重命名|分类|标记|下载|重新索引|重建索引|"
+        r"\b(?:ingest|upload|delete|remove|move|rename|classify|download|reindex)\b",
+        re.IGNORECASE,
+    )
+    _LATIN_TOKEN_RE = re.compile(r"[a-z][a-z0-9_.+\-/]{2,}", re.IGNORECASE)
+    _LATIN_STOPWORDS = {
+        "about", "after", "before", "could", "from", "have", "into", "paper",
+        "papers", "research", "that", "their", "these", "this", "what", "which",
+        "with", "方向", "研究",
+    }
+
     def __init__(self, store: PaperStore, rag_client: Any = None, memory_store: Any = None) -> None:
         self._store = store
         self._rag = rag_client
@@ -98,8 +133,86 @@ class PaperSearchTool(Tool):
         return (
             "Search the local paper knowledge base for papers matching a query. "
             "Uses hybrid search (semantic + keyword) to find relevant documents. "
-            "Results include citations and relevance scores."
+            "Returns one best chunk per paper, with citations and relevance scores. "
+            "Start with the default 5 papers and reuse a known collection filter; expand "
+            "only for an explicitly broad survey. After choosing papers, use paper_read "
+            "with query for bounded evidence instead of reading full pages."
         )
+
+    def should_auto_search(self, query: str) -> bool:
+        """Cheaply decide whether this turn should consult the local paper RAG.
+
+        Explicit library/paper questions are routed directly. Other research-style
+        questions are routed only when their text overlaps the local library's
+        metadata, avoiding an embedding call for unrelated ordinary conversations.
+        """
+        text = str(query or "").strip()
+        if not text:
+            return False
+        if self._EXPLICIT_LIBRARY_RE.search(text):
+            return not self._is_management_only(text)
+        if self._PAPER_REFERENCE_RE.search(text) and self._RESEARCH_QUESTION_RE.search(text):
+            return not self._is_management_only(text)
+        if not self._RESEARCH_QUESTION_RE.search(text):
+            return False
+        return any(self._paper_metadata_matches(text, paper) for paper in self._store.list())
+
+    @classmethod
+    def _is_management_only(cls, text: str) -> bool:
+        if not cls._MANAGEMENT_ONLY_RE.search(text):
+            return False
+        detail_markers = re.compile(
+            r"方法|实验|结果|结论|贡献|不足|局限|内容|讲了|总结|分析|比较|对比|"
+            r"\b(?:method|experiment|result|conclusion|contribution|limitation|"
+            r"summari[sz]e|analy[sz]e|compare)\b",
+            re.IGNORECASE,
+        )
+        return not detail_markers.search(text)
+
+    @classmethod
+    def _paper_metadata_matches(cls, query: str, paper: Any) -> bool:
+        query_normalised = cls._normalise_match_text(query)
+        if not query_normalised:
+            return False
+
+        extra = getattr(paper, "extra", {}) or {}
+        values: list[str] = [
+            str(getattr(paper, "title", "") or ""),
+            str(getattr(paper, "collection", "") or ""),
+            str(getattr(paper, "arxiv_id", "") or ""),
+            str(getattr(paper, "doi", "") or ""),
+            *(str(value) for value in (getattr(paper, "authors", []) or [])),
+            *(str(value) for value in (getattr(paper, "tags", []) or [])),
+        ]
+        for key in ("topic_tags", "tech_stack", "keywords"):
+            raw = extra.get(key, [])
+            if isinstance(raw, list):
+                values.extend(str(value) for value in raw)
+            elif raw:
+                values.append(str(raw))
+
+        for value in values:
+            candidate = cls._normalise_match_text(value)
+            min_length = 2 if any("\u3400" <= char <= "\u9fff" for char in candidate) else 4
+            if len(candidate) >= min_length and candidate in query_normalised:
+                return True
+
+        query_tokens = cls._latin_tokens(query)
+        metadata_tokens = cls._latin_tokens(" ".join(values))
+        overlap = query_tokens & metadata_tokens
+        return len(overlap) >= 2 or any(len(token) >= 6 for token in overlap)
+
+    @staticmethod
+    def _normalise_match_text(value: str) -> str:
+        return re.sub(r"[^a-z0-9\u3400-\u9fff]+", "", value.casefold())
+
+    @classmethod
+    def _latin_tokens(cls, value: str) -> set[str]:
+        return {
+            token.casefold()
+            for token in cls._LATIN_TOKEN_RE.findall(value)
+            if token.casefold() not in cls._LATIN_STOPWORDS
+        }
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -112,8 +225,10 @@ class PaperSearchTool(Tool):
                 },
                 "top_k": {
                     "type": "integer",
-                    "description": "Maximum number of results.",
-                    "default": 10,
+                    "description": "Maximum distinct papers (default 5, max 10).",
+                    "default": self._DEFAULT_TOP_K,
+                    "minimum": 1,
+                    "maximum": self._MAX_TOP_K,
                 },
                 "collection": {
                     "type": "string",
@@ -152,82 +267,91 @@ class PaperSearchTool(Tool):
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         query = str(arguments.get("query", ""))
-        top_k = int(arguments.get("top_k", 10))
+        try:
+            top_k = int(arguments.get("top_k", self._DEFAULT_TOP_K))
+        except (TypeError, ValueError):
+            top_k = 0
+        if not 1 <= top_k <= self._MAX_TOP_K:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"top_k must be between 1 and {self._MAX_TOP_K}.",
+                is_error=True,
+            )
         collection = arguments.get("collection") or None
         evidence_filters = _evidence_filters_from_args(arguments)
-
-        if self._rag is not None:
-            try:
-                results = await self._rag.search(
-                    query=query,
-                    top_k=top_k,
-                    collection=collection,
-                    filters=evidence_filters,
-                )
-                if results:
-                    lines: list[str] = [f"# Paper Search Results: {query}\n"]
-                    for i, r in enumerate(results, 1):
-                        lines.append(f"## {i}. {r.document_id}")
-                        lines.append(
-                            f"**Score**: {r.score:.3f} "
-                            f"(BM25={r.bm25_score:.3f}, Dense={r.dense_score:.3f}, RRF={r.rrf_score:.3f})"
-                        )
-                        citation = r.metadata.get("citation")
-                        if citation:
-                            lines.append(f"**Citation**: {citation}")
-                        evidence = _format_evidence_summary(r.metadata)
-                        if evidence:
-                            lines.append(f"**Evidence**: {evidence}")
-                        topics = _format_list_field(r.metadata.get("topic_tags"))
-                        tech = _format_list_field(r.metadata.get("tech_stack"))
-                        if topics or tech:
-                            lines.append(
-                                "**Technical Layer**: "
-                                + " | ".join(
-                                    item for item in (
-                                        f"topics={topics}" if topics else "",
-                                        f"tech={tech}" if tech else "",
-                                    )
-                                    if item
-                                )
-                            )
-                        if r.page is not None:
-                            lines.append(f"**Page**: {r.page}")
-                        lines.append(f"```\n{r.text[:500]}\n```")
-                        lines.append("")
-                    return ToolResult(
-                        tool_call_id="",
-                        name=self.name,
-                        output="\n".join(lines),
-                    )
-            except Exception:
-                pass  # fall through to local-only search
-
-        # Metadata fallback for papers that have not been full-text indexed yet.
-        papers = self._store.list(collection=collection)
-        papers = [paper for paper in papers if _paper_matches_evidence_filters(paper, evidence_filters)]
-        query_lower = query.lower()
-        matched = [
-            p for p in papers
-            if query_lower in p.title.lower()
-            or query_lower in p.notes_summary.lower()
-            or any(query_lower in tag.lower() for tag in p.tags)
-        ]
-        if not matched:
+        if self._rag is None:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="Full-text RAG is unavailable; automatic metadata/BM25 fallback is disabled.",
+                is_error=True,
+            )
+        try:
+            results = await self._rag.search(
+                query=query,
+                top_k=min(top_k * 3, self._MAX_TOP_K * 3),
+                collection=collection,
+                filters=evidence_filters,
+            )
+        except Exception as exc:
             return ToolResult(
                 tool_call_id="",
                 name=self.name,
                 output=(
-                    f"No local RAG chunks or paper metadata found matching '{query}'. "
-                    "Use paper_ingest with a local pdf_path/text path to index full text."
+                    f"Full-text RAG query failed ({type(exc).__name__}: {exc}). "
+                    "No BM25, local-vector, or metadata fallback was used. "
+                    "Run paper_rag_status and repair/rebuild the configured Chroma index."
                 ),
+                is_error=True,
+            )
+        if not results:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"No configured full-text RAG results found for '{query}'.",
             )
 
-        lines = [f"# Local Paper Metadata Search: {query}\n"]
-        lines.append("_Full-text RAG had no chunk hit; showing metadata matches._\n")
-        for p in matched[:top_k]:
-            lines.append(f"- **{p.title}** ({p.year or 'n.d.'}) — {p.venue}")
-            lines.append(f"  Status: {p.reading_status.value} | Tags: {', '.join(p.tags) if p.tags else 'none'}")
+        distinct_results = []
+        seen_documents: set[str] = set()
+        for result in results:
+            if result.document_id in seen_documents:
+                continue
+            seen_documents.add(result.document_id)
+            distinct_results.append(result)
+            if len(distinct_results) >= top_k:
+                break
+
+        lines: list[str] = [f"# Paper Search Results: {query}\n"]
+        for i, r in enumerate(distinct_results, 1):
+            lines.append(f"## {i}. {r.document_id}")
+            lines.append(
+                f"**Score**: {r.score:.3f} "
+                f"(BM25={r.bm25_score:.3f}, Dense={r.dense_score:.3f}, RRF={r.rrf_score:.3f})"
+            )
+            citation = r.metadata.get("citation")
+            if citation:
+                lines.append(f"**Citation**: {citation}")
+            evidence = _format_evidence_summary(r.metadata)
+            if evidence:
+                lines.append(f"**Evidence**: {evidence}")
+            topics = _format_list_field(r.metadata.get("topic_tags"))
+            tech = _format_list_field(r.metadata.get("tech_stack"))
+            if topics or tech:
+                lines.append(
+                    "**Technical Layer**: "
+                    + " | ".join(
+                        item for item in (
+                            f"topics={topics}" if topics else "",
+                            f"tech={tech}" if tech else "",
+                        )
+                        if item
+                    )
+                )
+            if r.page is not None:
+                lines.append(f"**Page**: {r.page}")
+            lines.append(f"```\n{r.text[:500]}\n```")
+            lines.append("")
         return ToolResult(
             tool_call_id="",
             name=self.name,
@@ -308,10 +432,21 @@ class PaperListTool(Tool):
 
 
 class PaperReadTool(Tool):
-    """Read a specific paper's details or a section chunk."""
+    """Read a paper's metadata and a deterministic page of its full text."""
 
-    def __init__(self, store: PaperStore) -> None:
+    _DEFAULT_PAGE_SIZE = 12000
+    _MIN_PAGE_SIZE = 100
+    _MAX_PAGE_SIZE = 50000
+    _DEFAULT_RELEVANT_CHUNKS = 5
+    _MAX_RELEVANT_CHUNKS = 8
+    _MAX_RELEVANT_CHARS = 12000
+    _MAX_RETRIEVAL_ASPECTS = 4
+    _MAX_EXCLUDED_CHUNKS = 64
+    _QUERY_CANDIDATES_PER_ASPECT = 48
+
+    def __init__(self, store: PaperStore, rag_client: Any = None) -> None:
         self._store = store
+        self._rag_client = rag_client
 
     @property
     def name(self) -> str:
@@ -320,9 +455,14 @@ class PaperReadTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Read a paper's metadata and notes. "
-            "Provide paper_id to get details including title, authors, "
-            "abstract/notes, and reading status."
+            "Read evidence from one paper. Prefer providing query for methods, formulas, "
+            "experiments, or comparisons: it performs document-scoped hybrid RAG and "
+            "returns one bounded batch of relevant chunks. For broad questions provide "
+            "aspects; if has_more is true and coverage is incomplete, continue with "
+            "next_cursor. Use exclude_chunk_ids to avoid repeated evidence. Omit query "
+            "only when exact continuous full text is necessary; full text uses character "
+            "pages. When continuing a page read, keep the exact page_size shown by Next "
+            "Page so ranges do not overlap."
         )
 
     @property
@@ -331,6 +471,62 @@ class PaperReadTool(Tool):
             "type": "object",
             "properties": {
                 "paper_id": {"type": "string", "description": "The paper ID to read."},
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Preferred question or evidence target for document-scoped RAG, "
+                        "for example 'main formulas and ablation results'."
+                    ),
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Relevant chunks to return when query is set (default 5, max 8).",
+                    "default": self._DEFAULT_RELEVANT_CHUNKS,
+                    "minimum": 1,
+                    "maximum": self._MAX_RELEVANT_CHUNKS,
+                },
+                "aspects": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional evidence dimensions for multi-query fusion, such as "
+                        "method, formulas, experiments, and limitations (max 4)."
+                    ),
+                    "maxItems": self._MAX_RETRIEVAL_ASPECTS,
+                },
+                "cursor": {
+                    "type": "integer",
+                    "description": "Rank cursor returned by next_cursor (default 0).",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "exclude_chunk_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Previously returned core chunk IDs to suppress (max 64).",
+                    "maxItems": self._MAX_EXCLUDED_CHUNKS,
+                },
+                "include_neighbors": {
+                    "type": "boolean",
+                    "description": "Include bounded adjacent context around core hits (default true).",
+                    "default": True,
+                },
+                "page": {
+                    "type": "integer",
+                    "description": "1-based full-body page; used only when query is omitted.",
+                    "default": 1,
+                    "minimum": 1,
+                },
+                "page_size": {
+                    "type": "integer",
+                    "description": (
+                        "Characters per full-body page when query is omitted "
+                        "(default 12000, min 100, max 50000). Keep it unchanged across pages."
+                    ),
+                    "default": self._DEFAULT_PAGE_SIZE,
+                    "minimum": self._MIN_PAGE_SIZE,
+                    "maximum": self._MAX_PAGE_SIZE,
+                },
             },
             "required": ["paper_id"],
         }
@@ -341,6 +537,50 @@ class PaperReadTool(Tool):
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         paper_id = str(arguments.get("paper_id", ""))
+        query = str(arguments.get("query", "")).strip()
+        try:
+            page = int(arguments.get("page", 1))
+            page_size = int(arguments.get("page_size", self._DEFAULT_PAGE_SIZE))
+            top_k = int(arguments.get("top_k", self._DEFAULT_RELEVANT_CHUNKS))
+            cursor = int(arguments.get("cursor", 0))
+        except (TypeError, ValueError) as exc:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"Invalid pagination value: {type(exc).__name__}: {str(exc) or 'invalid integer'}",
+                is_error=True,
+            )
+        if not 1 <= top_k <= self._MAX_RELEVANT_CHUNKS:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"top_k must be between 1 and {self._MAX_RELEVANT_CHUNKS}.",
+                is_error=True,
+            )
+        if cursor < 0:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="cursor must be a non-negative integer.",
+                is_error=True,
+            )
+        if page < 1:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="page must be a 1-based positive integer.",
+                is_error=True,
+            )
+        if not self._MIN_PAGE_SIZE <= page_size <= self._MAX_PAGE_SIZE:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    f"page_size must be between {self._MIN_PAGE_SIZE} and "
+                    f"{self._MAX_PAGE_SIZE} characters."
+                ),
+                is_error=True,
+            )
         paper = self._store.get(paper_id)
         if paper is None:
             return ToolResult(
@@ -350,6 +590,43 @@ class PaperReadTool(Tool):
                 is_error=True,
             )
 
+        raw_aspects = arguments.get("aspects", []) or []
+        raw_excluded = arguments.get("exclude_chunk_ids", []) or []
+        if not isinstance(raw_aspects, list) or len(raw_aspects) > self._MAX_RETRIEVAL_ASPECTS:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"aspects must be an array with at most {self._MAX_RETRIEVAL_ASPECTS} items.",
+                is_error=True,
+            )
+        if not isinstance(raw_excluded, list) or len(raw_excluded) > self._MAX_EXCLUDED_CHUNKS:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    "exclude_chunk_ids must be an array with at most "
+                    f"{self._MAX_EXCLUDED_CHUNKS} items."
+                ),
+                is_error=True,
+            )
+        aspects = [str(item).strip() for item in raw_aspects if str(item).strip()]
+        excluded_chunk_ids = {
+            str(item).strip() for item in raw_excluded if str(item).strip()
+        }
+        if not query and aspects:
+            query = "; ".join(aspects)
+        if query:
+            return await self._read_relevant_chunks(
+                paper,
+                query=query,
+                top_k=top_k,
+                aspects=aspects,
+                cursor=cursor,
+                excluded_chunk_ids=excluded_chunk_ids,
+                include_neighbors=arguments.get("include_neighbors", True) is not False,
+            )
+
+        body, content_source, indexed_source_path, warning = await self._read_body(paper)
         lines = [
             f"# {paper.title}",
             f"**ID**: {paper.paper_id}",
@@ -363,14 +640,397 @@ class PaperReadTool(Tool):
         lines.append(f"**Status**: {paper.reading_status.value}")
         lines.append(f"**Tags**: {', '.join(paper.tags) if paper.tags else 'none'}")
         lines.append(f"**Collection**: {paper.collection or 'Unclassified'}")
+        lines.append(f"**Source Path**: {paper.pdf_path or 'Unavailable'}")
+        if paper.source_url:
+            lines.append(f"**Source URL**: {paper.source_url}")
+        if indexed_source_path and indexed_source_path != paper.pdf_path:
+            lines.append(f"**Indexed Source Path**: {indexed_source_path}")
+        lines.append(f"**Content Source**: {content_source}")
         if paper.notes_summary:
             lines.append(f"\n## Notes\n{paper.notes_summary}")
+
+        if not body:
+            lines.append("\n## Body\nFull text is unavailable for this paper.")
+            if warning:
+                lines.append(f"\n**Read Warning**: {warning}")
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="\n".join(lines),
+            )
+
+        total_chars = len(body)
+        total_pages = max(1, (total_chars + page_size - 1) // page_size)
+        if page > total_pages:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    f"Body page {page} is out of range for paper '{paper.paper_id}'. "
+                    f"Valid pages: 1-{total_pages} (page_size={page_size}, "
+                    f"total_chars={total_chars}). Source path: "
+                    f"{paper.pdf_path or indexed_source_path or 'Unavailable'}"
+                ),
+                is_error=True,
+            )
+
+        start = (page - 1) * page_size
+        end = min(total_chars, start + page_size)
+        lines.append(
+            f"**Body Page**: {page}/{total_pages} "
+            f"(characters {start + 1}-{end} of {total_chars}; page_size={page_size})"
+        )
+        if page < total_pages:
+            lines.append(
+                "**Next Page**: call paper_read with "
+                f"page={page + 1}, page_size={page_size}; do not change page_size"
+            )
+        lines.append(f"\n## Body\n{body[start:end]}")
+        if warning:
+            lines.append(f"\n**Read Warning**: {warning}")
 
         return ToolResult(
             tool_call_id="",
             name=self.name,
             output="\n".join(lines),
         )
+
+    async def _read_relevant_chunks(
+        self,
+        paper: Any,
+        *,
+        query: str,
+        top_k: int,
+        aspects: list[str],
+        cursor: int,
+        excluded_chunk_ids: set[str],
+        include_neighbors: bool,
+    ) -> ToolResult:
+        """Return one resumable, bounded evidence batch from an indexed paper."""
+        if self._rag_client is None:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="Document-scoped RAG is unavailable for this paper reader.",
+                is_error=True,
+            )
+
+        queries = []
+        seen_queries: set[str] = set()
+        for item in [query, *aspects]:
+            normalized = item.strip()
+            key = normalized.casefold()
+            if normalized and key not in seen_queries:
+                seen_queries.add(key)
+                queries.append(normalized)
+
+        try:
+            summary = await self._rag_client.get_document_summary(
+                paper.paper_id,
+                collection=paper.collection,
+            )
+            chunk_count = int(getattr(summary, "chunk_count", 0) or 0)
+            candidate_limit = (
+                max(top_k, chunk_count)
+                if chunk_count
+                else self._QUERY_CANDIDATES_PER_ASPECT
+            )
+            result_batches = []
+            for retrieval_query in queries:
+                result_batches.append(await self._rag_client.search(
+                    query=retrieval_query,
+                    top_k=candidate_limit,
+                    collection=paper.collection,
+                    document_id=paper.paper_id,
+                ))
+            ordered_chunks = (
+                await self._rag_client.get_document_chunks(
+                    paper.paper_id,
+                    collection=paper.collection,
+                )
+                if include_neighbors
+                else []
+            )
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    f"Document-scoped RAG failed for paper '{paper.paper_id}' "
+                    f"({type(exc).__name__}: {detail})."
+                ),
+                is_error=True,
+            )
+
+        fused: dict[str, dict[str, Any]] = {}
+        for retrieval_query, batch in zip(queries, result_batches):
+            for rank, result in enumerate(batch, 1):
+                if result.document_id != paper.paper_id:
+                    continue
+                entry = fused.setdefault(result.chunk_id, {
+                    "result": result,
+                    "fusion_score": 0.0,
+                    "queries": [],
+                })
+                entry["fusion_score"] += 1.0 / (60 + rank)
+                entry["queries"].append(retrieval_query)
+                if result.score > entry["result"].score:
+                    entry["result"] = result
+
+        ranked = sorted(
+            fused.values(),
+            key=lambda entry: (
+                -entry["fusion_score"],
+                -entry["result"].score,
+                entry["result"].chunk_id,
+            ),
+        )
+        ranked = self._diversify_relevant_sections(ranked, window=max(top_k * 4, 16))
+        if not ranked:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    f"No indexed chunks in paper '{paper.paper_id}' matched '{query}'. "
+                    "Refine query or omit query for an exact full-text page."
+                ),
+            )
+
+        selected = []
+        position = min(cursor, len(ranked))
+        while position < len(ranked) and len(selected) < top_k:
+            entry = ranked[position]
+            position += 1
+            if entry["result"].chunk_id in excluded_chunk_ids:
+                continue
+            selected.append(entry)
+        has_more = any(
+            entry["result"].chunk_id not in excluded_chunk_ids
+            for entry in ranked[position:]
+        )
+        if not selected:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    f"No remaining indexed chunks for paper '{paper.paper_id}' at cursor={cursor}. "
+                    f"candidate_count={len(ranked)}; has_more=false."
+                ),
+            )
+
+        lines = [
+            f"# {paper.title}",
+            f"**ID**: {paper.paper_id}",
+            f"**Collection**: {paper.collection or 'Unclassified'}",
+            f"**Content Source**: document-scoped RAG relevant chunks",
+            f"**Retrieval Queries**: {' | '.join(queries)}",
+            f"**Indexed Chunks**: {chunk_count or 'unknown'}",
+            f"**Candidate Chunks**: {len(ranked)}",
+            f"**Batch Cursor**: {cursor}",
+            f"**Core Chunks**: {len(selected)}/{top_k}",
+        ]
+        indexed_source_path = str(getattr(summary, "source_path", "") or "")
+        if indexed_source_path:
+            lines.append(f"**Indexed Source Path**: {indexed_source_path}")
+
+        remaining = self._MAX_RELEVANT_CHARS
+        core_chunk_ids: list[str] = []
+        context_chunk_ids: list[str] = []
+        returned_sections: set[str] = set()
+        core_excerpt_limit = max(800, 9000 // len(selected))
+        for index, entry in enumerate(selected, 1):
+            result = entry["result"]
+            text = str(result.text or "").strip()
+            excerpt = text[:min(remaining, core_excerpt_limit)]
+            remaining -= len(excerpt)
+            metadata = result.metadata or {}
+            citation = str(metadata.get("citation") or result.chunk_id)
+            section = str(metadata.get("section") or "").strip()
+            if section:
+                returned_sections.add(section)
+            start = metadata.get("start_offset")
+            end = metadata.get("end_offset")
+            location = []
+            if section:
+                location.append(f"section={section}")
+            if isinstance(start, int) and isinstance(end, int):
+                location.append(f"characters={start + 1}-{end}")
+            if result.page is not None:
+                location.append(f"page={result.page}")
+            lines.append(f"\n## Relevant Chunk {index}: {citation}")
+            lines.append(f"**Chunk ID**: {result.chunk_id}")
+            lines.append(f"**Matched Queries**: {' | '.join(entry['queries'])}")
+            lines.append(
+                f"**Score**: fused={entry['fusion_score']:.4f}; source={result.score:.3f} "
+                f"(BM25={result.bm25_score:.3f}, Dense={result.dense_score:.3f}, "
+                f"RRF={result.rrf_score:.3f})"
+            )
+            if location:
+                lines.append(f"**Location**: {', '.join(location)}")
+            lines.append(excerpt)
+            if len(excerpt) < len(text):
+                lines.append("\n... core chunk excerpt truncated to preserve batch coverage")
+            core_chunk_ids.append(result.chunk_id)
+
+        if include_neighbors and remaining > 0:
+            chunk_positions = {
+                chunk.chunk_id: index for index, chunk in enumerate(ordered_chunks)
+            }
+            neighbor_ids: set[str] = set(core_chunk_ids)
+            neighbors = []
+            for entry in selected:
+                core_id = entry["result"].chunk_id
+                core_position = chunk_positions.get(core_id)
+                if core_position is None:
+                    continue
+                for neighbor_position in (core_position - 1, core_position + 1):
+                    if not 0 <= neighbor_position < len(ordered_chunks):
+                        continue
+                    neighbor = ordered_chunks[neighbor_position]
+                    if (
+                        neighbor.chunk_id in neighbor_ids
+                        or neighbor.chunk_id in excluded_chunk_ids
+                    ):
+                        continue
+                    neighbor_ids.add(neighbor.chunk_id)
+                    neighbors.append(neighbor)
+
+            for neighbor in neighbors:
+                if remaining <= 0:
+                    break
+                excerpt = str(neighbor.text or "").strip()[:min(750, remaining)]
+                if not excerpt:
+                    continue
+                remaining -= len(excerpt)
+                metadata = neighbor.metadata or {}
+                citation = str(metadata.get("citation") or neighbor.chunk_id)
+                section = str(metadata.get("section") or "").strip()
+                if section:
+                    returned_sections.add(section)
+                lines.append(f"\n### Adjacent Context: {citation}")
+                lines.append(f"**Chunk ID**: {neighbor.chunk_id}")
+                lines.append(excerpt)
+                context_chunk_ids.append(neighbor.chunk_id)
+
+        lines.append("\n## Retrieval Coverage")
+        lines.append(
+            f"**Sections Covered**: {', '.join(sorted(returned_sections)) or 'unlabeled'}"
+        )
+        lines.append(f"**Core Chunk IDs**: {', '.join(core_chunk_ids)}")
+        if context_chunk_ids:
+            lines.append(f"**Adjacent Context IDs**: {', '.join(context_chunk_ids)}")
+        lines.append(f"**Has More**: {'true' if has_more else 'false'}")
+        if has_more:
+            lines.append(f"**Next Cursor**: {position}")
+            lines.append(
+                "**Next Retrieval**: call paper_read with the same query/aspects, "
+                f"cursor={position}, and exclude_chunk_ids containing prior core IDs; "
+                "continue only if requested evidence dimensions remain uncovered."
+            )
+        elif chunk_count and len(ranked) < chunk_count:
+            lines.append(
+                "**Coverage Note**: ranked candidates cover only part of the indexed paper; "
+                "add or refine aspects if an evidence dimension is still missing."
+            )
+
+        return ToolResult(
+            tool_call_id="",
+            name=self.name,
+            output="\n".join(lines),
+        )
+
+    @staticmethod
+    def _diversify_relevant_sections(
+        ranked: list[dict[str, Any]],
+        *,
+        window: int,
+    ) -> list[dict[str, Any]]:
+        """Promote distinct sections inside a fixed ranking window."""
+        head = ranked[:window]
+        tail = ranked[window:]
+        diverse = []
+        deferred = []
+        seen_sections: set[str] = set()
+        for entry in head:
+            metadata = entry["result"].metadata or {}
+            section = str(metadata.get("section") or "").strip().casefold()
+            if section and section not in seen_sections:
+                seen_sections.add(section)
+                diverse.append(entry)
+            else:
+                deferred.append(entry)
+        return [*diverse, *deferred, *tail]
+
+    async def _read_body(self, paper: Any) -> tuple[str, str, str, str]:
+        """Load faithful source text first and return RAG text as a fallback."""
+        warnings: list[str] = []
+        parsed_path = str(paper.extra.get("parsed_text_path", "")).strip()
+        original_path = str(paper.pdf_path or "").strip()
+
+        if parsed_path:
+            text, error = self._read_source_file(parsed_path)
+            if text:
+                return text, "parsed text file", parsed_path, ""
+            if error:
+                warnings.append(f"parsed text: {error}")
+
+        if original_path and Path(original_path).suffix.lower() in {".md", ".markdown"}:
+            text, error = self._read_source_file(original_path)
+            if text:
+                return text, "original Markdown file", original_path, ""
+            if error:
+                warnings.append(f"original Markdown: {error}")
+
+        indexed_source_path = ""
+        if self._rag_client is not None:
+            try:
+                summary = await self._rag_client.get_document_summary(
+                    paper.paper_id,
+                    collection=paper.collection,
+                )
+                if summary is not None:
+                    indexed_source_path = str(getattr(summary, "source_path", "") or "")
+                text = await self._rag_client.get_document_text(
+                    paper.paper_id,
+                    collection=paper.collection,
+                    max_chars=0,
+                )
+                if text.strip():
+                    return (
+                        text.strip(),
+                        "RAG indexed text",
+                        indexed_source_path,
+                        "; ".join(warnings),
+                    )
+            except Exception as exc:
+                detail = str(exc).strip() or type(exc).__name__
+                warnings.append(f"RAG: {type(exc).__name__}: {detail}")
+
+        if original_path:
+            text, error = self._read_source_file(original_path)
+            if text:
+                return (
+                    text,
+                    "direct source extraction",
+                    indexed_source_path or original_path,
+                    "; ".join(warnings),
+                )
+            if error:
+                warnings.append(f"source extraction: {error}")
+
+        return "", "unavailable", indexed_source_path, "; ".join(warnings)
+
+    @staticmethod
+    def _read_source_file(path: str) -> tuple[str, str]:
+        try:
+            from ggbot.research.papers.ingest import extract_paper_text
+
+            text = extract_paper_text(path)
+            return text.strip(), ""
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            return "", f"{type(exc).__name__}: {detail}"
 
 
 # ---------------------------------------------------------------------------
@@ -1025,7 +1685,8 @@ class PaperRAGStatusTool(Tool):
     def description(self) -> str:
         return (
             "Inspect ggbot's local paper RAG index health, including document count, "
-            "chunk count, embedding coverage, missing sources, and stale sources."
+            "chunk count, embedding coverage, missing/stale sources, Chroma counts, "
+            "and a real ANN probe that reads each HNSW collection."
         )
 
     @property
@@ -1066,6 +1727,21 @@ class PaperRAGStatusTool(Tool):
             f"Chunking: {stats.get('chunk_size', 'unknown')} chars / {stats.get('chunk_overlap', 'unknown')} overlap",
         ]
         vector_operation = (stats.get("vector_store") or {}).get("last_operation") or {}
+        vector_health = (stats.get("vector_store") or {}).get("health") or {}
+        if vector_health:
+            lines.append(
+                f"Chroma health: {'healthy' if vector_health.get('healthy') else 'unhealthy'}"
+            )
+            for item in vector_health.get("collections", []):
+                if item.get("healthy"):
+                    continue
+                lines.append(
+                    f"- {item.get('collection', 'unknown')}: "
+                    f"{item.get('error', 'health probe failed')}"
+                )
+            redundant = vector_health.get("redundant_collections", [])
+            if redundant:
+                lines.append(f"Redundant derived collections: {len(redundant)}")
         if vector_operation:
             vector_line = (
                 f"{vector_operation.get('operation', 'vector')} "
@@ -1075,21 +1751,30 @@ class PaperRAGStatusTool(Tool):
             if vector_operation.get("error"):
                 vector_line += f": {vector_operation['error']}"
             lines.append(f"Last vector operation: {vector_line}")
-        if stats.get("missing_sources"):
-            lines.append("\n## Missing Sources")
-            for item in stats["missing_sources"][:20]:
+        missing_sources = list(stats.get("missing_sources") or [])
+        if missing_sources:
+            lines.append(f"\n## Missing Sources ({len(missing_sources)}; path not found)")
+            for item in missing_sources[:20]:
                 lines.append(f"- {item['doc_id']}: {item['source_path']}")
-        if stats.get("stale_sources"):
-            lines.append("\n## Stale Sources")
-            for item in stats["stale_sources"][:20]:
+            if len(missing_sources) > 20:
+                lines.append(f"- ... {len(missing_sources) - 20} more not shown")
+        stale_sources = list(stats.get("stale_sources") or [])
+        if stale_sources:
+            lines.append(
+                f"\n## Stale Sources ({len(stale_sources)}; path exists, source fingerprint changed)"
+            )
+            for item in stale_sources[:20]:
                 lines.append(f"- {item['doc_id']}: {item['source_path']}")
+            if len(stale_sources) > 20:
+                lines.append(f"- ... {len(stale_sources) - 20} more not shown")
         return ToolResult(tool_call_id="", name=self.name, output="\n".join(lines))
 
 
 class PaperRAGReindexTool(Tool):
     """Rebuild local RAG chunks and embeddings."""
 
-    def __init__(self, rag_client: Any = None) -> None:
+    def __init__(self, store: PaperStore, rag_client: Any = None) -> None:
+        self._store = store
         self._rag = rag_client
 
     @property
@@ -1099,8 +1784,10 @@ class PaperRAGReindexTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Rebuild ggbot's local paper RAG index for one paper or a collection. "
-            "Use this after changing source files, chunking settings, or embedding model."
+            "Repair ggbot's configured RAG index for one paper, one collection, or the "
+            "full library. Collection/full rebuilds regenerate embeddings, validate a "
+            "staging Chroma index, replace derived collections, and remove stale derived "
+            "collections without deleting papers, source files, documents, or chunks."
         )
 
     @property
@@ -1118,7 +1805,10 @@ class PaperRAGReindexTool(Tool):
                 },
                 "all": {
                     "type": "boolean",
-                    "description": "Reindex all indexed documents in the optional collection.",
+                    "description": (
+                        "Safely rebuild the optional collection, or the full Chroma index "
+                        "when collection is omitted."
+                    ),
                     "default": False,
                 },
             },
@@ -1127,6 +1817,11 @@ class PaperRAGReindexTool(Tool):
     @property
     def read_only(self) -> bool:
         return False
+
+    @property
+    def exclusive(self) -> bool:
+        """All vector maintenance shares one persistent Chroma database."""
+        return True
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         if self._rag is None:
@@ -1138,14 +1833,48 @@ class PaperRAGReindexTool(Tool):
             )
         collection = arguments.get("collection") or None
         if arguments.get("all") is True:
-            result = await self._rag.reindex_all(collection=collection)
+            result = await self._rag.rebuild_vector_index(
+                collection=collection,
+                refresh_embeddings=True,
+                papers=self._store.list(collection=collection),
+            )
+            if not result.get("rebuilt"):
+                return ToolResult(
+                    tool_call_id="",
+                    name=self.name,
+                    output=(
+                        f"RAG rebuild failed for {collection or 'all collections'}: "
+                        f"{result.get('error', 'unknown error')}"
+                    ),
+                    is_error=True,
+                )
+            for item in (result.get("recovery") or {}).get("recovered_items", []):
+                self._store.update_metadata(
+                    item["paper_id"],
+                    extra={
+                        "rag_status": {
+                            "indexed": True,
+                            "indexing": False,
+                            "status": "indexed",
+                            "doc_id": item["paper_id"],
+                            "chunk_count": item.get("chunk_count", 0),
+                        },
+                    },
+                )
             return ToolResult(
                 tool_call_id="",
                 name=self.name,
                 output=(
                     "# Paper RAG Reindex\n"
                     f"Indexed: {result['indexed']} / {result['count']}\n"
-                    f"Failed: {result['failed']}"
+                    f"Failed: {result['failed']}\n"
+                    f"Strategy: {result.get('rebuild_strategy', 'collection_swap')}\n"
+                    f"Removed derived collections: {len(result.get('removed_collections', []))}"
+                    + (
+                        f"\nWarning: {result['cleanup_warning']}"
+                        if result.get("cleanup_warning")
+                        else ""
+                    )
                 ),
             )
         paper_id = str(arguments.get("paper_id", "")).strip()
@@ -1294,11 +2023,11 @@ def create_paper_tools(
         PaperCollectionListTool(store),
         PaperSearchTool(store, rag_client),
         PaperListTool(store),
-        PaperReadTool(store),
+        PaperReadTool(store, rag_client),
         PaperCiteTool(store),
         PaperIngestTool(store, rag_client, memory_store, metadata_enricher),
         PaperBatchIngestTool(store, rag_client, memory_store, metadata_enricher, batch_service),
         PaperBatchStatusTool(store, rag_client, memory_store, metadata_enricher, batch_service),
         PaperRAGStatusTool(rag_client),
-        PaperRAGReindexTool(rag_client),
+        PaperRAGReindexTool(store, rag_client),
     ]

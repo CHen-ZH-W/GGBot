@@ -88,6 +88,12 @@ def register_research_runtime(gateway: Any, config: Any) -> None:
         # Store profile reference on the context builder for injection
         context_builder.research_profile = profile  # type: ignore[attr-defined]
         context_builder.research_memory_store = memory_store  # type: ignore[attr-defined]
+        _register_conversation_memory(
+            gateway.agent_loop,
+            profile=profile,
+            memory_store=memory_store,
+            config=config,
+        )
 
     # 4. Create paper store and register paper tools
     _register_paper_tools(gateway, workspace, config)
@@ -127,6 +133,43 @@ def _register_research_memory(gateway: Any, workspace: Path) -> Any:
     except Exception:
         logger.exception("Failed to register research memory tools")
         return None
+
+
+def _register_conversation_memory(
+    agent_loop: Any,
+    *,
+    profile: Any,
+    memory_store: Any,
+    config: Any,
+) -> None:
+    """Attach best-effort post-turn research reflection to ordinary sessions."""
+    research = getattr(config, "research", None)
+    if (
+        memory_store is None
+        or research is None
+        or not bool(getattr(research, "conversation_memory_enabled", True))
+    ):
+        agent_loop.conversation_memory_sedimenter = None
+        return
+    try:
+        from ggbot.research.conversation_memory import (
+            ConversationResearchMemorySedimenter,
+        )
+
+        agent_loop.conversation_memory_sedimenter = ConversationResearchMemorySedimenter(
+            provider=agent_loop.provider,
+            memory_store=memory_store,
+            profile=profile,
+            model=getattr(research, "conversation_memory_model", None),
+            recent_messages=getattr(research, "conversation_memory_recent_messages", 12),
+            max_source_chars=getattr(research, "conversation_memory_max_source_chars", 16000),
+            max_items=getattr(research, "conversation_memory_max_items", 6),
+            min_source_chars=getattr(research, "conversation_memory_min_source_chars", 80),
+        )
+        logger.info("Registered ordinary-conversation research memory reflection")
+    except Exception:
+        agent_loop.conversation_memory_sedimenter = None
+        logger.exception("Failed to register conversation research memory reflection")
 
 
 async def _notify_paper_batch_completion(gateway: Any, job: dict[str, Any]) -> bool:

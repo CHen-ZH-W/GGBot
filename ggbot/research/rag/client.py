@@ -181,21 +181,31 @@ class RAGClient:
         collection: str | None = None,
         mode: str | None = None,
         filters: dict[str, Any] | None = None,
+        document_id: str | None = None,
     ) -> list[SearchResult]:
         processed = self.query_processor.process(query)
         if filters:
             processed.filters.update({k: v for k, v in filters.items() if v not in (None, "", [])})
-        effective_collection = collection or processed.filters.get("collection")
+        effective_collection = (
+            collection
+            if collection is not None
+            else processed.filters.get("collection")
+        )
         search_query = processed.search_query or query
         query_embedding = None
         if self.embedding_provider is not None:
             query_embedding = await self.embedding_provider.embed_query(search_query)
         candidate_k = max(top_k, self.rerank_top_k if self.rerank_method != "none" else top_k)
         retrieval_mode = (mode or self.retrieval_mode).lower()
+        self._require_configured_vector_store(
+            retrieval_mode,
+            query_embedding=query_embedding,
+        )
         hits = self._search_store(
             search_query,
             top_k=candidate_k,
             collection=effective_collection,
+            document_id=document_id,
             query_embedding=query_embedding,
             mode=retrieval_mode,
         )
@@ -240,7 +250,11 @@ class RAGClient:
                 "search_query": processed.search_query,
                 "keywords": processed.keywords,
                 "filters": processed.filters,
-                "collection": collection or processed.filters.get("collection"),
+                "collection": (
+                    collection
+                    if collection is not None
+                    else processed.filters.get("collection")
+                ),
             },
             "retrieval": {
                 "mode": mode or self.retrieval_mode,
@@ -269,6 +283,12 @@ class RAGClient:
         if self._last_vector_status:
             vector_store = dict(vector_store)
             vector_store["last_operation"] = dict(self._last_vector_status)
+        if self.vector_index is not None and hasattr(self.vector_index, "health_check"):
+            vector_store = dict(vector_store)
+            vector_store["health"] = self.vector_index.health_check(
+                self.store.list_chunks(collection=collection),
+                collection=collection,
+            )
         stats["vector_store"] = vector_store
         return stats
 
@@ -282,35 +302,267 @@ class RAGClient:
         if not source.exists():
             return {"doc_id": doc_id, "indexed": False, "error": f"source file not found: {source}"}
         metadata = dict(doc.metadata)
-        reindexed = self.store.ingest_path(
-            source,
-            collection=doc.collection,
-            document_id=doc.doc_id,
-            title=doc.title,
-            metadata=metadata,
+        try:
+            reindexed = self.store.ingest_path(
+                source,
+                collection=doc.collection,
+                document_id=doc.doc_id,
+                title=doc.title,
+                metadata=metadata,
+            )
+            await self._embed_document_chunks(reindexed.doc_id, collection=reindexed.collection)
+        except Exception as exc:
+            return {
+                "doc_id": doc_id,
+                "indexed": False,
+                "error": f"content or embedding rebuild failed: {type(exc).__name__}: {exc}",
+            }
+        delete_status = self._delete_document_from_vector_index(
+            reindexed.doc_id,
+            collection=None,
         )
-        await self._embed_document_chunks(reindexed.doc_id, collection=reindexed.collection)
-        self._delete_document_from_vector_index(reindexed.doc_id, collection=None)
-        self._sync_document_to_vector_index(reindexed.doc_id, collection=reindexed.collection)
+        if delete_status.get("status") == "failed":
+            return {
+                "doc_id": reindexed.doc_id,
+                "indexed": False,
+                "error": delete_status.get("error", "vector delete failed"),
+                "vector_operation": delete_status,
+            }
+        upsert_status = self._sync_document_to_vector_index(
+            reindexed.doc_id,
+            collection=reindexed.collection,
+        )
+        if self.vector_store_provider == "chroma" and not upsert_status.get("indexed"):
+            return {
+                "doc_id": reindexed.doc_id,
+                "indexed": False,
+                "error": upsert_status.get("error", "vector upsert failed"),
+                "vector_operation": upsert_status,
+            }
+        health = (
+            self._vector_health(collection=reindexed.collection)
+            if self.vector_store_provider == "chroma"
+            else None
+        )
+        if health is not None and not health.get("healthy"):
+            return {
+                "doc_id": reindexed.doc_id,
+                "indexed": False,
+                "error": f"vector health check failed after reindex: {health}",
+                "vector_operation": upsert_status,
+                "health": health,
+            }
         summary = await self.get_document_summary(reindexed.doc_id, collection=reindexed.collection)
         return {
             "doc_id": reindexed.doc_id,
             "indexed": True,
             "collection": reindexed.collection,
             "chunk_count": summary.chunk_count if summary is not None else 0,
+            "vector_operation": upsert_status,
+            "health": health,
         }
 
     async def reindex_all(self, collection: str | None = None) -> dict[str, Any]:
+        return await self.rebuild_vector_index(collection=collection, refresh_embeddings=True)
+
+    async def rebuild_vector_index(
+        self,
+        *,
+        collection: str | None = None,
+        refresh_embeddings: bool = True,
+        papers: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Safely replace collection/all Chroma data from local RAG chunks."""
+        recovery = await self._recover_missing_paper_documents(papers or [])
         documents = self.store.list_documents(collection=collection)
-        results = [
-            await self.reindex_document(doc.doc_id, collection=doc.collection)
-            for doc in documents
-        ]
+        chunks = self.store.list_chunks(collection=collection)
+        all_chunks = self.store.list_chunks()
+        operation = {
+            "operation": "rebuild",
+            "collection": collection,
+            "document_count": len(documents),
+            "chunk_count": len(chunks),
+        }
+        if recovery["failed"]:
+            status = self._record_vector_status({
+                **operation,
+                "status": "failed",
+                "rebuilt": False,
+                "error": (
+                    "paper-library recovery failed before Chroma replacement: "
+                    + "; ".join(item["error"] for item in recovery["failures"][:10])
+                ),
+            })
+            output = self._rebuild_result(status, documents)
+            output["recovery"] = recovery
+            return output
+        if self.vector_index is None or not hasattr(self.vector_index, "rebuild"):
+            status = self._record_vector_status({
+                **operation,
+                "status": "failed",
+                "rebuilt": False,
+                "error": "configured vector index does not support safe rebuild",
+            })
+            output = self._rebuild_result(status, documents)
+            output["recovery"] = recovery
+            return output
+        if refresh_embeddings:
+            if self.embedding_provider is None:
+                status = self._record_vector_status({
+                    **operation,
+                    "status": "failed",
+                    "rebuilt": False,
+                    "error": "embedding provider is not available",
+                })
+                output = self._rebuild_result(status, documents)
+                output["recovery"] = recovery
+                return output
+            try:
+                embeddings: dict[str, list[float]] = {}
+                for start in range(0, len(chunks), 64):
+                    batch = chunks[start:start + 64]
+                    vectors = await self.embedding_provider.embed_texts(
+                        [chunk.text for chunk in batch]
+                    )
+                    if len(vectors) != len(batch) or any(not vector for vector in vectors):
+                        raise RuntimeError(
+                            f"embedding provider returned {len(vectors)} vectors "
+                            f"for {len(batch)} chunks"
+                        )
+                    embeddings.update({
+                        chunk.chunk_id: vector
+                        for chunk, vector in zip(batch, vectors)
+                    })
+                self.store.update_chunk_embeddings(embeddings)
+                chunks = self.store.list_chunks(collection=collection)
+                all_chunks = self.store.list_chunks()
+            except Exception as exc:
+                status = self._record_vector_status({
+                    **operation,
+                    "status": "failed",
+                    "rebuilt": False,
+                    "error": f"embedding refresh failed: {type(exc).__name__}: {exc}",
+                })
+                output = self._rebuild_result(status, documents)
+                output["recovery"] = recovery
+                return output
+        try:
+            result = self.vector_index.rebuild(all_chunks, collection=collection)
+        except Exception as exc:
+            status = self._record_vector_status({
+                **operation,
+                "status": "failed",
+                "rebuilt": False,
+                "error": f"vector rebuild failed: {type(exc).__name__}: {exc}",
+            })
+            output = self._rebuild_result(status, documents)
+            output["recovery"] = recovery
+            return output
+        status = self._record_vector_status({
+            **operation,
+            "status": "rebuilt",
+            "rebuilt": True,
+            "removed_collections": result.get("removed_collections", []),
+            "promoted_collections": result.get("promoted_collections", []),
+        })
+        output = self._rebuild_result(status, documents)
+        output["health"] = result.get("health")
+        output["removed_collections"] = result.get("removed_collections", [])
+        output["promoted_collections"] = result.get("promoted_collections", [])
+        output["rebuild_strategy"] = result.get("rebuild_strategy", "collection_swap")
+        output["cleanup_warning"] = result.get("cleanup_warning", "")
+        output["recovery"] = recovery
+        return output
+
+    async def _recover_missing_paper_documents(
+        self,
+        papers: list[Any],
+    ) -> dict[str, Any]:
+        """Recover PaperStore entries missing from LocalRAGStore before rebuild."""
+        recovered: list[str] = []
+        recovered_items: list[dict[str, Any]] = []
+        already_indexed: list[str] = []
+        skipped_without_source: list[str] = []
+        failures: list[dict[str, str]] = []
+        for paper in papers:
+            paper_id = str(getattr(paper, "paper_id", "") or "").strip()
+            if not paper_id:
+                continue
+            if self.store.get_document_summary(paper_id) is not None:
+                already_indexed.append(paper_id)
+                continue
+            extra = dict(getattr(paper, "extra", {}) or {})
+            candidates = [
+                str(extra.get("parsed_text_path", "") or ""),
+                str(getattr(paper, "pdf_path", "") or ""),
+            ]
+            recorded_sources = [item for item in candidates if item]
+            resolved_sources = []
+            for item in recorded_sources:
+                source = Path(item).expanduser()
+                if not source.is_absolute():
+                    source = self.workspace / source
+                resolved_sources.append(source)
+            existing_source = next(
+                (source for source in resolved_sources if source.is_file()),
+                None,
+            )
+            if existing_source is None:
+                if recorded_sources:
+                    failures.append({
+                        "paper_id": paper_id,
+                        "error": f"{paper_id}: recorded source file is missing",
+                    })
+                else:
+                    skipped_without_source.append(paper_id)
+                continue
+            try:
+                document = self.store.ingest_path(
+                    existing_source,
+                    collection=str(getattr(paper, "collection", "") or ""),
+                    document_id=paper_id,
+                    title=str(getattr(paper, "title", "") or paper_id),
+                    metadata={
+                        "paper_id": paper_id,
+                        "authors": list(getattr(paper, "authors", []) or []),
+                        "venue": str(getattr(paper, "venue", "") or ""),
+                        "year": getattr(paper, "year", None),
+                        "arxiv_id": getattr(paper, "arxiv_id", None),
+                        "doi": getattr(paper, "doi", None),
+                        "tags": list(getattr(paper, "tags", []) or []),
+                        "source_url": str(getattr(paper, "source_url", "") or ""),
+                        "collection_id": str(getattr(paper, "collection_id", "") or ""),
+                        **extra,
+                    },
+                )
+                await self._embed_document_chunks(
+                    document.doc_id,
+                    collection=document.collection,
+                )
+                recovered.append(paper_id)
+                recovered_items.append({
+                    "paper_id": paper_id,
+                    "chunk_count": len(
+                        self.store.get_document_chunks(
+                            document.doc_id,
+                            collection=document.collection,
+                        )
+                    ),
+                })
+            except Exception as exc:
+                failures.append({
+                    "paper_id": paper_id,
+                    "error": f"{paper_id}: {type(exc).__name__}: {exc}",
+                })
         return {
-            "count": len(results),
-            "indexed": sum(1 for item in results if item.get("indexed")),
-            "failed": sum(1 for item in results if not item.get("indexed")),
-            "results": results,
+            "recovered": len(recovered),
+            "recovered_paper_ids": recovered,
+            "recovered_items": recovered_items,
+            "already_indexed": len(already_indexed),
+            "skipped_without_source": len(skipped_without_source),
+            "skipped_paper_ids": skipped_without_source,
+            "failed": len(failures),
+            "failures": failures,
         }
 
     async def evaluate(
@@ -374,6 +626,14 @@ class RAGClient:
             chunk_count=len(chunks),
             collection=doc.collection,
         )
+
+    async def get_document_chunks(
+        self,
+        doc_id: str,
+        collection: str | None = None,
+    ) -> list[LocalChunk]:
+        """Return ordered authoritative chunks for bounded neighbor expansion."""
+        return self.store.get_document_chunks(doc_id, collection=collection)
 
     async def remove_document(self, doc_id: str, collection: str | None = None) -> bool:
         # Document IDs are globally unique in LocalRAGStore, so deleting from all
@@ -493,22 +753,89 @@ class RAGClient:
         *,
         top_k: int,
         collection: str | None,
+        document_id: str | None,
         query_embedding: list[float] | None,
         mode: str,
     ) -> list[LocalSearchHit]:
         if mode == "bm25":
-            return self.store.bm25_search(query, top_k=top_k, collection=collection)
+            return self.store.bm25_search(
+                query,
+                top_k=top_k,
+                collection=collection,
+                document_id=document_id,
+            )
+        if self.vector_store_provider == "chroma" and mode == "dense":
+            return self._vector_dense_search(
+                query_embedding or [],
+                top_k=top_k,
+                collection=collection,
+                document_id=document_id,
+            )
+        if self.vector_store_provider == "chroma" and mode == "hybrid":
+            return self._vector_hybrid_search(
+                query,
+                query_embedding or [],
+                top_k=top_k,
+                collection=collection,
+                document_id=document_id,
+            )
         if mode == "dense" and self._can_use_vector_index(query_embedding):
-            return self._vector_dense_search(query_embedding or [], top_k=top_k, collection=collection)
+            return self._vector_dense_search(
+                query_embedding or [],
+                top_k=top_k,
+                collection=collection,
+                document_id=document_id,
+            )
         if mode == "hybrid" and self._can_use_vector_index(query_embedding):
-            return self._vector_hybrid_search(query, query_embedding or [], top_k=top_k, collection=collection)
+            return self._vector_hybrid_search(
+                query,
+                query_embedding or [],
+                top_k=top_k,
+                collection=collection,
+                document_id=document_id,
+            )
         return self.store.search(
             query,
             top_k=top_k,
             collection=collection,
+            document_id=document_id,
             query_embedding=query_embedding,
             mode=mode,
         )
+
+    def _require_configured_vector_store(
+        self,
+        mode: str,
+        *,
+        query_embedding: list[float] | None,
+    ) -> None:
+        """Reject unavailable configured retrieval instead of changing modes."""
+        if mode not in {"dense", "hybrid"}:
+            return
+        if self.vector_store_provider != "chroma":
+            return
+        if self.embedding_provider is None or not query_embedding:
+            raise RuntimeError(
+                f"RAG retrieval mode '{mode}' requires a query embedding; "
+                "automatic BM25/local fallback is disabled"
+            )
+        if self.vector_index is None:
+            raise RuntimeError(
+                f"RAG retrieval mode '{mode}' requires Chroma; "
+                "automatic BM25/local fallback is disabled"
+            )
+        try:
+            available = bool(self.vector_index.available)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Chroma availability check failed: {type(exc).__name__}: {exc}; "
+                "automatic fallback is disabled"
+            ) from exc
+        if not available:
+            status = getattr(self.vector_index, "status", {})
+            raise RuntimeError(
+                f"Chroma is unavailable: {status}; automatic fallback is disabled"
+            )
 
     def _can_use_vector_index(self, query_embedding: list[float] | None) -> bool:
         if self.vector_index is None or not query_embedding:
@@ -524,15 +851,33 @@ class RAGClient:
         *,
         top_k: int,
         collection: str | None,
+        document_id: str | None = None,
     ) -> list[LocalSearchHit]:
+        if document_id is not None:
+            document_chunks = self.store.get_document_chunks(
+                document_id,
+                collection=collection,
+            )
+            if not document_chunks:
+                return []
+            top_k = min(top_k, len(document_chunks))
         collections = [collection] if collection is not None else [
             item["name"] for item in self.store.list_collections(include_stats=False)
         ]
-        vector_hits = self.vector_index.search(
-            query_embedding,
-            top_k=top_k,
-            collections=[item for item in collections if item is not None],
-        )
+        collections = [
+            item
+            for item in collections
+            if item is not None and self.store.count_chunks(collection=item) > 0
+        ]
+        if not collections:
+            return []
+        search_kwargs: dict[str, Any] = {
+            "top_k": top_k,
+            "collections": collections,
+        }
+        if document_id is not None:
+            search_kwargs["document_id"] = document_id
+        vector_hits = self.vector_index.search(query_embedding, **search_kwargs)
         hits: list[LocalSearchHit] = []
         seen_chunk_ids: set[str] = set()
         for vector_hit in vector_hits:
@@ -542,6 +887,8 @@ class RAGClient:
             if chunk is None:
                 continue
             if collection is not None and chunk.collection != collection:
+                continue
+            if document_id is not None and chunk.document_id != document_id:
                 continue
             seen_chunk_ids.add(vector_hit.chunk_id)
             hits.append(LocalSearchHit(
@@ -561,13 +908,20 @@ class RAGClient:
         *,
         top_k: int,
         collection: str | None,
+        document_id: str | None = None,
         rrf_k: int = 60,
     ) -> list[LocalSearchHit]:
-        bm25_hits = self.store.bm25_search(query, top_k=max(top_k * 4, 20), collection=collection)
+        bm25_hits = self.store.bm25_search(
+            query,
+            top_k=max(top_k * 4, 20),
+            collection=collection,
+            document_id=document_id,
+        )
         dense_hits = self._vector_dense_search(
             query_embedding,
             top_k=max(top_k * 4, 20),
             collection=collection,
+            document_id=document_id,
         )
         fused: dict[str, dict[str, float]] = {}
         for rank, hit in enumerate(bm25_hits, 1):
@@ -671,6 +1025,32 @@ class RAGClient:
             if value is not None
         }
         return dict(self._last_vector_status)
+
+    def _vector_health(self, *, collection: str | None) -> dict[str, Any] | None:
+        if self.vector_index is None or not hasattr(self.vector_index, "health_check"):
+            return None
+        return self.vector_index.health_check(
+            self.store.list_chunks(collection=collection),
+            collection=collection,
+        )
+
+    @staticmethod
+    def _rebuild_result(
+        status: dict[str, Any],
+        documents: list[LocalDocument],
+    ) -> dict[str, Any]:
+        rebuilt = bool(status.get("rebuilt"))
+        return {
+            "rebuilt": rebuilt,
+            "collection": status.get("collection"),
+            "count": len(documents),
+            "indexed": len(documents) if rebuilt else 0,
+            "failed": 0 if rebuilt else len(documents),
+            "document_count": len(documents),
+            "chunk_count": status.get("chunk_count", 0),
+            "error": status.get("error", ""),
+            "vector_operation": status,
+        }
 
     @staticmethod
     def _apply_metadata_filters(hits: list[Any], processed: ProcessedQuery) -> list[Any]:

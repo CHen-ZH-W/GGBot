@@ -7,6 +7,7 @@ It only speaks the language of ``AgentMessage``, ``ToolCall``, and
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -17,6 +18,12 @@ from ggbot.bus.events import (
     ChatResponse,
     MessageRole,
     ToolCall,
+)
+from ggbot.memory.context_budget import (
+    context_groups,
+    estimate_message_tokens,
+    estimate_text_tokens,
+    sanitize_tool_protocol,
 )
 from ggbot.providers.base import LLMProvider
 from ggbot.tools.base import ToolContext
@@ -90,7 +97,7 @@ class RunSpec:
     max_iterations: int = 10
     temperature: float = 0.7
     max_tokens: int | None = None
-    token_budget: int = 200000  # rough character budget for truncation
+    token_budget: int = 65536  # estimated input-token budget for truncation
     hooks: AgentHooks | None = None
 
 
@@ -116,15 +123,20 @@ class AgentRunner:
 
         for iteration in range(spec.max_iterations):
             # --- 1. context governance ---
+            schemas = spec.tool_registry.get_schemas()
+            schema_tokens = estimate_text_tokens(
+                json.dumps(schemas, ensure_ascii=False) if schemas else ""
+            )
+            message_budget = max(1, spec.token_budget - schema_tokens)
             messages = self._sanitize_context(messages)
-            messages = self._trim_to_budget(messages, spec.token_budget)
+            messages = self._trim_to_budget(messages, message_budget)
+            messages = self._sanitize_context(messages)
 
             if hooks.before_iteration:
                 await hooks.before_iteration(iteration, messages)
 
             # --- 2. call provider ---
             try:
-                schemas = spec.tool_registry.get_schemas()
                 response = await spec.provider.chat(
                     messages,
                     tools=schemas if schemas else None,
@@ -245,65 +257,32 @@ class AgentRunner:
           assistant tool_call).
         - Backfills missing tool results for assistant tool_calls that have
           no matching tool message.
+        - Keeps every tool result directly adjacent to its assistant request.
         """
-        result: list[AgentMessage] = []
-        pending_tool_call_ids: set[str] = set()
-
-        for msg in messages:
-            if msg.role == MessageRole.ASSISTANT and msg.tool_calls:
-                # Remember which tool calls this assistant issued
-                pending_tool_call_ids.update(tc.id for tc in msg.tool_calls)
-                result.append(msg)
-            elif msg.role == MessageRole.TOOL and msg.tool_call_id:
-                # If this tool result matches a pending call, keep it
-                if msg.tool_call_id in pending_tool_call_ids:
-                    pending_tool_call_ids.discard(msg.tool_call_id)
-                    result.append(msg)
-                else:
-                    # Orphan — drop it
-                    pass
-            else:
-                # system / user / assistant without tool_calls
-                result.append(msg)
-
-        # Any still-pending ids are missing tool results — backfill with error
-        for msg in result:
-            if msg.role == MessageRole.ASSISTANT and msg.tool_calls:
-                for tc in msg.tool_calls:
-                    if tc.id in pending_tool_call_ids:
-                        result.append(
-                            AgentMessage(
-                                role=MessageRole.TOOL,
-                                content=f"Error: tool result for {tc.name} was lost.",
-                                tool_call_id=tc.id,
-                                name=tc.name,
-                            )
-                        )
-                        pending_tool_call_ids.discard(tc.id)
-
-        return result
+        return sanitize_tool_protocol(messages)
 
     def _trim_to_budget(
         self,
         messages: list[AgentMessage],
         budget: int,
     ) -> list[AgentMessage]:
-        """Rough character-budget trim: drop oldest non-system messages."""
-        # Simple heuristic: keep system, then trim from the front
-        total = sum(len(m.content) for m in messages)
+        """Trim oldest context to an estimated-token budget atomically."""
+        groups = self._context_groups(messages)
+        total = sum(self._message_cost(message) for message in messages)
         if total <= budget:
             return messages
 
         trimmed: list[AgentMessage] = []
         dropped = 0
-        for msg in messages:
-            if msg.role == MessageRole.SYSTEM:
-                trimmed.append(msg)
+        for group in groups:
+            group_cost = sum(self._message_cost(message) for message in group)
+            if all(message.role == MessageRole.SYSTEM for message in group):
+                trimmed.extend(group)
                 continue
             if total - dropped > budget:
-                dropped += len(msg.content)
+                dropped += group_cost
                 continue
-            trimmed.append(msg)
+            trimmed.extend(group)
 
         if not any(m.role == MessageRole.USER for m in trimmed):
             # Emergency: we dropped everything — keep the last user msg
@@ -314,6 +293,16 @@ class AgentRunner:
 
         return trimmed
 
+    @staticmethod
+    def _context_groups(messages: list[AgentMessage]) -> list[list[AgentMessage]]:
+        """Group one assistant tool call with all immediately following results."""
+        return context_groups(messages)
+
+    @staticmethod
+    def _message_cost(message: AgentMessage) -> int:
+        """Estimate serialized tokens, including hidden tool-call payloads."""
+        return estimate_message_tokens(message)
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
@@ -322,5 +311,6 @@ class AgentRunner:
         return AgentMessage(
             role=MessageRole.ASSISTANT,
             content=response.content or "",
+            reasoning=response.reasoning if response.tool_calls else None,
             tool_calls=list(response.tool_calls),
         )

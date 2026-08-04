@@ -42,6 +42,8 @@ def _message_to_dict(msg: AgentMessage) -> dict[str, Any]:
         "role": msg.role.value,
         "content": msg.content,
     }
+    if msg.reasoning:
+        data["reasoning_content"] = msg.reasoning
     if msg.tool_calls:
         data["tool_calls"] = [
             {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
@@ -87,6 +89,7 @@ def _dict_to_message(data: dict[str, Any]) -> AgentMessage | None:
         return AgentMessage(
             role=role,
             content=content,
+            reasoning=data.get("reasoning_content") or data.get("reasoning"),
             tool_calls=tool_calls,
             tool_call_id=data.get("tool_call_id"),
             name=data.get("name"),
@@ -229,7 +232,9 @@ class MemoryStore:
         dir_path.mkdir(parents=True, exist_ok=True)
         import time
 
-        ts = str(int(time.time()))
+        # Nanosecond resolution prevents a heartbeat and an explicit /dream
+        # from overwriting each other's safety archive within the same second.
+        ts = str(time.time_ns())
         path = dir_path / f"{ts}_{suffix}.jsonl"
 
         lines: list[str] = []

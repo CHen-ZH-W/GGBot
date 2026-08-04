@@ -93,6 +93,33 @@ class TestSystemPrompt:
         assert "论文库/RAG" in content
         assert "共享证据池" in content
 
+    def test_research_memory_is_retrieved_for_current_question(
+        self,
+        builder: ContextBuilder,
+        tmp_path: Path,
+    ):
+        store = ResearchMemoryStore(tmp_path)
+        store.record_memory({
+            "kind": "experiment_plan",
+            "content": "Compare hybrid retrieval and dense retrieval.",
+            "tags": ["retrieval"],
+        })
+        store.record_memory({
+            "kind": "experiment_plan",
+            "content": "Tune microscopy image augmentation.",
+            "tags": ["vision"],
+        })
+        builder.research_memory_store = store
+
+        messages = builder.build(
+            InboundMessage(text="继续讨论 hybrid retrieval 实验", channel="webui", chat_id="t1"),
+            [],
+        )
+        content = messages[0].content
+
+        assert "Compare hybrid retrieval" in content
+        assert "microscopy image augmentation" not in content
+
 
 class TestRuntimeContext:
     def test_marked_metadata_only(self, builder: ContextBuilder):
@@ -115,6 +142,9 @@ class TestRuntimeContext:
         assert "<user_id>U99</user_id>" in content
         assert "<session_key>slack:C123</session_key>" in content
         assert "<current_time>" in content
+        assert "<operating_system>" in content
+        assert "<exec_shell>" in content
+        assert "/bin/sh" in content or "cmd.exe" in content
 
     def test_runtime_not_persistent(self, builder: ContextBuilder):
         """Runtime metadata is present but clearly demarcated."""

@@ -30,6 +30,7 @@ class LocalDocument:
     source_path: str = ""
     collection: str = "default"
     content_hash: str = ""
+    source_hash: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -43,6 +44,7 @@ class LocalDocument:
             source_path=str(data.get("source_path", "")),
             collection=str(data.get("collection", "default")),
             content_hash=str(data.get("content_hash", "")),
+            source_hash=str(data.get("source_hash", "")),
             metadata=data.get("metadata", {}) or {},
         )
 
@@ -165,6 +167,7 @@ class LocalRAGStore:
         if not text.strip():
             raise ValueError(f"RAG source file has no extractable text: {source}")
         content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        source_hash = self._source_hash(extracted_text, extracted_metadata)
         doc_id = document_id or self._document_id(str(source), content_hash)
         doc_title = title or source.stem
         doc_metadata = dict(metadata or {})
@@ -180,6 +183,7 @@ class LocalRAGStore:
             title=doc_title,
             source_path=str(source),
             content_hash=content_hash,
+            source_hash=source_hash,
             metadata=doc_metadata,
         )
 
@@ -192,6 +196,7 @@ class LocalRAGStore:
         title: str = "",
         source_path: str = "",
         content_hash: str | None = None,
+        source_hash: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> LocalDocument:
         with self._lock:
@@ -205,6 +210,7 @@ class LocalRAGStore:
                 source_path=source_path,
                 collection=collection,
                 content_hash=actual_hash,
+                source_hash=source_hash or "",
                 metadata=dict(metadata or {}),
             )
             chunks = self._chunk_document(doc, text)
@@ -225,6 +231,7 @@ class LocalRAGStore:
         *,
         top_k: int = 5,
         collection: str | None = None,
+        document_id: str | None = None,
         query_embedding: list[float] | None = None,
         mode: str = "hybrid",
         rrf_k: int = 60,
@@ -232,18 +239,25 @@ class LocalRAGStore:
         """Search chunks using BM25, dense vector search, or RRF hybrid fusion."""
         mode = mode.lower()
         if mode == "bm25":
-            return self.bm25_search(query, top_k=top_k, collection=collection)
+            return self.bm25_search(
+                query,
+                top_k=top_k,
+                collection=collection,
+                document_id=document_id,
+            )
         if mode == "dense":
             return self.dense_search(
                 query,
                 top_k=top_k,
                 collection=collection,
+                document_id=document_id,
                 query_embedding=query_embedding,
             )
         return self.hybrid_search(
             query,
             top_k=top_k,
             collection=collection,
+            document_id=document_id,
             query_embedding=query_embedding,
             rrf_k=rrf_k,
         )
@@ -254,12 +268,13 @@ class LocalRAGStore:
         *,
         top_k: int = 5,
         collection: str | None = None,
+        document_id: str | None = None,
     ) -> list[LocalSearchHit]:
         query_terms = self._tokenize(query)
         if not query_terms:
             return []
 
-        chunks = self._select_chunks(collection)
+        chunks = self._select_chunks(collection, document_id=document_id)
         if not chunks:
             return []
 
@@ -305,9 +320,10 @@ class LocalRAGStore:
         *,
         top_k: int = 5,
         collection: str | None = None,
+        document_id: str | None = None,
         query_embedding: list[float] | None = None,
     ) -> list[LocalSearchHit]:
-        chunks = self._select_chunks(collection)
+        chunks = self._select_chunks(collection, document_id=document_id)
         if not chunks:
             return []
         q_embedding = query_embedding or self.local_embedding(query, dimensions=self.embedding_dimensions)
@@ -337,14 +353,21 @@ class LocalRAGStore:
         *,
         top_k: int = 5,
         collection: str | None = None,
+        document_id: str | None = None,
         query_embedding: list[float] | None = None,
         rrf_k: int = 60,
     ) -> list[LocalSearchHit]:
-        bm25_hits = self.bm25_search(query, top_k=max(top_k * 4, 20), collection=collection)
+        bm25_hits = self.bm25_search(
+            query,
+            top_k=max(top_k * 4, 20),
+            collection=collection,
+            document_id=document_id,
+        )
         dense_hits = self.dense_search(
             query,
             top_k=max(top_k * 4, 20),
             collection=collection,
+            document_id=document_id,
             query_embedding=query_embedding,
         )
         fused: dict[str, dict[str, float]] = {}
@@ -445,11 +468,12 @@ class LocalRAGStore:
                 missing_sources.append({"doc_id": doc.doc_id, "source_path": str(source)})
                 continue
             try:
-                current_text, _ = self._extract_source(source)
-                current_hash = hashlib.sha256(current_text.encode("utf-8")).hexdigest()
+                current_text, current_metadata = self._extract_source(source)
+                current_hash = self._source_hash(current_text, current_metadata)
             except Exception:
                 continue
-            if doc.content_hash and current_hash != doc.content_hash:
+            expected_hash = self._expected_source_hash(doc)
+            if expected_hash and current_hash != expected_hash:
                 stale_sources.append({"doc_id": doc.doc_id, "source_path": str(source)})
         return {
             "document_count": len(docs),
@@ -583,6 +607,13 @@ class LocalRAGStore:
 
     def count_chunks(self, collection: str | None = None) -> int:
         return sum(1 for chunk in self._chunks.values() if collection is None or chunk.collection == collection)
+
+    def list_chunks(self, collection: str | None = None) -> list[LocalChunk]:
+        """Return persisted chunks for health checks and derived-index rebuilds."""
+        return sorted(
+            self._select_chunks(collection),
+            key=lambda item: (item.collection, item.document_id, item.chunk_id),
+        )
 
     def _chunk_document(self, document: LocalDocument, text: str) -> list[LocalChunk]:
         fragments = self._split_text_with_sections(text)
@@ -798,6 +829,26 @@ class LocalRAGStore:
         return extract_pdf(path).text
 
     @staticmethod
+    def _source_hash(text: str, metadata: dict[str, Any]) -> str:
+        """Fingerprint source state independently from text appended at ingest."""
+        doc_hash = str(metadata.get("doc_hash") or "").strip()
+        if doc_hash:
+            return doc_hash
+        normalized = text.strip()
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _expected_source_hash(doc: LocalDocument) -> str:
+        if doc.source_hash:
+            return doc.source_hash
+        # Legacy PDF records already persist the binary file hash in metadata.
+        doc_hash = str(doc.metadata.get("doc_hash") or "").strip()
+        if doc_hash:
+            return doc_hash
+        # Legacy text records used the normalized indexed text as content_hash.
+        return doc.content_hash
+
+    @staticmethod
     def _image_refs(text: str) -> list[str]:
         return [match.strip() for match in re.findall(r"\[IMAGE:\s*([^\]]+)\]", text)]
 
@@ -842,11 +893,17 @@ class LocalRAGStore:
     def _tokenize(cls, text: str) -> list[str]:
         return [token.lower() for token in cls._TOKEN_RE.findall(text)]
 
-    def _select_chunks(self, collection: str | None = None) -> list[LocalChunk]:
+    def _select_chunks(
+        self,
+        collection: str | None = None,
+        *,
+        document_id: str | None = None,
+    ) -> list[LocalChunk]:
         return [
             chunk
             for chunk in self._chunks.values()
-            if collection is None or chunk.collection == collection
+            if (collection is None or chunk.collection == collection)
+            and (document_id is None or chunk.document_id == document_id)
         ]
 
     @classmethod

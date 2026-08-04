@@ -29,6 +29,25 @@ def test_webui_reconnect_keeps_only_one_current_socket_and_timer() -> None:
     assert "clearTimeout(reconnectTimer);" in app_js
 
 
+def test_webui_preserves_and_typesets_latex_math() -> None:
+    index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    app_css = (STATIC_DIR / "app.css").read_text(encoding="utf-8")
+
+    assert "katex@0.18.0/dist/katex.min.css" in index_html
+    assert "katex@0.18.0/dist/katex.min.js" in index_html
+    assert "katex@0.18.0/dist/contrib/auto-render.min.js" in index_html
+    assert "function splitMathSegments(value)" in app_js
+    assert "function protectMathSegments(text)" in app_js
+    assert "html = html.split(item.token).join(renderMathSource(item.value));" in app_js
+    assert "{ left: '$$', right: '$$', display: true }" in app_js
+    assert "{ left: '$', right: '$', display: false }" in app_js
+    assert "typesetMath(dom.messages);" in app_js
+    assert "typesetMath(dom.paperReaderBody);" in app_js
+    assert "typesetMath(dom.drawerBody);" in app_js
+    assert ".markdown .katex-display, .md-doc .katex-display" in app_css
+
+
 def test_paper_batch_completion_renders_as_collapsed_process_detail() -> None:
     app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
     app_css = (STATIC_DIR / "app.css").read_text(encoding="utf-8")

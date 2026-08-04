@@ -100,6 +100,47 @@ class NamedReadOnlyTool(Tool):
         return ToolResult(tool_call_id="", name=self.name, output="ok", is_error=False)
 
 
+class AutoPaperSearchTool(Tool):
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def name(self) -> str:
+        return "paper_search"
+
+    @property
+    def description(self) -> str:
+        return "Search matching local paper evidence automatically."
+
+    @property
+    def parameters(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "top_k": {"type": "integer"},
+            },
+            "required": ["query"],
+        }
+
+    @property
+    def read_only(self) -> bool:
+        return True
+
+    def should_auto_search(self, query: str) -> bool:
+        return "Agent Memory" in query or "论文库" in query
+
+    async def execute(self, arguments, ctx):
+        from ggbot.bus.events import ToolResult
+        self.calls.append(dict(arguments))
+        return ToolResult(
+            tool_call_id="",
+            name=self.name,
+            output="Local paper evidence: memory tiers and retrieval policies.",
+            is_error=False,
+        )
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> GGBotConfig:
     cfg = GGBotConfig()
@@ -186,6 +227,50 @@ class TestBasicFlow:
         session = agent_loop.session_manager.get("cli:t1")
         assert len(session.messages) >= 4
 
+    def test_runner_uses_gateway_context_budget(
+        self,
+        agent_loop: AgentLoop,
+        reply,
+    ):
+        async def run() -> None:
+            agent_loop.consolidator = None
+            agent_loop.config.gateway.context_budget = 120
+            agent_loop.config.gateway.buffer_ratio = 0.5
+            provider = MockProvider([ChatResponse(content="done")])
+            agent_loop.provider = provider
+
+            session = agent_loop.session_manager.create_or_load(
+                "cli:configured-budget",
+                channel="cli",
+            )
+            agent_loop.session_manager.append_message(
+                session,
+                AgentMessage(role=MessageRole.USER, content="old-user-context " * 30),
+            )
+            agent_loop.session_manager.append_message(
+                session,
+                AgentMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="old-assistant-context " * 30,
+                ),
+            )
+
+            await agent_loop.run_once(
+                InboundMessage(
+                    text="current request",
+                    channel="cli",
+                    chat_id="configured-budget",
+                ),
+                reply,
+            )
+
+            sent_contents = [message.content for message in provider.calls[0]]
+            assert "current request" in sent_contents
+            assert not any("old-user-context" in content for content in sent_contents)
+            assert not any("old-assistant-context" in content for content in sent_contents)
+
+        asyncio.run(run())
+
     def test_background_message_is_durable_and_idempotent(
         self,
         agent_loop: AgentLoop,
@@ -271,9 +356,51 @@ class TestBasicFlow:
 
         asyncio.run(run())
 
+    def test_completed_turn_reflects_after_reply_and_persists_session_summary(
+        self,
+        agent_loop: AgentLoop,
+        reply,
+        collected: list,
+    ):
+        class ReflectionResult:
+            session_summary = "本会话正在比较分层记忆方案。"
+
+        class FakeSedimenter:
+            def __init__(self) -> None:
+                self.calls = []
+
+            async def sediment(self, **kwargs):
+                assert len(collected) == 1  # foreground answer was delivered first
+                self.calls.append(kwargs)
+                return ReflectionResult()
+
+        async def run() -> None:
+            sedimenter = FakeSedimenter()
+            agent_loop.conversation_memory_sedimenter = sedimenter
+            agent_loop.provider = MockProvider([
+                ChatResponse(content="我们可以设计画像、会话、RAG 和共享证据四层。"),
+            ])
+            await agent_loop.run_once(
+                InboundMessage(
+                    text="讨论一下科研分层记忆方案",
+                    channel="webui",
+                    chat_id="reflection",
+                    timestamp=1.0,
+                ),
+                reply,
+            )
+
+            session = agent_loop.session_manager.get("webui:reflection")
+            assert session is not None
+            assert session.metadata["session_summary"] == "本会话正在比较分层记忆方案。"
+            assert session.metadata["research_memory_last_turn_ref"].endswith(":1000")
+            assert len(sedimenter.calls) == 1
+
+        asyncio.run(run())
+
 
 class TestToolExposure:
-    async def _simple_trend_question_hides_slow_research_tools(
+    async def _natural_research_question_exposes_tools_without_forcing_rag(
         self,
         agent_loop: AgentLoop,
         reply,
@@ -294,17 +421,94 @@ class TestToolExposure:
 
         names = set(provider.tool_schemas[0])
         assert "echo" in names
-        assert "web_search" not in names
-        assert "web_fetch" not in names
-        assert "paper_search" not in names
-        assert "research_memory_list" not in names
+        assert "web_search" in names
+        assert "web_fetch" in names
+        assert "paper_search" in names
+        assert "research_memory_list" in names
 
-    def test_simple_trend_question_hides_slow_research_tools_sync(
+    def test_natural_research_question_exposes_tools_without_forcing_rag(
         self,
         agent_loop: AgentLoop,
         reply,
     ):
-        asyncio.run(self._simple_trend_question_hides_slow_research_tools(agent_loop, reply))
+        asyncio.run(self._natural_research_question_exposes_tools_without_forcing_rag(agent_loop, reply))
+
+    def test_matching_paper_direction_is_retrieved_before_model_reply(
+        self,
+        agent_loop: AgentLoop,
+        reply,
+    ):
+        async def run() -> None:
+            provider = MockProvider([ChatResponse(content="基于本地证据回答")])
+            paper_search = AutoPaperSearchTool()
+            agent_loop.provider = provider
+            agent_loop.tool_registry.register_many([
+                paper_search,
+                NamedReadOnlyTool("research_memory_list"),
+            ])
+
+            await agent_loop.run_once(
+                InboundMessage(
+                    text="Agent Memory 方向最近有哪些进展？",
+                    channel="webui",
+                    chat_id="auto-paper-direction",
+                ),
+                reply,
+            )
+
+            assert paper_search.calls == [{
+                "query": "Agent Memory 方向最近有哪些进展？",
+                "top_k": 8,
+            }]
+            assert provider.calls[0][-1].role == MessageRole.USER
+            assert "<local_paper_library_evidence>" in provider.calls[0][-1].content
+            assert "Local paper evidence" in provider.calls[0][-1].content
+            assert provider.calls[0][-1].content.endswith(
+                "Agent Memory 方向最近有哪些进展？"
+            )
+            assert not any(message.tool_calls for message in provider.calls[0])
+            session = agent_loop.session_manager.get("webui:auto-paper-direction")
+            assert session is not None
+            assert all(
+                "<local_paper_library_evidence>" not in message.content
+                for message in session.messages
+            )
+
+        asyncio.run(run())
+
+    def test_paper_followup_reuses_previous_question_for_automatic_search(
+        self,
+        agent_loop: AgentLoop,
+        reply,
+    ):
+        async def run() -> None:
+            provider = MockProvider([
+                ChatResponse(content="第一轮回答"),
+                ChatResponse(content="第二轮回答"),
+            ])
+            paper_search = AutoPaperSearchTool()
+            agent_loop.provider = provider
+            agent_loop.tool_registry.register(paper_search)
+            chat_id = "auto-paper-followup"
+
+            await agent_loop.run_once(
+                InboundMessage(
+                    text="论文库中的 Agent Memory 方向有哪些工作？",
+                    channel="webui",
+                    chat_id=chat_id,
+                ),
+                reply,
+            )
+            await agent_loop.run_once(
+                InboundMessage(text="第二篇呢？", channel="webui", chat_id=chat_id),
+                reply,
+            )
+
+            assert len(paper_search.calls) == 2
+            assert "论文库中的 Agent Memory" in paper_search.calls[1]["query"]
+            assert "Follow-up question: 第二篇呢？" in paper_search.calls[1]["query"]
+
+        asyncio.run(run())
 
     async def _explicit_search_request_exposes_research_tools(
         self,
@@ -381,6 +585,63 @@ class TestToolExposure:
         inbound = InboundMessage(text=text, channel="webui", chat_id="ordinary")
 
         assert AgentLoop._should_expose_research_tools(inbound) is False
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "现在开始执行全库重建",
+            "修复当前 Chroma 索引",
+            "检查向量库健康状态",
+            "调用 paper_rag_reindex，全库重建",
+            "please run watcher_report_save",
+        ],
+    )
+    def test_explicit_research_maintenance_never_misses_tool_exposure(
+        self,
+        text: str,
+    ):
+        inbound = InboundMessage(text=text, channel="webui", chat_id="maintenance")
+
+        assert AgentLoop._should_expose_research_tools(inbound) is True
+
+    def test_rag_health_and_rebuild_tools_remain_visible_for_ordinary_wording(
+        self,
+        agent_loop: AgentLoop,
+    ):
+        agent_loop.tool_registry.register_many([
+            NamedReadOnlyTool("paper_search"),
+            NamedReadOnlyTool("paper_rag_status"),
+            NamedReadOnlyTool("paper_rag_reindex"),
+        ])
+
+        registry = agent_loop._tool_registry_for_run(
+            InboundMessage(text="你好", channel="webui", chat_id="ordinary")
+        )
+        names = set(registry.list_tools())
+
+        assert "paper_rag_status" in names
+        assert "paper_rag_reindex" in names
+        assert "paper_search" not in names
+
+    def test_full_library_rebuild_wording_exposes_complete_research_registry(
+        self,
+        agent_loop: AgentLoop,
+    ):
+        agent_loop.tool_registry.register_many([
+            NamedReadOnlyTool("paper_search"),
+            NamedReadOnlyTool("paper_rag_reindex"),
+            NamedReadOnlyTool("research_memory_list"),
+        ])
+
+        registry = agent_loop._tool_registry_for_run(
+            InboundMessage(
+                text="现在开始执行全库重建",
+                channel="webui",
+                chat_id="full-rebuild",
+            )
+        )
+
+        assert registry is agent_loop.tool_registry
 
     async def _research_followup_inherits_recent_tool_exposure(
         self,

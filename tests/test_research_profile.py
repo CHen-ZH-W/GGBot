@@ -100,6 +100,32 @@ notes: prefer reproducible experiments
     assert "feature circuits" in block
 
 
+def test_conversation_updates_use_learned_overlay_without_rewriting_manual_yaml(tmp_path: Path):
+    path = tmp_path / "profile.yaml"
+    original = "interests:\n  - information retrieval\nwatcher_sources: []\n"
+    path.write_text(original, encoding="utf-8")
+    profile = ResearchProfile(path)
+
+    changed = profile.apply_updates({
+        "interests": ["Agent Memory", "information retrieval"],
+        "preferred_methods": ["controlled ablation"],
+        "active_projects": [{
+            "name": "Layered Memory",
+            "description": "Connect conversations and shared evidence",
+            "status": "active",
+        }],
+    })
+
+    assert path.read_text(encoding="utf-8") == original
+    assert changed["interests"] == ["Agent Memory"]
+    assert (tmp_path / "learned_profile.json").exists()
+    assert profile.interests == ["information retrieval", "Agent Memory"]
+    assert "controlled ablation" in profile.to_prompt_block()
+
+    reloaded = ResearchProfile(path)
+    assert reloaded.active_projects[0]["name"] == "Layered Memory"
+
+
 def test_watcher_sources_are_empty_until_explicitly_configured(tmp_path: Path):
     profile = ResearchProfile(tmp_path / "profile.yaml")
 

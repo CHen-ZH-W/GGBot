@@ -98,7 +98,7 @@ def _build_gateway(config_path: str | None = None):
     consolidator = Consolidator(
         provider=provider,
         store=store,
-        context_budget=getattr(config.gateway, "context_budget", 200000),
+        context_budget=getattr(config.gateway, "effective_context_budget", 65536),
         keep_recent_tokens=getattr(config.gateway, "keep_recent_tokens", 20000),
         buffer_ratio=getattr(config.gateway, "buffer_ratio", 0.85),
     )

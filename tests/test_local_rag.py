@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -24,15 +25,19 @@ from ggbot.research.papers.tools import (
     PaperBatchStatusTool,
     PaperCollectionListTool,
     PaperIngestTool,
+    PaperRAGStatusTool,
+    PaperReadTool,
     PaperSearchTool,
+    create_paper_tools,
 )
 from ggbot.research.pdf import extract_pdf
 from ggbot.research.rag.client import RAGClient
 from ggbot.research.rag.embeddings import EmbeddingProvider
-from ggbot.research.rag.local import LocalRAGStore
+from ggbot.research.rag.local import LocalChunk, LocalRAGStore
 from ggbot.research.rag.query import QueryProcessor
-from ggbot.research.rag.vector import VectorSearchHit
+from ggbot.research.rag.vector import ChromaVectorIndex, VectorSearchHit
 from ggbot.tools.base import ToolContext
+from ggbot.tools.registry import ToolRegistry
 
 
 class StaticChatProvider:
@@ -92,6 +97,286 @@ def test_local_rag_ingests_and_searches_text_file(tmp_path: Path):
     assert hits[0].document_id == doc.doc_id
     assert "hybrid retrieval" in hits[0].text.lower()
     assert collections == [{"name": "papers", "document_count": 1, "chunk_count": store.count_chunks("papers")}]
+
+
+def test_rag_search_preserves_explicit_empty_collection(tmp_path: Path):
+    client = RAGClient(workspace=tmp_path)
+
+    async def _run():
+        await client.ingest_text(
+            "shared marker from the unclassified document",
+            document_id="unclassified",
+            collection="",
+        )
+        await client.ingest_text(
+            "shared marker from a classified document",
+            document_id="classified",
+            collection="papers",
+        )
+        return await client.search("shared marker", collection="", mode="bm25")
+
+    results = asyncio.run(_run())
+
+    assert [result.document_id for result in results] == ["unclassified"]
+
+
+def test_all_paper_tool_schemas_build_with_paper_read_pagination(tmp_path: Path):
+    registry = ToolRegistry()
+    registry.register_many(
+        create_paper_tools(PaperStore(tmp_path), RAGClient(workspace=tmp_path))
+    )
+
+    schemas = registry.get_schemas()
+    paper_search = next(schema for schema in schemas if schema["name"] == "paper_search")
+    paper_read = next(schema for schema in schemas if schema["name"] == "paper_read")
+    search_top_k = paper_search["parameters"]["properties"]["top_k"]
+    page_size = paper_read["parameters"]["properties"]["page_size"]
+    query = paper_read["parameters"]["properties"]["query"]
+    top_k = paper_read["parameters"]["properties"]["top_k"]
+    aspects = paper_read["parameters"]["properties"]["aspects"]
+    cursor = paper_read["parameters"]["properties"]["cursor"]
+    excluded = paper_read["parameters"]["properties"]["exclude_chunk_ids"]
+
+    assert page_size == {
+        "type": "integer",
+        "description": (
+            "Characters per full-body page when query is omitted "
+            "(default 12000, min 100, max 50000). Keep it unchanged across pages."
+        ),
+        "default": 12000,
+        "minimum": 100,
+        "maximum": 50000,
+    }
+    assert "document-scoped RAG" in query["description"]
+    assert top_k["default"] == 5
+    assert top_k["maximum"] == 8
+    assert aspects["maxItems"] == 4
+    assert cursor["default"] == 0
+    assert excluded["maxItems"] == 64
+    assert search_top_k == {
+        "type": "integer",
+        "description": "Maximum distinct papers (default 5, max 10).",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 10,
+    }
+
+
+def test_paper_read_returns_source_body_and_character_pages(tmp_path: Path):
+    source = tmp_path / "long-paper.md"
+    body = "FIRST_MARKER\n" + ("a" * 140) + "\nSECOND_MARKER\n" + ("b" * 140)
+    source.write_text(body, encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
+    paper_store.add(Paper(
+        paper_id="paper-page-test",
+        title="Paged Paper",
+        pdf_path=str(source),
+        collection="papers",
+    ))
+    tool = PaperReadTool(paper_store)
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    async def _run():
+        first = await tool.execute(
+            {"paper_id": "paper-page-test", "page": 1, "page_size": 150},
+            ctx,
+        )
+        second = await tool.execute(
+            {"paper_id": "paper-page-test", "page": 2, "page_size": 150},
+            ctx,
+        )
+        invalid = await tool.execute(
+            {"paper_id": "paper-page-test", "page": 99, "page_size": 150},
+            ctx,
+        )
+        return first, second, invalid
+
+    first, second, invalid = asyncio.run(_run())
+
+    assert not first.is_error
+    assert f"**Source Path**: {source}" in first.output
+    assert "**Content Source**: original Markdown file" in first.output
+    assert "**Body Page**: 1/3" in first.output
+    assert "FIRST_MARKER" in first.output
+    assert "SECOND_MARKER" not in first.output
+    assert "page=2, page_size=150; do not change page_size" in first.output
+    assert not second.is_error
+    assert "**Body Page**: 2/3" in second.output
+    assert "SECOND_MARKER" in second.output
+    assert invalid.is_error
+    assert "Valid pages: 1-3" in invalid.output
+
+
+def test_paper_read_uses_rag_body_and_reports_indexed_source_path(tmp_path: Path):
+    paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
+    paper_store.add(Paper(
+        paper_id="rag-body-test",
+        title="Indexed Paper",
+        pdf_path=str(tmp_path / "missing-original.pdf"),
+        collection="papers",
+    ))
+    rag_client = RAGClient(workspace=tmp_path)
+    rag_client.store.ingest_text(
+        "# Indexed body\n\nThe full method and formula are available here.",
+        collection="papers",
+        document_id="rag-body-test",
+        title="Indexed Paper",
+        source_path=str(tmp_path / "parsed-source.md"),
+    )
+    tool = PaperReadTool(paper_store, rag_client)
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    result = asyncio.run(tool.execute({"paper_id": "rag-body-test"}, ctx))
+
+    assert not result.is_error
+    assert "**Content Source**: RAG indexed text" in result.output
+    assert f"**Indexed Source Path**: {tmp_path / 'parsed-source.md'}" in result.output
+    assert "The full method and formula are available here." in result.output
+
+
+def test_paper_read_query_returns_only_document_scoped_relevant_chunks(tmp_path: Path):
+    paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
+    paper_store.add(Paper(
+        paper_id="target-paper",
+        title="Target Paper",
+        pdf_path=str(tmp_path / "missing-target.pdf"),
+        collection="papers",
+    ))
+    rag_client = RAGClient(workspace=tmp_path)
+    rag_client.store.ingest_text(
+        (
+            "# Method\n\nBoundary-aware score refinement uses prototype distance. "
+            "The main formula combines local anomaly scores.\n\n"
+            "# Unrelated Appendix\n\nThis appendix discusses deployment hardware only."
+        ),
+        collection="papers",
+        document_id="target-paper",
+        title="Target Paper",
+        source_path=str(tmp_path / "target.md"),
+    )
+    rag_client.store.ingest_text(
+        "Boundary score formula " * 200,
+        collection="papers",
+        document_id="competing-paper",
+        title="Competing Paper",
+    )
+    tool = PaperReadTool(paper_store, rag_client)
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    result = asyncio.run(tool.execute(
+        {
+            "paper_id": "target-paper",
+            "query": "boundary score formula",
+            "top_k": 3,
+            "include_neighbors": False,
+        },
+        ctx,
+    ))
+    with_neighbors = asyncio.run(tool.execute(
+        {
+            "paper_id": "target-paper",
+            "query": "boundary score formula",
+            "top_k": 1,
+        },
+        ctx,
+    ))
+
+    assert not result.is_error
+    assert "**Content Source**: document-scoped RAG relevant chunks" in result.output
+    assert "Boundary-aware score refinement" in result.output
+    assert "deployment hardware" not in result.output
+    assert "competing-paper" not in result.output
+    assert "**Indexed Source Path**" in result.output
+    assert not with_neighbors.is_error
+    assert "### Adjacent Context" in with_neighbors.output
+    assert "deployment hardware" in with_neighbors.output
+
+
+def test_paper_read_query_paginates_all_relevant_chunks_without_duplicates(tmp_path: Path):
+    class PaginatedPaperRAG:
+        def __init__(self):
+            self.queries: list[str] = []
+            self.results = [
+                SimpleNamespace(
+                    chunk_id=f"chunk-{index}",
+                    document_id="paged-paper",
+                    text=f"Evidence block {index}",
+                    score=1.0 - index * 0.05,
+                    page=None,
+                    metadata={
+                        "section": f"Section {index}",
+                        "citation": f"Paged Paper § Section {index}",
+                        "chunk_index": index,
+                    },
+                    bm25_score=0.5,
+                    dense_score=0.5,
+                    rrf_score=0.03,
+                )
+                for index in range(12)
+            ]
+
+        async def search(self, **kwargs):
+            self.queries.append(kwargs["query"])
+            return self.results[:kwargs["top_k"]]
+
+        async def get_document_summary(self, *args, **kwargs):
+            return SimpleNamespace(source_path="paged.md", chunk_count=len(self.results))
+
+        async def get_document_chunks(self, *args, **kwargs):
+            return []
+
+    paper_store = PaperStore(tmp_path)
+    paper_store.create_collection("papers")
+    paper_store.add(Paper(
+        paper_id="paged-paper",
+        title="Paged Paper",
+        collection="papers",
+    ))
+    rag = PaginatedPaperRAG()
+    tool = PaperReadTool(paper_store, rag)
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:paged")
+
+    async def _page(cursor: int, excluded: list[str]):
+        return await tool.execute(
+            {
+                "paper_id": "paged-paper",
+                "query": "complete comparison",
+                "aspects": ["method formulas", "experiments limitations"],
+                "top_k": 4,
+                "cursor": cursor,
+                "exclude_chunk_ids": excluded,
+                "include_neighbors": False,
+            },
+            ctx,
+        )
+
+    first = asyncio.run(_page(0, []))
+    second = asyncio.run(_page(4, [f"chunk-{index}" for index in range(4)]))
+    third = asyncio.run(_page(8, [f"chunk-{index}" for index in range(8)]))
+
+    assert "**Has More**: true" in first.output
+    assert "**Indexed Chunks**: 12" in first.output
+    assert "**Candidate Chunks**: 12" in first.output
+    assert "**Next Cursor**: 4" in first.output
+    assert "**Next Cursor**: 8" in second.output
+    assert "**Has More**: false" in third.output
+    for index, output in enumerate((first.output, second.output, third.output)):
+        for chunk_index in range(index * 4, index * 4 + 4):
+            assert f"**Chunk ID**: chunk-{chunk_index}" in output
+    combined = "\n".join((first.output, second.output, third.output))
+    combined_lines = combined.splitlines()
+    assert all(
+        combined_lines.count(f"**Chunk ID**: chunk-{index}") == 1
+        for index in range(12)
+    )
+    assert set(rag.queries) == {
+        "complete comparison",
+        "method formulas",
+        "experiments limitations",
+    }
 
 
 def test_local_rag_remove_document_removes_chunks(tmp_path: Path):
@@ -339,6 +624,107 @@ def test_rag_stats_reindex_and_evaluate(tmp_path: Path):
     assert fresh["chunk_overlap"] == 200
 
 
+def test_rag_stats_ignores_text_boundary_whitespace(tmp_path: Path):
+    source = tmp_path / "source.md"
+    source.write_text("# Source\n\nStable text.\n", encoding="utf-8")
+    store = LocalRAGStore(tmp_path)
+
+    document = store.ingest_path(source, document_id="paper-1")
+    source.write_text("\n# Source\n\nStable text.\n\n", encoding="utf-8")
+    reloaded = LocalRAGStore(tmp_path)
+
+    assert document.source_hash
+    assert reloaded.stats()["stale_sources"] == []
+
+
+def test_rag_stats_supports_legacy_text_record_without_source_hash(tmp_path: Path):
+    source = tmp_path / "source.md"
+    source.write_text("# Source\n\nStable text.\n", encoding="utf-8")
+    store = LocalRAGStore(tmp_path)
+    store.ingest_path(source, document_id="paper-1")
+    documents_path = tmp_path / "research" / "rag" / "documents.jsonl"
+    record = json.loads(documents_path.read_text(encoding="utf-8"))
+    record.pop("source_hash")
+    documents_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    legacy_store = LocalRAGStore(tmp_path)
+
+    assert legacy_store.stats()["stale_sources"] == []
+
+
+def test_rag_stats_tracks_source_separately_from_appended_text(tmp_path: Path):
+    source = tmp_path / "source.md"
+    source.write_text("# Source\n\nStable text.\n", encoding="utf-8")
+    store = LocalRAGStore(tmp_path)
+
+    document = store.ingest_path(
+        source,
+        document_id="paper-1",
+        appended_text="<image_captions>described figure</image_captions>",
+    )
+
+    assert document.source_hash != document.content_hash
+    assert store.stats()["stale_sources"] == []
+
+    source.write_text("# Source\n\nChanged text.\n", encoding="utf-8")
+    assert store.stats()["stale_sources"] == [
+        {"doc_id": "paper-1", "source_path": str(source)}
+    ]
+
+
+def test_rag_stats_uses_pdf_binary_hash_not_extraction_output(
+    tmp_path: Path,
+    monkeypatch,
+):
+    source = tmp_path / "source.pdf"
+    source.write_bytes(b"stable pdf bytes")
+    store = LocalRAGStore(tmp_path)
+    extracted_text = ["First extraction output"]
+
+    def _extract(path: Path):
+        return extracted_text[0], {
+            "doc_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "pdf_extraction_backend": "test",
+        }
+
+    monkeypatch.setattr(store, "_extract_source", _extract)
+    document = store.ingest_path(
+        source,
+        document_id="paper-1",
+        appended_text="<image_captions>described figure</image_captions>",
+    )
+
+    extracted_text[0] = "Different extraction output from the same PDF"
+    assert document.source_hash == document.metadata["doc_hash"]
+    assert store.stats()["stale_sources"] == []
+
+    source.write_bytes(b"changed pdf bytes")
+    assert store.stats()["stale_sources"] == [
+        {"doc_id": "paper-1", "source_path": str(source)}
+    ]
+
+
+def test_paper_rag_status_reports_source_totals_and_truncation():
+    class _RAG:
+        async def stats(self, collection=None):
+            return {
+                "document_count": 27,
+                "chunk_count": 27,
+                "embedded_chunk_count": 27,
+                "embedding_coverage": 1.0,
+                "stale_sources": [
+                    {"doc_id": f"paper-{index}", "source_path": f"source-{index}.md"}
+                    for index in range(27)
+                ],
+                "missing_sources": [],
+            }
+
+    result = asyncio.run(PaperRAGStatusTool(_RAG()).execute({}, None))
+
+    assert "## Stale Sources (27; path exists, source fingerprint changed)" in result.output
+    assert "- ... 7 more not shown" in result.output
+
+
 def test_paper_ingest_indexes_local_file_for_paper_search(tmp_path: Path):
     source = tmp_path / "rag-note.md"
     source.write_text(
@@ -377,6 +763,93 @@ def test_paper_ingest_indexes_local_file_for_paper_search(tmp_path: Path):
     assert "Paper Search Results" in search_result.output
     assert "external retrieval server" in search_result.output
     assert "BM25=" in search_result.output
+
+
+def test_paper_search_returns_one_best_chunk_per_document(tmp_path: Path):
+    class DuplicateChunkRAG:
+        def __init__(self):
+            self.top_k = 0
+
+        async def search(self, **kwargs):
+            self.top_k = kwargs["top_k"]
+            base = {
+                "score": 0.8,
+                "page": None,
+                "metadata": {},
+                "bm25_score": 0.4,
+                "dense_score": 0.7,
+                "rrf_score": 0.03,
+            }
+            return [
+                SimpleNamespace(
+                    **base,
+                    chunk_id="a-1",
+                    document_id="paper-a",
+                    text="best chunk from A",
+                ),
+                SimpleNamespace(
+                    **base,
+                    chunk_id="a-2",
+                    document_id="paper-a",
+                    text="duplicate chunk from A",
+                ),
+                SimpleNamespace(
+                    **base,
+                    chunk_id="b-1",
+                    document_id="paper-b",
+                    text="best chunk from B",
+                ),
+            ]
+
+    rag = DuplicateChunkRAG()
+    tool = PaperSearchTool(PaperStore(tmp_path), rag)
+    result = asyncio.run(tool.execute(
+        {"query": "point cloud anomaly", "top_k": 2},
+        ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test"),
+    ))
+
+    assert not result.is_error
+    assert rag.top_k == 6
+    assert "## 1. paper-a" in result.output
+    assert "## 2. paper-b" in result.output
+    assert "duplicate chunk from A" not in result.output
+
+
+def test_paper_search_auto_routes_explicit_and_library_matching_questions(tmp_path: Path):
+    paper_store = PaperStore(tmp_path)
+    paper_store.add(Paper(
+        paper_id="memory-paper",
+        title="Memory Layers for Autonomous Agents",
+        tags=["Agent Memory", "long-term memory"],
+        extra={"topic_tags": ["memory architecture"]},
+    ))
+    search_tool = PaperSearchTool(paper_store)
+
+    assert search_tool.should_auto_search("论文库中这个方向有哪些代表工作？") is True
+    assert search_tool.should_auto_search("Agent Memory 最近有哪些研究进展？") is True
+    assert search_tool.should_auto_search("Memory Layers 这篇论文的方法是什么？") is True
+    assert search_tool.should_auto_search("帮我写一个 Python 排序函数") is False
+    assert search_tool.should_auto_search("把这篇论文移动到另一个分类") is False
+
+    metadata_result = asyncio.run(search_tool.execute(
+        {"query": "Agent Memory 最近有哪些研究进展？"},
+        ToolContext(workspace=tmp_path, channel="cli", session_key="cli:routing"),
+    ))
+    assert metadata_result.is_error is True
+    assert "automatic metadata/BM25 fallback is disabled" in metadata_result.output
+
+    class BrokenRAG:
+        async def search(self, **kwargs):
+            raise RuntimeError("embedding unavailable")
+
+    failed_rag_result = asyncio.run(PaperSearchTool(paper_store, BrokenRAG()).execute(
+        {"query": "Agent Memory 最近有哪些研究进展？"},
+        ToolContext(workspace=tmp_path, channel="cli", session_key="cli:routing"),
+    ))
+    assert failed_rag_result.is_error is True
+    assert "Full-text RAG query failed (RuntimeError: embedding unavailable)" in failed_rag_result.output
+    assert "No BM25, local-vector, or metadata fallback was used" in failed_rag_result.output
+    assert "Memory Layers for Autonomous Agents" not in failed_rag_result.output
 
 
 def test_paper_ingest_uses_only_existing_collection_ids(tmp_path: Path):
@@ -2202,6 +2675,7 @@ class FakeVectorIndex:
         self.upserted: list[Any] = []
         self.deleted: list[tuple[str, str | None]] = []
         self.searched_collections: list[list[str]] = []
+        self.searched_document_ids: list[str | None] = []
 
     @property
     def available(self) -> bool:
@@ -2214,12 +2688,21 @@ class FakeVectorIndex:
     def upsert_chunks(self, chunks: list[Any]) -> None:
         self.upserted.extend(chunks)
 
-    def search(self, query_embedding: list[float], *, top_k: int, collections: list[str]):
+    def search(
+        self,
+        query_embedding: list[float],
+        *,
+        top_k: int,
+        collections: list[str],
+        document_id: str | None = None,
+    ):
         self.searched_collections.append(list(collections))
+        self.searched_document_ids.append(document_id)
         return [
             VectorSearchHit(chunk_id=chunk.chunk_id, score=0.99, metadata=chunk.metadata)
             for chunk in self.upserted
             if chunk.collection in collections
+            and (document_id is None or chunk.document_id == document_id)
         ][:top_k]
 
     def delete_document(self, doc_id: str, *, collection: str | None = None) -> None:
@@ -2243,6 +2726,125 @@ class UpsertFailingVectorIndex(FakeVectorIndex):
 class DeleteFailingVectorIndex(FakeVectorIndex):
     def delete_document(self, doc_id: str, *, collection: str | None = None) -> None:
         raise RuntimeError("chroma delete failed")
+
+
+class SearchFailingVectorIndex(FakeVectorIndex):
+    def search(self, query_embedding: list[float], *, top_k: int, collections: list[str]):
+        raise RuntimeError("hnsw segment unreadable")
+
+
+class RebuildableVectorIndex(FakeVectorIndex):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rebuild_calls: list[dict[str, Any]] = []
+
+    def health_check(self, chunks: list[Any], *, collection: str | None = None):
+        selected = [
+            chunk for chunk in chunks
+            if collection is None or chunk.collection == collection
+        ]
+        return {
+            "healthy": True,
+            "probe_performed": True,
+            "collections": [],
+            "chunk_count": len(selected),
+            "redundant_collections": [],
+        }
+
+    def rebuild(self, chunks: list[Any], *, collection: str | None = None):
+        selected = [
+            chunk for chunk in chunks
+            if collection is None or chunk.collection == collection
+        ]
+        self.rebuild_calls.append({"collection": collection, "chunks": list(selected)})
+        return {
+            "rebuilt": True,
+            "removed_collections": ["ggbot_rag_legacy"],
+            "promoted_collections": ["ggbot_rag_rebuilt"],
+            "health": self.health_check(selected, collection=collection),
+        }
+
+
+class FakeChromaCollection:
+    def __init__(self, client: FakeChromaClient, name: str, metadata: dict[str, Any] | None = None):
+        self.client = client
+        self.name = name
+        self.metadata = metadata or {}
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.query_error = ""
+
+    def upsert(self, *, ids, embeddings, documents, metadatas):
+        for chunk_id, embedding, document, metadata in zip(ids, embeddings, documents, metadatas):
+            self.rows[str(chunk_id)] = {
+                "embedding": embedding,
+                "document": document,
+                "metadata": metadata,
+            }
+
+    def count(self):
+        return len(self.rows)
+
+    def query(self, **kwargs):
+        if self.query_error:
+            raise RuntimeError(self.query_error)
+        where = kwargs.get("where") or {}
+        rows = [
+            (chunk_id, row)
+            for chunk_id, row in self.rows.items()
+            if all(row["metadata"].get(key) == value for key, value in where.items())
+        ]
+        ids = [chunk_id for chunk_id, _ in rows[:int(kwargs.get("n_results", 1))]]
+        return {
+            "ids": [ids],
+            "distances": [[0.0] * len(ids)],
+            "metadatas": [[self.rows[item]["metadata"] for item in ids]],
+        }
+
+    def delete(self, *, where):
+        document_id = where.get("document_id")
+        self.rows = {
+            key: value
+            for key, value in self.rows.items()
+            if value["metadata"].get("document_id") != document_id
+        }
+
+    def modify(self, *, name, metadata):
+        self.client.collections.pop(self.name)
+        self.name = name
+        self.metadata = metadata
+        self.client.collections[name] = self
+
+
+class FakeChromaClient:
+    def __init__(self):
+        self.collections: dict[str, FakeChromaCollection] = {}
+
+    def create_collection(self, *, name, metadata=None):
+        if name in self.collections:
+            raise RuntimeError(f"collection {name} already exists")
+        collection = FakeChromaCollection(self, name, metadata)
+        self.collections[name] = collection
+        return collection
+
+    def get_or_create_collection(self, *, name, metadata=None):
+        return self.collections.get(name) or self.create_collection(name=name, metadata=metadata)
+
+    def get_collection(self, *, name):
+        if name not in self.collections:
+            raise RuntimeError(f"collection {name} not found")
+        return self.collections[name]
+
+    def list_collections(self, limit=None, offset=None):
+        values = list(self.collections.values())
+        start = int(offset or 0)
+        if limit is None:
+            return values[start:]
+        return values[start:start + int(limit)]
+
+    def delete_collection(self, *, name):
+        if name not in self.collections:
+            raise RuntimeError(f"collection {name} not found")
+        self.collections.pop(name)
 
 
 def test_rag_client_uses_supplied_embedding_provider(tmp_path: Path):
@@ -2288,6 +2890,40 @@ def test_rag_client_uses_chroma_vector_index_when_available(tmp_path: Path):
     assert stats["vector_store"]["provider"] == "chroma"
     assert removed is True
     assert vector_index.deleted == [("vector-doc", None)]
+
+
+def test_rag_client_scopes_chroma_search_to_one_document(tmp_path: Path):
+    vector_index = FakeVectorIndex()
+    client = RAGClient(
+        workspace=tmp_path,
+        embedding_provider=StaticEmbeddingProvider(),
+        vector_index=vector_index,
+    )
+    client.vector_store_provider = "chroma"
+
+    async def _run():
+        await client.ingest_text(
+            "Target formula and method.",
+            document_id="target-doc",
+            collection="papers",
+        )
+        await client.ingest_text(
+            "Other formula and method.",
+            document_id="other-doc",
+            collection="papers",
+        )
+        return await client.search(
+            "formula method",
+            collection="papers",
+            document_id="target-doc",
+            mode="hybrid",
+        )
+
+    hits = asyncio.run(_run())
+
+    assert hits
+    assert {hit.document_id for hit in hits} == {"target-doc"}
+    assert vector_index.searched_document_ids[-1] == "target-doc"
 
 
 def test_rag_client_queries_vector_index_for_unclassified_collection(tmp_path: Path):
@@ -2400,6 +3036,431 @@ def test_rag_client_reindex_cleans_existing_vector_entries_before_upsert(tmp_pat
 
     assert result["indexed"] is True
     assert ("reindex-doc", None) in vector_index.deleted
+
+
+def test_rag_client_does_not_fallback_when_chroma_query_fails(tmp_path: Path):
+    client = RAGClient(
+        workspace=tmp_path,
+        embedding_provider=StaticEmbeddingProvider(),
+        vector_index=SearchFailingVectorIndex(),
+    )
+    client.vector_store_provider = "chroma"
+
+    async def _run():
+        await client.ingest_text(
+            "BM25 could find this exact fallback marker.",
+            document_id="strict-rag",
+            collection="papers",
+        )
+        return await client.search("fallback marker", mode="hybrid")
+
+    with pytest.raises(RuntimeError, match="hnsw segment unreadable"):
+        asyncio.run(_run())
+
+
+def test_rag_client_reindex_reports_vector_delete_and_upsert_failures(tmp_path: Path):
+    source = tmp_path / "strict-reindex.md"
+    source.write_text("# Strict reindex\n\nOriginal text.", encoding="utf-8")
+
+    async def _run(vector_index: FakeVectorIndex):
+        client = RAGClient(
+            workspace=tmp_path,
+            embedding_provider=StaticEmbeddingProvider(),
+            vector_index=vector_index,
+        )
+        client.vector_store_provider = "chroma"
+        await client.ingest_path(
+            source,
+            document_id="strict-reindex",
+            collection="papers",
+        )
+        source.write_text("# Strict reindex\n\nUpdated text.", encoding="utf-8")
+        return await client.reindex_document("strict-reindex", collection="papers")
+
+    delete_result = asyncio.run(_run(DeleteFailingVectorIndex()))
+    assert delete_result["indexed"] is False
+    assert "chroma delete failed" in delete_result["error"]
+
+    source.write_text("# Strict reindex\n\nOriginal text.", encoding="utf-8")
+    upsert_result = asyncio.run(_run(UpsertFailingVectorIndex()))
+    assert upsert_result["indexed"] is False
+    assert "chroma upsert failed" in upsert_result["error"]
+
+
+def test_rag_client_rebuilds_collection_and_all_from_local_chunks(tmp_path: Path):
+    vector_index = RebuildableVectorIndex()
+    client = RAGClient(
+        workspace=tmp_path,
+        embedding_provider=StaticEmbeddingProvider(),
+        vector_index=vector_index,
+    )
+    client.vector_store_provider = "chroma"
+
+    async def _run():
+        await client.ingest_text("Collection A text.", document_id="a", collection="a")
+        await client.ingest_text("Collection B text.", document_id="b", collection="b")
+        scoped = await client.rebuild_vector_index(collection="a")
+        full = await client.rebuild_vector_index()
+        return scoped, full
+
+    scoped, full = asyncio.run(_run())
+
+    assert scoped["rebuilt"] is True
+    assert scoped["document_count"] == 1
+    assert {chunk.collection for chunk in vector_index.rebuild_calls[0]["chunks"]} == {"a"}
+    assert full["rebuilt"] is True
+    assert full["document_count"] == 2
+    assert {chunk.collection for chunk in vector_index.rebuild_calls[1]["chunks"]} == {"a", "b"}
+    assert full["removed_collections"] == ["ggbot_rag_legacy"]
+
+
+def test_rag_rebuild_recovers_papers_missing_from_local_rag(tmp_path: Path):
+    source = tmp_path / "managed-paper.md"
+    source.write_text("# Recovered paper\n\nFull text evidence.", encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    paper_store.add(Paper(
+        paper_id="recovered-paper",
+        title="Recovered Paper",
+        pdf_path=str(source),
+    ))
+    vector_index = RebuildableVectorIndex()
+    client = RAGClient(
+        workspace=tmp_path,
+        embedding_provider=StaticEmbeddingProvider(),
+        vector_index=vector_index,
+    )
+    client.vector_store_provider = "chroma"
+
+    result = asyncio.run(client.rebuild_vector_index(papers=paper_store.list()))
+
+    assert result["rebuilt"] is True
+    assert result["recovery"]["recovered"] == 1
+    assert result["recovery"]["recovered_paper_ids"] == ["recovered-paper"]
+    assert client.store.get_document_summary("recovered-paper") is not None
+    assert {chunk.document_id for chunk in vector_index.rebuild_calls[0]["chunks"]} == {
+        "recovered-paper"
+    }
+
+
+def test_rag_rebuild_stops_before_chroma_replacement_when_recorded_source_is_missing(
+    tmp_path: Path,
+):
+    paper_store = PaperStore(tmp_path)
+    paper_store.add(Paper(
+        paper_id="missing-paper",
+        title="Missing Paper",
+        pdf_path=str(tmp_path / "missing.pdf"),
+    ))
+    vector_index = RebuildableVectorIndex()
+    client = RAGClient(
+        workspace=tmp_path,
+        embedding_provider=StaticEmbeddingProvider(),
+        vector_index=vector_index,
+    )
+    client.vector_store_provider = "chroma"
+
+    result = asyncio.run(client.rebuild_vector_index(papers=paper_store.list()))
+
+    assert result["rebuilt"] is False
+    assert result["recovery"]["failed"] == 1
+    assert "recorded source file is missing" in result["error"]
+    assert vector_index.rebuild_calls == []
+
+
+def test_chroma_health_probe_reads_hnsw_and_detects_damage(tmp_path: Path):
+    rag = RAGClient(workspace=tmp_path, embedding_provider=StaticEmbeddingProvider())
+    asyncio.run(rag.ingest_text("Health probe text.", document_id="health", collection="papers"))
+    chunks = rag.store.list_chunks(collection="papers")
+    index = ChromaVectorIndex(tmp_path)
+    fake_client = FakeChromaClient()
+    index._client = fake_client
+    collection = fake_client.create_collection(
+        name=index._chroma_collection_name("papers"),
+        metadata={"ggbot_collection": "papers"},
+    )
+    index._upsert_collection(collection, chunks)
+    collection.query_error = "hnsw segment unreadable"
+
+    health = index.health_check(chunks, collection="papers")
+
+    assert health["probe_performed"] is True
+    assert health["healthy"] is False
+    assert "hnsw segment unreadable" in health["collections"][0]["error"]
+
+
+def test_chroma_search_applies_document_id_filter(tmp_path: Path):
+    rag = RAGClient(workspace=tmp_path, embedding_provider=StaticEmbeddingProvider())
+
+    async def _ingest():
+        await rag.ingest_text("Target evidence.", document_id="target", collection="papers")
+        await rag.ingest_text("Other evidence.", document_id="other", collection="papers")
+
+    asyncio.run(_ingest())
+    chunks = rag.store.list_chunks(collection="papers")
+    index = ChromaVectorIndex(tmp_path)
+    fake_client = FakeChromaClient()
+    index._client = fake_client
+    collection = fake_client.create_collection(
+        name=index._chroma_collection_name("papers"),
+        metadata={"ggbot_collection": "papers"},
+    )
+    index._upsert_collection(collection, chunks)
+
+    hits = index.search(
+        [1.0, 0.0],
+        top_k=5,
+        collections=["papers"],
+        document_id="target",
+    )
+
+    assert hits
+    assert {hit.metadata["document_id"] for hit in hits} == {"target"}
+
+
+def test_chroma_health_reopens_stale_client_before_reporting_hnsw_damage(
+    tmp_path: Path,
+):
+    class ClosableFakeChromaClient(FakeChromaClient):
+        def __init__(self):
+            super().__init__()
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class ReopeningChromaVectorIndex(ChromaVectorIndex):
+        def __init__(self, clients):
+            super().__init__(tmp_path)
+            self._clients = iter(clients)
+            self._client = next(self._clients)
+
+        def _ensure_client(self):
+            if self._client is None:
+                self._client = next(self._clients)
+            return self._client
+
+    chunk = LocalChunk(
+        chunk_id="chunk-1",
+        document_id="paper-1",
+        text="healthy persisted vector",
+        collection="papers",
+        embedding=[1.0, 0.0, 0.0],
+    )
+    stale = ClosableFakeChromaClient()
+    fresh = FakeChromaClient()
+    index = ReopeningChromaVectorIndex([stale, fresh])
+    name = index._chroma_collection_name("papers")
+    for client in (stale, fresh):
+        collection = client.create_collection(
+            name=name,
+            metadata={"ggbot_collection": "papers"},
+        )
+        index._upsert_collection(collection, [chunk])
+    stale.collections[name].query_error = (
+        "Internal error: Error creating hnsw segment reader: Nothing found on disk"
+    )
+
+    health = index.health_check([chunk], collection="papers")
+
+    assert stale.closed is True
+    assert index._client is fresh
+    assert health["healthy"] is True
+    assert health["collections"][0]["query_ok"] is True
+
+
+def test_real_chroma_probe_rebuild_and_delete_lifecycle(tmp_path: Path):
+    pytest.importorskip("chromadb")
+    index = ChromaVectorIndex(tmp_path, persist_path=tmp_path / "real-chroma")
+    client = RAGClient(
+        workspace=tmp_path,
+        embedding_provider=StaticEmbeddingProvider(),
+        vector_index=index,
+    )
+    client.vector_store_provider = "chroma"
+
+    async def _run():
+        initial_chroma_client = index._ensure_client()
+        alpha = await client.ingest_text(
+            "alpha real Chroma evidence",
+            document_id="real-alpha",
+            collection="a/b",
+        )
+        await client.ingest_text(
+            "beta real Chroma evidence",
+            document_id="real-beta",
+            collection="a_b",
+        )
+        empty = await client.ingest_text(
+            "empty collection real Chroma evidence",
+            document_id="real-empty",
+            collection="",
+        )
+        empty_hits = await client.search("empty collection", collection="", mode="dense")
+        scoped = await client.rebuild_vector_index(collection="a_b")
+        after_scoped_rebuild = index._ensure_client()
+        index._ensure_client().create_collection(name="ggbot_rag_stale_collection")
+        full = await client.rebuild_vector_index()
+        after_full_rebuild = index._ensure_client()
+        removed = await client.remove_document(alpha.doc_id, collection="a/b")
+        return (
+            empty,
+            empty_hits,
+            scoped,
+            full,
+            removed,
+            initial_chroma_client,
+            after_scoped_rebuild,
+            after_full_rebuild,
+        )
+
+    (
+        empty,
+        empty_hits,
+        scoped,
+        full,
+        removed,
+        initial_chroma_client,
+        after_scoped_rebuild,
+        after_full_rebuild,
+    ) = asyncio.run(_run())
+    health = index.health_check(client.store.list_chunks())
+    names = {
+        index._collection_item_name(item)
+        for item in index._list_collections(index._ensure_client())
+    }
+    alpha_collection = index._ensure_client().get_collection(
+        name=index._chroma_collection_name("a/b")
+    )
+
+    assert [hit.document_id for hit in empty_hits] == [empty.doc_id]
+    assert index._chroma_collection_name("a/b") != index._chroma_collection_name("a_b")
+    assert scoped["rebuilt"] is True
+    assert scoped["health"]["healthy"] is True
+    assert full["rebuilt"] is True
+    assert full["health"]["healthy"] is True
+    assert full["rebuild_strategy"] == "fresh_database_swap"
+    assert initial_chroma_client is not after_scoped_rebuild
+    assert after_scoped_rebuild is not after_full_rebuild
+    assert not list(tmp_path.glob("real-chroma.rebuild-*"))
+    assert not list(tmp_path.glob("real-chroma.backup-*"))
+    assert "ggbot_rag_stale_collection" not in names
+    assert removed is True
+    assert client.last_vector_status["status"] == "deleted"
+    assert alpha_collection.count() == 0
+    assert health["probe_performed"] is True
+    assert health["healthy"] is True
+
+
+def test_full_chroma_database_swap_rolls_back_when_final_probe_fails(
+    tmp_path: Path,
+    monkeypatch,
+):
+    pytest.importorskip("chromadb")
+    persist_path = tmp_path / "rollback-chroma"
+    index = ChromaVectorIndex(tmp_path, persist_path=persist_path)
+    chunks = [
+        LocalChunk(
+            chunk_id="rollback_0001",
+            document_id="rollback",
+            text="authoritative source-backed chunk",
+            collection="papers",
+            embedding=[1.0, 0.0, 0.0],
+        )
+    ]
+    index.upsert_chunks(chunks)
+    assert index.health_check(chunks)["healthy"] is True
+
+    monkeypatch.setattr(
+        index,
+        "health_check",
+        lambda *args, **kwargs: {
+            "healthy": False,
+            "probe_performed": True,
+            "error": "forced installed-path probe failure",
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="installed Chroma index failed health check"):
+        index.rebuild(chunks)
+
+    restored = ChromaVectorIndex(tmp_path, persist_path=persist_path)
+    assert restored.health_check(chunks)["healthy"] is True
+    assert not list(tmp_path.glob("rollback-chroma.rebuild-*"))
+    assert not list(tmp_path.glob("rollback-chroma.backup-*"))
+    restored._refresh_client()
+
+
+def test_chroma_rebuild_replaces_legacy_and_redundant_collections(tmp_path: Path):
+    rag = RAGClient(workspace=tmp_path, embedding_provider=StaticEmbeddingProvider())
+
+    async def _ingest():
+        await rag.ingest_text("Slash collection.", document_id="slash", collection="a/b")
+        await rag.ingest_text("Underscore collection.", document_id="underscore", collection="a_b")
+
+    asyncio.run(_ingest())
+    chunks = rag.store.list_chunks()
+    index = ChromaVectorIndex(tmp_path)
+    fake_client = FakeChromaClient()
+    index._client = fake_client
+    fake_client.create_collection(
+        name=index._legacy_chroma_collection_name("a/b"),
+        metadata={"ggbot_collection": "a/b"},
+    )
+    fake_client.create_collection(
+        name="ggbot_rag_stale_collection",
+        metadata={"ggbot_collection": "deleted"},
+    )
+    fake_client.create_collection(
+        name="ggbot_stage_deadbeef_orphan",
+        metadata={"ggbot_staging": True},
+    )
+
+    result = index.rebuild(chunks)
+
+    assert result["rebuilt"] is True
+    assert index._chroma_collection_name("a/b") != index._chroma_collection_name("a_b")
+    assert index._legacy_chroma_collection_name("a/b") not in fake_client.collections
+    assert "ggbot_rag_stale_collection" not in fake_client.collections
+    assert not any(name.startswith("ggbot_stage_") for name in fake_client.collections)
+    assert result["health"]["healthy"] is True
+
+
+def test_chroma_scoped_rebuild_rejects_shared_legacy_collection(tmp_path: Path):
+    rag = RAGClient(workspace=tmp_path, embedding_provider=StaticEmbeddingProvider())
+
+    async def _ingest():
+        await rag.ingest_text("Slash collection.", document_id="slash", collection="a/b")
+        await rag.ingest_text("Underscore collection.", document_id="underscore", collection="a_b")
+
+    asyncio.run(_ingest())
+    index = ChromaVectorIndex(tmp_path)
+    fake_client = FakeChromaClient()
+    index._client = fake_client
+    shared_name = index._legacy_chroma_collection_name("a/b")
+    fake_client.create_collection(
+        name=shared_name,
+        metadata={"ggbot_collection": "a/b"},
+    )
+
+    with pytest.raises(RuntimeError, match="run a full rebuild"):
+        index.rebuild(rag.store.list_chunks(), collection="a/b")
+
+    assert shared_name in fake_client.collections
+
+
+def test_chroma_collection_enumeration_reads_every_page(tmp_path: Path):
+    index = ChromaVectorIndex(tmp_path)
+    fake_client = FakeChromaClient()
+    for number in range(205):
+        fake_client.create_collection(name=f"ggbot_rag_page_{number:03d}")
+
+    names = {
+        index._collection_item_name(item)
+        for item in index._list_collections(fake_client)
+    }
+
+    assert len(names) == 205
+    assert "ggbot_rag_page_204" in names
 
 
 def test_rag_client_records_vector_upsert_failure(tmp_path: Path):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -266,44 +268,76 @@ class TestApplyPatchTool:
 # ---------------------------------------------------------------------------
 
 class TestExecTool:
-    @pytest.mark.asyncio
-    async def test_exec_echo(self, ctx: ToolContext):
+    def test_exec_echo(self, ctx: ToolContext):
         tool = ExecTool()
-        result = await tool.execute({"command": "echo hello"}, ctx)
+        result = asyncio.run(tool.execute({"command": "echo hello"}, ctx))
         assert not result.is_error
         assert "hello" in result.output
 
-    @pytest.mark.asyncio
-    async def test_exec_blocked_command(self, ctx: ToolContext):
+    def test_exec_blocked_command(self, ctx: ToolContext):
         config = ToolConfig()
         config.shell_blocklist = ["rm -rf /"]
         tool = ExecTool(config=config)
         # Commands containing the exact blocklist pattern are blocked (safety)
-        result = await tool.execute({"command": "rm -rf /tmp/test"}, ctx)
+        result = asyncio.run(tool.execute({"command": "rm -rf /tmp/test"}, ctx))
         assert result.is_error
         lowered = result.output.lower()
         assert "blocked" in lowered or "dangerous" in lowered
 
-    @pytest.mark.asyncio
-    async def test_exec_blocks_exact_blocklist(self, ctx: ToolContext):
+    def test_exec_blocks_exact_blocklist(self, ctx: ToolContext):
         config = ToolConfig()
         config.shell_blocklist = ["dangerous_cmd"]
         tool = ExecTool(config=config)
-        result = await tool.execute({"command": "dangerous_cmd --flag"}, ctx)
+        result = asyncio.run(tool.execute({"command": "dangerous_cmd --flag"}, ctx))
         assert result.is_error
         assert "blocked" in result.output.lower()
 
-    @pytest.mark.asyncio
-    async def test_exec_blocks_fork_bomb(self, ctx: ToolContext):
+    def test_exec_blocks_fork_bomb(self, ctx: ToolContext):
         tool = ExecTool()
-        result = await tool.execute({"command": ":(){ :|:& };:"}, ctx)
+        result = asyncio.run(tool.execute({"command": ":(){ :|:& };:"}, ctx))
         assert result.is_error
 
-    @pytest.mark.asyncio
-    async def test_exec_empty(self, ctx: ToolContext):
+    def test_exec_empty(self, ctx: ToolContext):
         tool = ExecTool()
-        result = await tool.execute({"command": ""}, ctx)
+        result = asyncio.run(tool.execute({"command": ""}, ctx))
         assert result.is_error
+        assert result.output
+
+    def test_exec_timeout_cleans_process_tree_and_keeps_error(self, ctx: ToolContext):
+        tool = ExecTool()
+        command = (
+            "ping -n 6 127.0.0.1 >NUL"
+            if os.name == "nt"
+            else "(sleep 2; echo orphan > timeout-orphan.txt) & wait"
+        )
+
+        result = asyncio.run(tool.execute({"command": command, "timeout": 1}, ctx))
+        if os.name != "nt":
+            time.sleep(1.5)
+
+        assert result.is_error
+        assert "timed out after 1 seconds" in result.output
+        assert "process tree was terminated" in result.output
+        assert "cmd.exe" in result.output or "/bin/sh" in result.output
+        assert not (ctx.workspace / "timeout-orphan.txt").exists()
+
+    def test_exec_blank_exception_is_named(self, ctx: ToolContext, monkeypatch):
+        import ggbot.tools.exec_tool as exec_module
+
+        def fail(*args, **kwargs):
+            raise ProcessLookupError()
+
+        monkeypatch.setattr(exec_module, "_start_command", fail)
+        result = asyncio.run(ExecTool().execute({"command": "echo ignored"}, ctx))
+
+        assert result.is_error
+        assert "ProcessLookupError" in result.output
+        assert result.output.strip()
+
+    def test_exec_description_declares_actual_shell(self):
+        description = ExecTool().description
+        assert "Windows uses cmd.exe" in description
+        assert "Linux/macOS use /bin/sh" in description
 
 
 # ---------------------------------------------------------------------------

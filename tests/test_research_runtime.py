@@ -10,6 +10,7 @@ from typing import Any
 from ggbot.cron import CronManager
 from ggbot.research.runtime import (
     _notify_paper_batch_completion,
+    _register_conversation_memory,
     _remove_default_watcher_cron,
 )
 
@@ -24,6 +25,49 @@ class DummyGateway:
             {"session_key": session_key, "text": text, **kwargs}
         )
         return True
+
+
+def test_conversation_memory_reflection_is_wired_from_research_config(tmp_path: Path):
+    profile = SimpleNamespace()
+    memory = SimpleNamespace()
+    provider = SimpleNamespace()
+    agent_loop = SimpleNamespace(provider=provider)
+    config = SimpleNamespace(research=SimpleNamespace(
+        conversation_memory_enabled=True,
+        conversation_memory_model="memory-model",
+        conversation_memory_recent_messages=8,
+        conversation_memory_max_source_chars=9000,
+        conversation_memory_max_items=4,
+        conversation_memory_min_source_chars=40,
+    ))
+
+    _register_conversation_memory(
+        agent_loop,
+        profile=profile,
+        memory_store=memory,
+        config=config,
+    )
+
+    sedimenter = agent_loop.conversation_memory_sedimenter
+    assert sedimenter.provider is provider
+    assert sedimenter.profile is profile
+    assert sedimenter.memory_store is memory
+    assert sedimenter.model == "memory-model"
+    assert sedimenter.recent_messages == 8
+
+
+def test_conversation_memory_reflection_can_be_disabled():
+    agent_loop = SimpleNamespace(provider=SimpleNamespace())
+    config = SimpleNamespace(research=SimpleNamespace(conversation_memory_enabled=False))
+
+    _register_conversation_memory(
+        agent_loop,
+        profile=SimpleNamespace(),
+        memory_store=SimpleNamespace(),
+        config=config,
+    )
+
+    assert agent_loop.conversation_memory_sedimenter is None
 
 
 def test_default_watcher_cron_is_removed(tmp_path: Path):

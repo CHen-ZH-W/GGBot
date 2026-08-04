@@ -976,11 +976,9 @@ def register_routes(gateway: Any) -> None:
         paper = paper_store.update_status(paper_id, ReadingStatus(status))
         if paper is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found")
-        if memory_store is not None:
-            try:
-                memory_store.sediment_paper_status(paper, status)
-            except Exception:
-                pass
+        # Reading status remains paper-library metadata only. A ``read_paper``
+        # long-term memory must come from substantive conversation or notes,
+        # not from toggling this presentation/workflow field.
         return paper.to_dict()
 
     # ------------------------------------------------------------------
@@ -1123,7 +1121,27 @@ def register_routes(gateway: Any) -> None:
             raise HTTPException(status_code=503, detail="RAG client not available")
         collection = body.get("collection") or None
         if body.get("all") is True:
-            return await rag_client.reindex_all(collection=collection)
+            result = await rag_client.rebuild_vector_index(
+                collection=collection,
+                refresh_embeddings=bool(body.get("refresh_embeddings", True)),
+                papers=paper_store.list(collection=collection),
+            )
+            if not result.get("rebuilt"):
+                raise HTTPException(status_code=500, detail=result.get("error", "rebuild failed"))
+            for item in (result.get("recovery") or {}).get("recovered_items", []):
+                paper_store.update_metadata(
+                    item["paper_id"],
+                    extra={
+                        "rag_status": {
+                            "indexed": True,
+                            "indexing": False,
+                            "status": "indexed",
+                            "doc_id": item["paper_id"],
+                            "chunk_count": item.get("chunk_count", 0),
+                        },
+                    },
+                )
+            return result
         paper_id = str(body.get("paper_id", "")).strip()
         if not paper_id:
             raise HTTPException(status_code=400, detail="paper_id is required unless all=true")

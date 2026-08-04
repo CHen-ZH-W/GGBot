@@ -17,17 +17,24 @@ lost; the session simply keeps its full history.
 
 from __future__ import annotations
 
+import json
 import logging
 
 from ggbot.bus.events import AgentMessage, MessageRole
+from ggbot.memory.context_budget import (
+    context_groups,
+    estimate_message_tokens,
+    estimate_messages_tokens,
+    sanitize_tool_protocol,
+)
 from ggbot.providers.base import LLMProvider
 from ggbot.session.session import Session
 from ggbot.session.store import MemoryStore
 
 logger = logging.getLogger(__name__)
 
-# Rough heuristic: ~3 chars per token for mixed Chinese/English text
-CHARS_PER_TOKEN = 3
+_SUMMARY_MAX_SOURCE_CHARS = 60000
+_SUMMARY_MAX_MESSAGE_CHARS = 4000
 
 
 class Consolidator:
@@ -37,7 +44,7 @@ class Consolidator:
         self,
         provider: LLMProvider,
         store: MemoryStore,
-        context_budget: int = 200000,
+        context_budget: int = 65536,
         keep_recent_tokens: int = 20000,
         buffer_ratio: float = 0.85,
     ) -> None:
@@ -51,38 +58,53 @@ class Consolidator:
     # Public API
     # ------------------------------------------------------------------
 
-    async def consolidate_if_needed(self, session: Session) -> bool:
+    async def consolidate_if_needed(
+        self,
+        session: Session,
+        *,
+        projected_messages: list[AgentMessage] | None = None,
+        projected_extra_tokens: int = 0,
+        force: bool = False,
+    ) -> bool:
         """Check budget and consolidate if over the buffer threshold.
 
         Trigger when estimated tokens exceed ``context_budget * buffer_ratio``
-        (default 85% of 200k = 170k), leaving headroom for the LLM response.
+        (default 85% of 65536), leaving headroom for the LLM response.
+        ``projected_messages`` may include the next user message and dynamically
+        injected system context, while ``projected_extra_tokens`` accounts for
+        non-message payloads such as tool schemas.  This lets compaction happen
+        before a provider-side emergency trim.  ``force`` is used by ``/dream``.
 
         Returns ``True`` if consolidation happened.
         """
-        estimated_tokens = self._estimate_tokens(session.messages)
+        estimated_tokens = self._estimate_tokens(
+            projected_messages if projected_messages is not None else session.messages
+        ) + max(0, projected_extra_tokens)
         threshold = int(self.context_budget * self.buffer_ratio)
-        if estimated_tokens <= threshold:
+        if not force and estimated_tokens <= threshold:
+            return False
+        if not session.messages:
             return False
 
         logger.info(
-            "Session %s over buffer threshold (~%d tokens > %d), consolidating...",
+            "Session %s %s (~%d estimated tokens, threshold %d), consolidating...",
             session.session_key,
+            "force consolidation requested" if force else "over buffer threshold",
             estimated_tokens,
             threshold,
         )
-        await self._consolidate(session)
-        return True
+        return await self._consolidate(session, force=force)
 
     # ------------------------------------------------------------------
     # Core logic
     # ------------------------------------------------------------------
 
-    async def _consolidate(self, session: Session) -> None:
+    async def _consolidate(self, session: Session, *, force: bool = False) -> bool:
         """Archive raw history, summarise old part, replace in session."""
         # 1. Always archive the raw history first (data safety)
         self.store.archive_raw(session, suffix="pre_consolidation")
 
-        messages = list(session.messages)
+        messages = sanitize_tool_protocol(list(session.messages))
 
         # 2. Partition by token count: keep recent ~keep_recent_tokens tokens,
         #    summarise everything before that.
@@ -90,12 +112,21 @@ class Consolidator:
         to_keep = messages[keep_index:]
         to_summarise = messages[:keep_index]
 
+        if force and not to_summarise:
+            groups = context_groups(messages)
+            if len(groups) > 1:
+                to_summarise = [message for group in groups[:-1] for message in group]
+                to_keep = list(groups[-1])
+            else:
+                to_summarise = messages
+                to_keep = []
+
         if not to_summarise:
             logger.debug(
                 "Nothing to summarise, only ~%d tokens of recent context",
                 self._estimate_tokens(messages),
             )
-            return
+            return False
 
         # 3. Generate summary via LLM
         summary_text = await self._generate_summary(to_summarise, session.session_key)
@@ -107,7 +138,7 @@ class Consolidator:
                 "Keeping full history.",
                 session.session_key,
             )
-            return
+            return False
 
         # 4. Build summary message and replace history
         summary_msg = AgentMessage(
@@ -122,19 +153,19 @@ class Consolidator:
             len(messages),
             len(to_keep),
         )
+        return True
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
     def _estimate_tokens(self, messages: list[AgentMessage]) -> int:
-        """Rough token estimate based on character count."""
-        total_chars = sum(len(m.content or "") for m in messages)
-        return total_chars // CHARS_PER_TOKEN
+        """Estimate serialized tokens using the shared request estimator."""
+        return estimate_messages_tokens(messages)
 
     def _estimate_msg_tokens(self, msg: AgentMessage) -> int:
-        """Token estimate for a single message."""
-        return len(msg.content or "") // CHARS_PER_TOKEN
+        """Estimate serialized tokens for a single message."""
+        return estimate_message_tokens(msg)
 
     def _find_keep_index(self, messages: list[AgentMessage]) -> int:
         """Return the index where we start keeping messages intact.
@@ -143,12 +174,13 @@ class Consolidator:
         until ``keep_recent_tokens`` is reached.  Everything before that
         index will be summarised.
         """
+        groups = context_groups(messages)
         acc = 0
-        i = len(messages) - 1
-        while i >= 0 and acc < self.keep_recent_tokens:
-            acc += self._estimate_msg_tokens(messages[i])
-            i -= 1
-        return max(0, i + 1)
+        keep_group_index = len(groups)
+        while keep_group_index > 0 and acc < self.keep_recent_tokens:
+            keep_group_index -= 1
+            acc += self._estimate_tokens(groups[keep_group_index])
+        return sum(len(group) for group in groups[:keep_group_index])
 
     async def _generate_summary(
         self, messages: list[AgentMessage], session_key: str
@@ -158,14 +190,34 @@ class Consolidator:
         Returns the summary text, or *None* on failure.
         """
         history_parts: list[str] = []
+        per_message_budget = max(
+            256,
+            min(
+                _SUMMARY_MAX_MESSAGE_CHARS,
+                _SUMMARY_MAX_SOURCE_CHARS // max(1, len(messages)),
+            ),
+        )
         for m in messages:
-            content = m.content or ""
-            # Keep each message's first 2000 chars — enough for tool output context
-            truncated = content[:2000]
-            if len(content) > 2000:
-                truncated += f"\n... (truncated, total {len(content)} chars)"
+            payload_parts = [m.content or ""]
+            if m.reasoning:
+                payload_parts.append(f"[reasoning] {m.reasoning}")
+            if m.tool_calls:
+                calls = [
+                    {
+                        "id": tool_call.id,
+                        "name": tool_call.name,
+                        "arguments": tool_call.arguments,
+                    }
+                    for tool_call in m.tool_calls
+                ]
+                payload_parts.append(
+                    "[tool_calls] " + json.dumps(calls, ensure_ascii=False)
+                )
+            content = "\n".join(part for part in payload_parts if part)
+            truncated = self._balanced_excerpt(content, per_message_budget)
             history_parts.append(f"[{m.role.value}] {truncated}")
         history_text = "\n\n".join(history_parts)
+        history_text = self._balanced_excerpt(history_text, _SUMMARY_MAX_SOURCE_CHARS)
 
         prompt_messages = [
             AgentMessage(
@@ -187,7 +239,7 @@ class Consolidator:
             response = await self.provider.chat(
                 prompt_messages,
                 temperature=0.3,
-                max_tokens=500,
+                max_tokens=1200,
             )
             if response.content:
                 return response.content.strip()
@@ -195,3 +247,14 @@ class Consolidator:
         except Exception:
             logger.exception("Summary generation failed for %s", session_key)
             return None
+
+    @staticmethod
+    def _balanced_excerpt(text: str, limit: int) -> str:
+        """Keep both ends of long evidence instead of silently losing the tail."""
+        if len(text) <= limit:
+            return text
+        marker = f"\n... (truncated, total {len(text)} chars) ...\n"
+        available = max(0, limit - len(marker))
+        head = available // 2
+        tail = available - head
+        return f"{text[:head]}{marker}{text[-tail:] if tail else ''}"

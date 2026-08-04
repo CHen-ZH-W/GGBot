@@ -128,6 +128,17 @@ class SubagentManager:
                 AgentMessage(role=MessageRole.USER, content=task_description),
             ]
 
+            gateway_config = getattr(
+                getattr(agent_loop, "config", None),
+                "gateway",
+                None,
+            )
+            context_budget = getattr(
+                gateway_config,
+                "effective_context_budget",
+                65536,
+            )
+            buffer_ratio = getattr(gateway_config, "buffer_ratio", 0.85)
             spec = RunSpec(
                 messages=messages,
                 provider=provider,
@@ -139,6 +150,7 @@ class SubagentManager:
                 ),
                 max_iterations=max_iterations,
                 temperature=0.5,
+                token_budget=max(1, int(context_budget * buffer_ratio)),
             )
 
             runner = AgentRunner()

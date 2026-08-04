@@ -24,8 +24,14 @@ from ggbot.providers.openai_provider import OpenAIProvider
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_openai_response(content: str, tool_calls: list | None = None) -> dict:
+def _make_openai_response(
+    content: str,
+    tool_calls: list | None = None,
+    reasoning_content: str | None = None,
+) -> dict:
     message = {"role": "assistant", "content": content}
+    if reasoning_content:
+        message["reasoning_content"] = reasoning_content
     if tool_calls:
         message["tool_calls"] = tool_calls
     return {
@@ -119,6 +125,7 @@ class TestOpenAIProvider:
                             },
                         }
                     ],
+                    reasoning_content="I should search for the answer.",
                 ),
             )
         )
@@ -133,6 +140,7 @@ class TestOpenAIProvider:
         assert tc.name == "search"
         assert tc.arguments == {"query": "python"}
         assert tc.id == "call_1"
+        assert result.reasoning == "I should search for the answer."
         assert route.called
         await provider.close()
 
@@ -172,14 +180,44 @@ class TestOpenAIProvider:
     @pytest.mark.asyncio
     async def test_no_retry_on_4xx(self):
         route = respx.post("https://api.openai.com/v1/chat/completions").mock(
-            return_value=Response(400, text="bad request")
+            return_value=Response(
+                400,
+                json={"error": {"message": "reasoning_content must be passed back"}},
+            )
         )
         provider = OpenAIProvider(api_key="sk-test")
-        with pytest.raises(httpx.HTTPStatusError):
+        with pytest.raises(
+            httpx.HTTPStatusError,
+            match="reasoning_content must be passed back",
+        ):
             await provider.chat(
                 [AgentMessage(role=MessageRole.USER, content="hi")]
             )
         assert route.call_count == 1  # no retry
+        await provider.close()
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_streaming_4xx_includes_provider_error_detail(self):
+        respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=Response(
+                400,
+                json={"error": {"message": "invalid thinking tool history"}},
+            )
+        )
+        provider = OpenAIProvider(api_key="sk-test")
+
+        async def on_delta(_text: str) -> None:
+            pass
+
+        with pytest.raises(
+            httpx.HTTPStatusError,
+            match="invalid thinking tool history",
+        ):
+            await provider.chat(
+                [AgentMessage(role=MessageRole.USER, content="hi")],
+                on_delta=on_delta,
+            )
         await provider.close()
 
     @respx.mock
@@ -195,6 +233,7 @@ class TestOpenAIProvider:
             AgentMessage(
                 role=MessageRole.ASSISTANT,
                 content="",
+                reasoning="I need to search first.",
                 tool_calls=[
                     ToolCall(id="call_1", name="search", arguments={"q": "x"})
                 ],
@@ -209,10 +248,23 @@ class TestOpenAIProvider:
         assert msgs[0]["role"] == "system"
         assert msgs[1]["role"] == "user"
         assert msgs[2]["role"] == "assistant"
+        assert msgs[2]["reasoning_content"] == "I need to search first."
         assert msgs[2]["tool_calls"][0]["function"]["arguments"] == '{"q": "x"}'
         assert msgs[3]["role"] == "tool"
         assert msgs[3]["tool_call_id"] == "call_1"
         await provider.close()
+
+    def test_omits_reasoning_from_non_tool_assistant_messages(self):
+        provider = OpenAIProvider(api_key="sk-test")
+        messages = provider._convert_messages([
+            AgentMessage(
+                role=MessageRole.ASSISTANT,
+                content="Final answer",
+                reasoning="Private final reasoning",
+            )
+        ])
+
+        assert "reasoning_content" not in messages[0]
 
     @respx.mock
     @pytest.mark.asyncio

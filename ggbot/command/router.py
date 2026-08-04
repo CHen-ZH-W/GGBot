@@ -429,8 +429,6 @@ async def _cmd_goal(ctx: CommandContext) -> OutboundMessage:
 
 
 async def _cmd_dream(ctx: CommandContext) -> OutboundMessage:
-    import asyncio
-
     session = ctx.session
     consolidator = ctx.agent_loop.consolidator if ctx.agent_loop else None
     if session is None or consolidator is None:
@@ -439,14 +437,18 @@ async def _cmd_dream(ctx: CommandContext) -> OutboundMessage:
             "Dream unavailable (no session or consolidator).",
             message_type=OutboundMessageType.ERROR,
         )
-    # Run consolidation in background so the command returns immediately
-    _ = asyncio.create_task(consolidator.consolidate_if_needed(session))
-
-    # Also trigger a summary generation for the current session
+    consolidated = await consolidator.consolidate_if_needed(session, force=True)
+    if not consolidated:
+        return OutboundMessage.from_inbound(
+            ctx.inbound,
+            "Dream did not change the session. There may be no history to summarize, "
+            "or summary generation failed; any attempted raw archive was preserved.",
+            message_type=OutboundMessageType.ERROR,
+        )
     return OutboundMessage.from_inbound(
         ctx.inbound,
-        "🌙 Dream started — memory consolidation in progress.\n"
-        "I will summarize old messages and archive the raw history.",
+        "🌙 Dream completed — existing history was archived before old messages "
+        "were summarized.",
         message_type=OutboundMessageType.SYSTEM,
     )
 

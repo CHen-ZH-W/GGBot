@@ -267,8 +267,12 @@ class DeepResearchWorkspace:
         memory = []
         evidence = []
         if self.memory_store is not None:
-            memory = self.memory_store.list_memory(limit=15)
-            evidence = self.memory_store.list_evidence(limit=15)
+            query = " ".join([
+                str(run.get("objective", "")),
+                str(run.get("collection", "")),
+            ]).strip()
+            memory = self.memory_store.search_memory(query, limit=15)
+            evidence = self.memory_store.search_evidence(query, limit=15)
         return {
             "run": self._public_run(run),
             "memory": memory,

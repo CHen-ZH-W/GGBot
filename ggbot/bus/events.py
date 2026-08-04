@@ -155,6 +155,12 @@ class AgentMessage:
     attachments: list[Attachment] = field(default_factory=list)
     timestamp: float = field(default_factory=time.time)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Provider reasoning is normally private, but some thinking-mode APIs
+    # require it to be replayed after an assistant tool call.  Keep it on the
+    # internal message so the provider can satisfy that wire contract without
+    # exposing it as user-visible content.  This field stays last to preserve
+    # compatibility with callers using the older positional constructor.
+    reasoning: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

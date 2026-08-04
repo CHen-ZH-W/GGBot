@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from ggbot.bus.events import InboundMessage, OutboundMessageType
@@ -139,6 +141,35 @@ class TestCommandExecution:
         match = router.match("/dream")
         result = await router.execute(match, base_ctx)
         assert "Dream unavailable" in result.text
+
+    def test_dream_command_forces_consolidation(
+        self,
+        router: CommandRouter,
+        base_ctx: CommandContext,
+    ):
+        class RecordingConsolidator:
+            def __init__(self) -> None:
+                self.calls = []
+
+            async def consolidate_if_needed(self, session, **kwargs):
+                self.calls.append((session, kwargs))
+                return True
+
+        class FakeLoop:
+            def __init__(self) -> None:
+                self.consolidator = RecordingConsolidator()
+
+        async def run():
+            loop = FakeLoop()
+            base_ctx.agent_loop = loop
+            match = router.match("/dream")
+            result = await router.execute(match, base_ctx)
+            return loop, result
+
+        loop, result = asyncio.run(run())
+
+        assert loop.consolidator.calls == [(base_ctx.session, {"force": True})]
+        assert "Dream completed" in result.text
 
     @pytest.mark.asyncio
     async def test_unknown_command(self, router: CommandRouter, base_ctx: CommandContext):

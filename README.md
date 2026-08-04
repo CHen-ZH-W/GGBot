@@ -36,8 +36,9 @@ Open `http://127.0.0.1:8080`.
 - **Deep Research workflows**: create literature-review, idea-generation, or
   experiment-design runs over a paper collection, with DAG tasks, claim/evidence
   verification, report drafting, and memory writeback.
-- **Research memory**: keep research profile, long-term memory, paper/RAG
-  knowledge, and shared evidence records as separate storage layers.
+- **Research memory**: keep mutable research profile, session context,
+  long-term Memory, paper/RAG knowledge, and AgentTeam shared evidence separate;
+  ordinary research conversations can update the durable layers after replying.
 
 ## Quick Start
 

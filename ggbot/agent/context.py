@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import base64
 import mimetypes
+import platform
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ggbot.bus.events import (
     AgentMessage,
@@ -22,6 +25,7 @@ from ggbot.bus.events import (
     MessageRole,
 )
 from ggbot.config import GGBotConfig
+from ggbot.tools.exec_tool import shell_environment
 
 
 class ContextBuilder:
@@ -153,7 +157,7 @@ class ContextBuilder:
 
         # Layered research memory (injected by register_research_runtime)
         if self.research_memory_store is not None:
-            block = self.research_memory_store.to_prompt_block()
+            block = self.research_memory_store.to_prompt_block(query=inbound.text)
             if block:
                 parts.append(block)
 
@@ -198,6 +202,8 @@ class ContextBuilder:
             f"  <channel>{inbound.channel}</channel>",
             f"  <session_key>{inbound.derive_session_key()}</session_key>",
             f"  <workspace>{self.config.workspace_path}</workspace>",
+            f"  <operating_system>{platform.system()} ({sys.platform})</operating_system>",
+            f"  <exec_shell>{shell_environment()}</exec_shell>",
         ]
         if inbound.user_id:
             lines.append(f"  <user_id>{inbound.user_id}</user_id>")
@@ -275,11 +281,13 @@ class ContextBuilder:
                 merged[-1] = AgentMessage(
                     role=last.role,
                     content=new_content,
+                    reasoning=last.reasoning,
                     tool_calls=last.tool_calls,
                     tool_call_id=last.tool_call_id,
                     name=last.name,
                     attachments=last.attachments,
                     timestamp=last.timestamp,
+                    metadata=last.metadata,
                 )
             else:
                 merged.append(msg)

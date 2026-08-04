@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ggbot.bus.events import ChatResponse, ToolCall
+from ggbot.research.memory import ResearchMemoryStore
 from ggbot.research.workflows import (
     AgentTeamResearchWorker,
     DAGScheduler,
@@ -125,3 +126,41 @@ def test_agent_team_worker_runs_ready_dag_task_with_minimal_tools(tmp_path: Path
     assert "deepresearch_claim_record" in first_tool_names
     assert "deepresearch_draft_report" not in first_tool_names
     assert "deepresearch_memory_writeback" not in first_tool_names
+
+
+def test_agent_team_worker_receives_relevant_cross_run_shared_evidence(tmp_path: Path):
+    provider = ScriptedWorkerProvider()
+    memory = ResearchMemoryStore(tmp_path)
+    memory.record_evidence({
+        "kind": "intermediate_result",
+        "content": "Hybrid retrieval improved recall on the local benchmark.",
+        "tags": ["hybrid retrieval", "benchmark"],
+        "confidence": "high",
+    })
+    workspace = DeepResearchWorkspace(tmp_path, memory_store=memory)
+    registry = ToolRegistry()
+    registry.register_many(create_deepresearch_tools(workspace))
+    team = DeepResearchAgentTeam(
+        workspace=workspace,
+        provider=provider,
+        base_registry=registry,
+        workspace_path=tmp_path,
+    )
+    run = workspace.create_run({"objective": "Evaluate hybrid retrieval."})
+    provider.run_id = run["run_id"]
+    workspace.save_plan(run["run_id"], {
+        "tasks": [{
+            "task_id": "T1",
+            "question": "Check hybrid retrieval benchmark evidence.",
+        }],
+    })
+
+    asyncio.run(team.run_worker_task(
+        workspace.get_run(run["run_id"])["tasks"][0],
+        workspace.get_run(run["run_id"]),
+        type("Context", (), {"run_id": run["run_id"]})(),
+    ))
+
+    prompt = provider.calls[0]["messages"][1].content
+    assert "Relevant cross-run memory and shared evidence" in prompt
+    assert "Hybrid retrieval improved recall" in prompt

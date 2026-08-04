@@ -129,12 +129,26 @@ class TestMemoryStore:
         assert "a1" in text
         assert path.name.endswith("_test.jsonl")
 
+    def test_archive_raw_never_reuses_a_path(self, store: MemoryStore):
+        session = Session(
+            session_key="arch-unique",
+            messages=[AgentMessage(role=MessageRole.USER, content="preserve me")],
+        )
+
+        first = store.archive_raw(session, suffix="pre_consolidation")
+        second = store.archive_raw(session, suffix="pre_consolidation")
+
+        assert first != second
+        assert first.exists()
+        assert second.exists()
+
     def test_save_with_tool_calls(self, store: MemoryStore):
         session = Session(session_key="tc")
         session.messages = [
             AgentMessage(
                 role=MessageRole.ASSISTANT,
                 content="",
+                reasoning="Need to call echo.",
                 tool_calls=[ToolCall(id="c1", name="echo", arguments={"x": 1})],
             ),
             AgentMessage(role=MessageRole.TOOL, content="result", tool_call_id="c1"),
@@ -144,6 +158,7 @@ class TestMemoryStore:
         assert loaded is not None
         assert len(loaded.messages) == 2
         assert loaded.messages[0].tool_calls[0].id == "c1"
+        assert loaded.messages[0].reasoning == "Need to call echo."
         assert loaded.messages[1].tool_call_id == "c1"
 
     def test_empty_session_file(self, store: MemoryStore):

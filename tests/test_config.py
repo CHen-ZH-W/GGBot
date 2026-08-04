@@ -51,6 +51,11 @@ class TestDefaultConfig:
         assert cfg.channels.websocket_send_timeout_seconds == 1.0
         assert cfg.api.host == "127.0.0.1"
         assert cfg.gateway.ssrf_protection is True
+        assert cfg.gateway.context_budget == 200000
+        assert cfg.gateway.provider_context_tokens == 65536
+        assert cfg.gateway.effective_context_budget == 65536
+        assert cfg.gateway.keep_recent_tokens == 20000
+        assert cfg.gateway.buffer_ratio == 0.85
         assert cfg.research.timezone == "local"
         assert cfg.research.embedding_provider == "bge_m3"
         assert cfg.research.embedding_model == "BAAI/bge-m3"
@@ -63,6 +68,12 @@ class TestDefaultConfig:
         assert cfg.research.metadata_model_enabled is True
         assert cfg.research.metadata_model is None
         assert cfg.research.metadata_preview_chars == 4000
+        assert cfg.research.conversation_memory_enabled is True
+        assert cfg.research.conversation_memory_model is None
+        assert cfg.research.conversation_memory_recent_messages == 12
+        assert cfg.research.conversation_memory_max_source_chars == 16000
+        assert cfg.research.conversation_memory_max_items == 6
+        assert cfg.research.conversation_memory_min_source_chars == 80
         assert cfg.research.multimodal_enabled is False
         assert cfg.research.pdf_parse_model_enabled is False
         assert cfg.research.pdf_parse_max_chars == 60000
@@ -234,6 +245,18 @@ class TestCaseSupport:
         cfg = GGBotConfig.model_validate(raw)
         assert cfg.tools.shell_allowlist == ["ls"]
         assert cfg.tools.shell_blocklist == ["rm"]
+
+    def test_provider_context_cap_bounds_legacy_context_budget(self):
+        cfg = GGBotConfig.model_validate(
+            {
+                "gateway": {
+                    "contextBudget": 200000,
+                    "providerContextTokens": 64000,
+                }
+            }
+        )
+
+        assert cfg.gateway.effective_context_budget == 64000
 
 
 # ---------------------------------------------------------------------------

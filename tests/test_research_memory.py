@@ -120,7 +120,7 @@ def test_report_sedimentation_skips_empty_reports(tmp_path: Path):
     assert memories[0]["source_refs"] == ["report:r2"]
 
 
-def test_paper_sedimentation_records_metadata_notes_and_read_status(tmp_path: Path):
+def test_paper_sedimentation_keeps_legacy_status_helper_without_api_trigger(tmp_path: Path):
     store = ResearchMemoryStore(tmp_path)
     paper = Paper(
         paper_id="paper1",
@@ -144,3 +144,28 @@ def test_paper_sedimentation_records_metadata_notes_and_read_status(tmp_path: Pa
     assert len(memories) == 2
     assert any("Strong ablation" in item["content"] for item in memories)
     assert any("marked important" in item["content"] for item in memories)
+
+
+def test_relevance_search_links_related_research_memories(tmp_path: Path):
+    store = ResearchMemoryStore(tmp_path)
+    first = store.record_memory({
+        "kind": "direction",
+        "content": "Investigate hybrid retrieval for scientific RAG.",
+        "tags": ["rag", "retrieval"],
+        "importance": "high",
+    })
+    second = store.record_memory({
+        "kind": "experiment_plan",
+        "content": "Compare dense and hybrid retrieval on the paper benchmark.",
+        "tags": ["rag", "retrieval", "benchmark"],
+    })
+    store.record_memory({
+        "kind": "decision",
+        "content": "Use a larger image encoder for microscopy.",
+        "tags": ["vision"],
+    })
+
+    results = store.search_memory("dense retrieval benchmark", limit=2)
+
+    assert [item["memory_id"] for item in results] == [second["memory_id"], first["memory_id"]]
+    assert first["memory_id"] in second["related_memory_ids"]

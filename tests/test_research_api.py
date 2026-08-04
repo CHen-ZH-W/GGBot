@@ -65,6 +65,24 @@ class BlockingRAGClient:
         return SimpleNamespace(chunk_count=2)
 
 
+class RecordingRebuildRAGClient:
+    def __init__(self, *, succeeds: bool = True) -> None:
+        self.succeeds = succeeds
+        self.calls: list[dict[str, Any]] = []
+
+    async def rebuild_vector_index(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(dict(kwargs))
+        if not self.succeeds:
+            return {"rebuilt": False, "error": "hnsw repair failed"}
+        return {
+            "rebuilt": True,
+            "count": 2,
+            "indexed": 2,
+            "failed": 0,
+            "removed_collections": ["ggbot_rag_legacy"],
+        }
+
+
 class DummyGateway:
     def __init__(self, workspace: Path) -> None:
         self.channels: dict[str, Any] = {}
@@ -155,7 +173,7 @@ def test_paper_api_uses_http_error_statuses(tmp_path: Path):
     assert invalid_ingest.status_code == 400
 
 
-def test_paper_api_sediments_ingest_notes_and_status(tmp_path: Path):
+def test_paper_api_sediments_ingest_and_notes_but_not_reading_status(tmp_path: Path):
     app, gateway = _app(tmp_path)
 
     async def _run():
@@ -195,9 +213,9 @@ def test_paper_api_sediments_ingest_notes_and_status(tmp_path: Path):
     memories = gateway._research_memory_store.list_memory(kind="read_paper")
     assert len(evidence) == 1
     assert "Reranking for RAG" in evidence[0]["content"]
-    assert len(memories) == 2
+    assert len(memories) == 1
     assert any("Useful ablation" in item["content"] for item in memories)
-    assert any("marked read" in item["content"] for item in memories)
+    assert all("marked read" not in item["content"] for item in memories)
 
 
 def test_paper_collections_can_be_created_and_listed(tmp_path: Path):
@@ -930,6 +948,58 @@ def test_rag_status_debug_search_reindex_and_evaluate(tmp_path: Path):
     assert reindexed.status_code == 200
     assert reindexed.json()["indexed"] is True
     assert gateway._rag_client.store.count_chunks("rag") >= 1
+
+
+def test_rag_rebuild_api_supports_collection_full_and_surfaces_failure(tmp_path: Path):
+    channel = HTTPChannel(config={"host": "127.0.0.1", "port": 18080})
+    gateway = DummyGateway(tmp_path)
+    successful = RecordingRebuildRAGClient()
+    gateway._rag_client = successful
+    gateway.channels[channel.name] = channel
+    register_routes(gateway)
+    channel._gateway = gateway
+
+    async def _success():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=channel.app),
+            base_url="http://testserver",
+        ) as client:
+            scoped = await client.post(
+                "/api/research/rag/reindex",
+                json={"all": True, "collection": "papers", "refresh_embeddings": False},
+            )
+            full = await client.post(
+                "/api/research/rag/reindex",
+                json={"all": True},
+            )
+            return scoped, full
+
+    scoped, full = asyncio.run(_success())
+
+    assert scoped.status_code == 200
+    assert full.status_code == 200
+    assert successful.calls == [
+        {"collection": "papers", "refresh_embeddings": False, "papers": []},
+        {"collection": None, "refresh_embeddings": True, "papers": []},
+    ]
+
+    failed_channel = HTTPChannel(config={"host": "127.0.0.1", "port": 18081})
+    failed_gateway = DummyGateway(tmp_path / "failed")
+    failed_gateway._rag_client = RecordingRebuildRAGClient(succeeds=False)
+    failed_gateway.channels[failed_channel.name] = failed_channel
+    register_routes(failed_gateway)
+    failed_channel._gateway = failed_gateway
+
+    async def _failure():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=failed_channel.app),
+            base_url="http://testserver",
+        ) as client:
+            return await client.post("/api/research/rag/reindex", json={"all": True})
+
+    failed = asyncio.run(_failure())
+    assert failed.status_code == 500
+    assert failed.json()["detail"] == "hnsw repair failed"
 
 
 def test_watcher_items_and_actions(tmp_path: Path):

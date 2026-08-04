@@ -95,7 +95,7 @@ class OpenAIProvider(LLMProvider):
                     )
                     await asyncio.sleep(delay)
                     continue
-                response.raise_for_status()
+                self._raise_for_status_with_detail(response)
                 return self._parse_response(response.json())
             except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as exc:
                 last_exc = exc
@@ -135,7 +135,11 @@ class OpenAIProvider(LLMProvider):
             headers=headers,
             json=payload,
         ) as response:
-            response.raise_for_status()
+            if response.is_error:
+                # Streaming responses are not buffered automatically.  Read
+                # the small error body so the provider's diagnostic survives.
+                await response.aread()
+            self._raise_for_status_with_detail(response)
             async for line in response.aiter_lines():
                 if not line.startswith("data: "):
                     continue
@@ -256,6 +260,12 @@ class OpenAIProvider(LLMProvider):
                 msg["content"] = m.content
 
             if m.role == MessageRole.ASSISTANT and m.tool_calls:
+                # DeepSeek thinking mode requires the reasoning generated for
+                # an assistant tool call to be replayed on later requests.
+                # Do not send reasoning for ordinary assistant messages: some
+                # older reasoning-model APIs reject it outside tool turns.
+                if m.reasoning:
+                    msg["reasoning_content"] = m.reasoning
                 msg["tool_calls"] = [
                     {
                         "id": tc.id,
@@ -271,6 +281,36 @@ class OpenAIProvider(LLMProvider):
                 msg["tool_call_id"] = m.tool_call_id
             result.append(msg)
         return result
+
+    @staticmethod
+    def _raise_for_status_with_detail(response: httpx.Response) -> None:
+        """Raise HTTPStatusError while retaining the provider's error hint."""
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = ""
+            try:
+                data = response.json()
+                if isinstance(data, dict):
+                    error = data.get("error")
+                    if isinstance(error, dict):
+                        detail = str(error.get("message") or error.get("type") or "")
+                    if not detail:
+                        detail = str(data.get("message") or "")
+            except (ValueError, TypeError):
+                detail = ""
+            if not detail:
+                detail = response.text.strip()
+            if detail:
+                detail = " ".join(detail.split())[:2000]
+                message = f"{exc}. Provider response: {detail}"
+            else:
+                message = str(exc)
+            raise httpx.HTTPStatusError(
+                message,
+                request=exc.request,
+                response=exc.response,
+            ) from exc
 
     def _parse_response(self, data: dict[str, Any]) -> LLMResponse:
         choice = data["choices"][0]

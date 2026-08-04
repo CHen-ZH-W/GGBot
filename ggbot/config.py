@@ -188,6 +188,30 @@ class ResearchConfig(BaseModel):
     metadata_model_enabled: bool = Field(default=True, alias="metadataModelEnabled")
     metadata_model: str | None = Field(default=None, alias="metadataModel")
     metadata_preview_chars: int = Field(default=4000, alias="metadataPreviewChars")
+    conversation_memory_enabled: bool = Field(
+        default=True,
+        alias="conversationMemoryEnabled",
+    )
+    conversation_memory_model: str | None = Field(
+        default=None,
+        alias="conversationMemoryModel",
+    )
+    conversation_memory_recent_messages: int = Field(
+        default=12,
+        alias="conversationMemoryRecentMessages",
+    )
+    conversation_memory_max_source_chars: int = Field(
+        default=16000,
+        alias="conversationMemoryMaxSourceChars",
+    )
+    conversation_memory_max_items: int = Field(
+        default=6,
+        alias="conversationMemoryMaxItems",
+    )
+    conversation_memory_min_source_chars: int = Field(
+        default=80,
+        alias="conversationMemoryMinSourceChars",
+    )
     pdf_parse_model_enabled: bool = Field(default=False, alias="pdfParseModelEnabled")
     pdf_parse_max_chars: int = Field(default=60000, alias="pdfParseMaxChars")
     paper_batch_prepare_concurrency: int = Field(default=4, alias="paperBatchPrepareConcurrency")
@@ -208,8 +232,19 @@ class GatewayConfig(BaseModel):
     ssrf_protection: bool = Field(default=True, alias="ssrfProtection")
     blocked_ips: list[str] = Field(default_factory=list, alias="blockedIps")
     context_budget: int = Field(default=200000, alias="contextBudget")
+    # Provider hard cap used to make legacy 200k contextBudget configurations
+    # safe.  Raise this explicitly only when the selected model supports it.
+    provider_context_tokens: int = Field(
+        default=65536,
+        alias="providerContextTokens",
+    )
     keep_recent_tokens: int = Field(default=20000, alias="keepRecentTokens")
     buffer_ratio: float = Field(default=0.85, alias="bufferRatio")
+
+    @property
+    def effective_context_budget(self) -> int:
+        """Return the single token budget used by compaction and trimming."""
+        return max(1, min(self.context_budget, self.provider_context_tokens))
 
 
 # ---------------------------------------------------------------------------

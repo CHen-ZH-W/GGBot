@@ -135,6 +135,8 @@ class DeepResearchAgentTeam:
             f"Objective: {run.get('objective', '')}\n"
             f"Collection: {run.get('collection', '') or 'all'}\n"
             f"Task JSON:\n{_json(task)}\n\n"
+            f"Relevant cross-run memory and shared evidence (read-only):\n"
+            f"{self._shared_memory_context(str(task.get('question', '')) + ' ' + str(run.get('objective', '')))}\n\n"
             "Contract:\n"
             "- Use local paper tools first when available.\n"
             "- Record exact source spans with deepresearch_evidence_record.\n"
@@ -163,6 +165,8 @@ class DeepResearchAgentTeam:
             f"Run ID: {run.get('run_id', '')}\n"
             f"Claim ID: {claim_id}\n"
             f"Claim context:\n{_json(_claim_context(run, claim_id))}\n\n"
+            f"Relevant cross-run shared evidence (read-only):\n"
+            f"{self._shared_memory_context(str(_claim_context(run, claim_id)))}\n\n"
             "Contract:\n"
             "- Look for concrete counter-evidence, overreach, missing opposite work, "
             "and experimental口径 problems.\n"
@@ -191,6 +195,8 @@ class DeepResearchAgentTeam:
             f"Run ID: {run.get('run_id', '')}\n"
             f"Claim ID: {claim_id}\n"
             f"Claim context:\n{_json(_claim_context(run, claim_id))}\n\n"
+            f"Relevant cross-run shared evidence (read-only):\n"
+            f"{self._shared_memory_context(str(_claim_context(run, claim_id)))}\n\n"
             "Contract:\n"
             "- You may only choose ADD_EVIDENCE, NARROW_CLAIM, LOWER_CONFIDENCE, or DROP_CLAIM.\n"
             "- If you record a decision, use deepresearch_verification_record with "
@@ -271,6 +277,23 @@ class DeepResearchAgentTeam:
             stop_reason=result.stop_reason.value,
             error=result.error or "",
         )
+
+    def _shared_memory_context(self, query: str, *, limit: int = 6) -> str:
+        store = getattr(self.workspace, "memory_store", None)
+        if store is None:
+            return "(none)"
+        memory = store.search_memory(query, limit=limit)
+        evidence = store.search_evidence(query, limit=limit)
+        if not memory and not evidence:
+            return "(none)"
+        return _json({
+            "long_term_memory": memory,
+            "shared_evidence": evidence,
+            "policy": (
+                "Use as leads only. Revalidate open/tentative items; do not treat "
+                "conversation-derived evidence as paper-grounded fact."
+            ),
+        })
 
 
 class AgentTeamResearchWorker:
