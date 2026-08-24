@@ -52,81 +52,43 @@ class StopRequested(Exception):
 class AgentLoop:
     """Orchestrates one full turn of the agent for a single session."""
 
-    _GATED_RESEARCH_TOOL_NAMES = {
-        "web_search",
-        "web_fetch",
-    }
-    _GATED_RESEARCH_TOOL_PREFIXES = (
-        "paper_",
-        "research_",
-        "watcher_",
-        "deepresearch_",
-    )
-    # Local RAG health and repair are core maintenance capabilities.  Keep
-    # them discoverable even when the current wording does not match the
-    # research-intent router; silently removing a repair tool makes an
-    # explicit user operation look as if the installation is broken.
-    _ALWAYS_EXPOSED_RESEARCH_TOOL_NAMES = {
-        "paper_rag_status",
-        "paper_rag_reindex",
-    }
-    _EXPLICIT_RESEARCH_TOOL_NAME_RE = re.compile(
-        r"(?<![\w])(?:paper|research|watcher|deepresearch)_[a-z0-9_]+(?![\w])",
-        re.IGNORECASE,
-    )
-    _RESEARCH_TOOL_INTENT_RE = re.compile(
-        r"("
-        r"\b(web|online|internet|browse|browsing|search|fetch|url|http|https)\b|"
-        r"\b(latest|recent|today|yesterday|news|up-to-date|current sources?)\b|"
-        r"\b(paper|papers|arxiv|doi|literature|citation|source|sources|rag|knowledge base)\b|"
-        r"\b(research|study|survey|review|trend|state of the art|research memory|watcher|monitor|deep research)\b|"
-        r"联网|上网|搜索|搜一下|查找|查一下|查资料|检索|抓取|网页|链接|网址|"
-        r"最新|最近|今天|昨天|新闻|论文|文献|引用|来源|资料库|知识库|"
-        r"研究|调研|综述|现状|趋势|发展方向|相关工作|技术路线|"
-        r"研究记忆|记忆|监控|深度研究|日报|周报|月报"
-        r")",
-        re.IGNORECASE,
-    )
-    _RESEARCH_OPERATION_INTENT_RE = re.compile(
-        r"("
-        r"\b(?:paper_ingest|paper_batch_ingest|paper_batch_status|paper_rag_status|"
-        r"paper_rag_reindex|web_fetch|web_search)\b|"
-        r"(?:论文|文献|文章|网页|页面|链接|网址|[一二三四五六七八九十百\d]+\s*篇)"
-        r"[\s\S]{0,120}?"
-        r"(?:导入|入库|重试|重新导入|抓取|访问|可访问|重定向|下载)|"
-        r"(?:导入|入库|重试|重新导入|抓取|访问|可访问|重定向|下载)"
-        r"[\s\S]{0,120}?"
-        r"(?:论文|文献|文章|网页|页面|链接|网址|[一二三四五六七八九十百\d]+\s*篇)"
-        r")",
-        re.IGNORECASE,
-    )
-    _RESEARCH_MAINTENANCE_INTENT_RE = re.compile(
-        r"("
-        r"(?:论文库|文献库|资料库|知识库|向量库|向量索引|全文索引|全库|"
-        r"\brag\b|\bchroma(?:db)?\b|\bvector\s+(?:store|index)\b|\bpaper\s+library\b)"
-        r"[\s\S]{0,80}?"
-        r"(?:重建|修复|重新索引|重索引|检查|状态|健康|探测|验证|"
-        r"rebuild|repair|reindex|status|health|probe|validate)|"
-        r"(?:重建|修复|重新索引|重索引|检查|状态|健康|探测|验证|"
-        r"rebuild|repair|reindex|status|health|probe|validate)"
-        r"[\s\S]{0,80}?"
-        r"(?:论文库|文献库|资料库|知识库|向量库|向量索引|全文索引|全库|"
-        r"\brag\b|\bchroma(?:db)?\b|\bvector\s+(?:store|index)\b|\bpaper\s+library\b)"
-        r")",
-        re.IGNORECASE,
-    )
-    _RESEARCH_CONTINUATION_RE = re.compile(
-        r"^\s*(?:(?:现在(?:就)?|立即|马上)\s*)?(?:"
-        r"好(?:的)?|可以|行|明白|继续|请继续|继续处理|接着|"
-        r"再试(?:一次)?|重试|开始|就这么做|按这个|"
-        r"continue|try again|go ahead"
-        r")(?:[\s，,。.!！]|$)",
-        re.IGNORECASE,
-    )
     _PAPER_LIBRARY_FOLLOWUP_RE = re.compile(
         r"这篇|那篇|该论文|该文献|第[一二三四五六七八九十百\d]+篇|前一篇|后一篇|"
         r"前者|后者|它(?:的|有|是|讲|用)|"
         r"\b(?:this|that|the|previous|next|first|second|third)\s+paper\b",
+        re.IGNORECASE,
+    )
+    _DIAGNOSTIC_REQUEST_RE = re.compile(
+        r"检查|查看|分析|诊断|状态|健康状况|有没有问题|是否有问题|"
+        r"\b(?:check|inspect|audit|analyse|analyze|diagnose|status)\b",
+        re.IGNORECASE,
+    )
+    _QUESTION_REQUEST_RE = re.compile(
+        r"为什么|为何|怎么|如何|是否|要不要|需不需要|可以吗|可不可以|"
+        r"\b(?:why|how|whether|should|do we need|can we)\b",
+        re.IGNORECASE,
+    )
+    _WRITE_REQUEST_RE = re.compile(
+        r"修复|修改|替换|重建|清理|删除|更新|同步|重新索引|导入|添加|"
+        r"移动|创建|保存|启用|停用|"
+        r"\b(?:repair|fix|modify|replace|rebuild|clean(?:up)?|delete|update|"
+        r"sync|reindex|import|add|move|create|save|enable|disable)\b",
+        re.IGNORECASE,
+    )
+    _DIAGNOSTIC_WITH_REPAIR_RE = re.compile(
+        r"(?:并|然后|同时|随后|检查后|确认后|发现问题(?:后)?(?:就)?|"
+        r"(?:若|如果).{0,10}).{0,8}"
+        r"(?:修复|修改|替换|重建|清理|删除|更新|同步|重新索引)|"
+        r"\b(?:and|then|if\s+needed)\b.{0,16}"
+        r"\b(?:repair|fix|modify|replace|rebuild|clean(?:up)?|delete|update|sync|reindex)\b",
+        re.IGNORECASE,
+    )
+    _FULL_RAG_REBUILD_RE = re.compile(
+        r"^\s*(?:(?:请)?(?:确认|执行|开始|进行|立即|现在开始|我要|希望|帮我)"
+        r".{0,12})?(?:全库|全量|整个|全部).{0,8}(?:重建|重索引)"
+        r"(?:一下|吧|。|！|!|$)|"
+        r"^\s*(?:please\s+)?(?:confirm|execute|start|run)\b.{0,24}"
+        r"\b(?:full|entire|whole)\b.{0,12}\b(?:rag\s+)?(?:rebuild|reindex)\b",
         re.IGNORECASE,
     )
 
@@ -165,6 +127,9 @@ class AgentLoop:
         on_stream: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
         on_retry_wait: Callable[[float], Awaitable[None]] | None = None,
+        on_run_started: Callable[..., Awaitable[None]] | None = None,
+        on_run_finished: Callable[..., Awaitable[None]] | None = None,
+        execution_policy: Callable[[InboundMessage], dict[str, Any] | None] | None = None,
     ) -> None:
         """Register optional observability callbacks (merges with existing)."""
         if on_stream is not None:
@@ -173,6 +138,12 @@ class AgentLoop:
             self._callbacks["on_progress"] = on_progress
         if on_retry_wait is not None:
             self._callbacks["on_retry_wait"] = on_retry_wait
+        if on_run_started is not None:
+            self._callbacks["on_run_started"] = on_run_started
+        if on_run_finished is not None:
+            self._callbacks["on_run_finished"] = on_run_finished
+        if execution_policy is not None:
+            self._callbacks["execution_policy"] = execution_policy
 
     def request_stop(self, session_key: str) -> None:
         """Request cooperative cancellation of the current run."""
@@ -263,10 +234,14 @@ class AgentLoop:
                 return
 
             self._set_status(session_key, "RUNNING")
+            result: Any = None
+            lifecycle_error = ""
+            await self._emit_run_lifecycle("on_run_started", inbound)
             try:
-                await self._execute_phases(inbound, reply)
+                result = await self._execute_phases(inbound, reply)
             except StopRequested:
                 self._stop_flags.discard(session_key)
+                lifecycle_error = "stopped by user request"
                 if not self._suppress_output(inbound):
                     await reply(
                         OutboundMessage.from_inbound(
@@ -276,8 +251,13 @@ class AgentLoop:
                         )
                     )
             except asyncio.CancelledError:
+                lifecycle_error = "agent run cancelled"
                 raise
             except Exception as exc:
+                detail = str(exc).strip()
+                lifecycle_error = (
+                    f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+                )
                 logger.exception("AgentLoop failed for %s", session_key)
                 if not self._suppress_output(inbound):
                     await reply(
@@ -288,6 +268,12 @@ class AgentLoop:
                         )
                     )
             finally:
+                await self._emit_run_lifecycle(
+                    "on_run_finished",
+                    inbound,
+                    result,
+                    lifecycle_error,
+                )
                 self._set_status(session_key, "IDLE")
 
     # ------------------------------------------------------------------
@@ -298,7 +284,7 @@ class AgentLoop:
         self,
         inbound: InboundMessage,
         reply: ChannelCallback,
-    ) -> None:
+    ) -> Any:
         session_key = inbound.derive_session_key()
         ephemeral = self._is_ephemeral(inbound)
 
@@ -388,6 +374,17 @@ class AgentLoop:
         if not ephemeral and self._should_sediment_conversation(inbound, result):
             self._set_phase(session_key, "REFLECT")
             await self._phase_sediment_conversation(inbound, session)
+        return result
+
+    async def _emit_run_lifecycle(self, name: str, *args: Any) -> None:
+        """Run a best-effort lifecycle hook without masking agent outcomes."""
+        callback = self._callbacks.get(name)
+        if callback is None:
+            return
+        try:
+            await callback(*args)
+        except Exception:
+            logger.exception("Agent lifecycle callback %s failed", name)
 
     # ------------------------------------------------------------------
     # Phase implementations
@@ -561,19 +558,30 @@ class AgentLoop:
             before_iteration=_before_iteration,
             after_iteration=_after_iteration,
             before_execute_tools=_before_tools,
-            on_stream=_emit_stream,
+            # Background runs suppress output, so non-streaming provider calls
+            # are both cheaper and safely retryable before any tool execution.
+            on_stream=None if background else _emit_stream,
             # Provider reasoning remains available to internal/specialized
             # callers, but it must never share the user-visible answer stream.
             on_reasoning=None,
             on_checkpoint=_checkpoint_run_messages,
         )
 
-        tool_registry = self._tool_registry_for_run(inbound, messages)
+        execution_policy = self._execution_policy_for_run(inbound)
+        tool_registry = self._tool_registry_for_run(
+            inbound,
+            messages,
+            execution_policy=execution_policy,
+        )
         tool_context = ToolContext(
             workspace=self.config.workspace_path,
             channel=inbound.channel,
             session_key=session_key,
             user_id=inbound.user_id,
+            mutation_scope=self._mutation_scope_for_inbound(
+                inbound,
+                execution_policy=execution_policy,
+            ),
         )
         run_messages = list(messages)
         auto_searched_papers = False
@@ -613,71 +621,54 @@ class AgentLoop:
         self,
         inbound: InboundMessage,
         messages: list[AgentMessage] | None = None,
+        *,
+        execution_policy: dict[str, Any] | None = None,
     ) -> ToolRegistry:
-        if (
-            self._should_expose_research_tools(inbound, messages)
-            or self._should_auto_search_paper_library(inbound, messages)
-        ):
-            return self.tool_registry
+        """Return full chat tools or a least-privilege internal task view.
 
-        available = set(self.tool_registry.list_tools())
-        allowed = {
-            name
-            for name in available
-            if (
-                name in self._ALWAYS_EXPOSED_RESEARCH_TOOL_NAMES
-                or not self._is_gated_research_tool(name)
-            )
-        }
-        if len(allowed) == len(available):
-            return self.tool_registry
-        return self.tool_registry.scoped(allowed)
+        Ordinary conversations keep stable tool visibility. Verified managed
+        background work instead receives only the capabilities declared by its
+        persisted execution policy. Heartbeat goal nudges are reminders and do
+        not need tools at all.
+        """
+        if execution_policy is not None:
+            names = {
+                str(name)
+                for name in execution_policy.get("tool_names", [])
+                if str(name).strip()
+            }
+            return self.tool_registry.scoped(names)
+        if inbound.metadata.get("is_heartbeat") and inbound.metadata.get("goal_nudge"):
+            return self.tool_registry.scoped(set())
+        return self.tool_registry
 
-    @classmethod
-    def _is_gated_research_tool(cls, name: str) -> bool:
-        return (
-            name in cls._GATED_RESEARCH_TOOL_NAMES
-            or any(name.startswith(prefix) for prefix in cls._GATED_RESEARCH_TOOL_PREFIXES)
-        )
-
-    @classmethod
-    def _should_expose_research_tools(
-        cls,
+    def _execution_policy_for_run(
+        self,
         inbound: InboundMessage,
-        messages: list[AgentMessage] | None = None,
-    ) -> bool:
-        metadata = inbound.metadata or {}
-        if (
-            metadata.get("background_run")
-            or metadata.get("watcher_task_id")
-            or metadata.get("watcher_report_type")
-            or metadata.get("deepresearch_run_id")
-        ):
-            return True
-        if inbound.channel.startswith("deepresearch"):
-            return True
-        text = inbound.text or ""
-        if cls._has_direct_research_intent(text):
-            return True
-        if not messages or not cls._RESEARCH_CONTINUATION_RE.search(text):
-            return False
-        return any(
-            cls._has_direct_research_intent(previous)
-            for previous in cls._recent_conversation_texts(
-                messages,
-                current_text=text,
-                limit=2,
-            )
-        )
-
-    @classmethod
-    def _has_direct_research_intent(cls, text: str) -> bool:
-        return bool(
-            cls._EXPLICIT_RESEARCH_TOOL_NAME_RE.search(text)
-            or cls._RESEARCH_TOOL_INTENT_RE.search(text)
-            or cls._RESEARCH_OPERATION_INTENT_RE.search(text)
-            or cls._RESEARCH_MAINTENANCE_INTENT_RE.search(text)
-        )
+    ) -> dict[str, Any] | None:
+        provider = self._callbacks.get("execution_policy")
+        if not callable(provider):
+            return None
+        try:
+            policy = provider(inbound)
+        except Exception:
+            logger.exception("Background execution policy lookup failed")
+            return None
+        if not isinstance(policy, dict):
+            return None
+        mutation_scope = str(policy.get("mutation_scope", ""))
+        tool_names = policy.get("tool_names")
+        if mutation_scope not in {"read_only", "write"}:
+            logger.error("Rejected invalid background mutation scope %r", mutation_scope)
+            return None
+        if not isinstance(tool_names, (list, tuple, set, frozenset)):
+            logger.error("Rejected background execution policy without tool names")
+            return None
+        return {
+            **policy,
+            "mutation_scope": mutation_scope,
+            "tool_names": [str(name) for name in tool_names if str(name).strip()],
+        }
 
     @staticmethod
     def _recent_conversation_texts(
@@ -690,7 +681,7 @@ class AgentLoop:
 
         The current user message is already present at the end of the context,
         so skip it once. Keeping this window small prevents one old research
-        request from enabling slow tools for the rest of the session.
+        request from triggering automatic paper retrieval indefinitely.
         """
         recent: list[str] = []
         skipped_current = False
@@ -724,6 +715,7 @@ class AgentLoop:
             or metadata.get("watcher_task_id")
             or metadata.get("watcher_report_type")
             or metadata.get("deepresearch_run_id")
+            or metadata.get("is_heartbeat")
             or inbound.channel.startswith("deepresearch")
         ):
             return False
@@ -942,6 +934,44 @@ class AgentLoop:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @classmethod
+    def _mutation_scope_for_user_text(cls, text: str) -> str:
+        """Convert the current user's wording into an execution boundary.
+
+        Tool schemas remain visible on every ordinary turn.  The scope is
+        attached to ``ToolContext`` so a model cannot turn a diagnostic request
+        into a mutation merely by emitting a write-capable tool call.
+        """
+        value = str(text or "").strip()
+        if cls._FULL_RAG_REBUILD_RE.search(value):
+            return "full_rebuild"
+        is_question = bool(cls._QUESTION_REQUEST_RE.search(value))
+        is_diagnostic = bool(cls._DIAGNOSTIC_REQUEST_RE.search(value))
+        requests_write = bool(cls._WRITE_REQUEST_RE.search(value))
+        if is_question:
+            return "read_only"
+        if is_diagnostic and not cls._DIAGNOSTIC_WITH_REPAIR_RE.search(value):
+            return "read_only"
+        if requests_write and not is_question:
+            return "write"
+        if is_diagnostic:
+            return "read_only"
+        return "unrestricted"
+
+    @classmethod
+    def _mutation_scope_for_inbound(
+        cls,
+        inbound: InboundMessage,
+        *,
+        execution_policy: dict[str, Any] | None = None,
+    ) -> str:
+        """Resolve authorization from provenance before parsing user text."""
+        if execution_policy is not None:
+            return str(execution_policy["mutation_scope"])
+        if inbound.metadata.get("is_heartbeat") and inbound.metadata.get("goal_nudge"):
+            return "read_only"
+        return cls._mutation_scope_for_user_text(inbound.text)
 
     def _get_lock(self, session_key: str) -> asyncio.Lock:
         if session_key not in self._locks:

@@ -10,18 +10,20 @@ from pathlib import Path
 
 from ggbot.bus.events import AgentMessage, MessageRole
 from ggbot.cron import CronManager
-from ggbot.research.papers.store import PaperStore
-from ggbot.research.papers.ingest import ingest_paper
 from ggbot.research.memory import ResearchMemoryStore
+from ggbot.research.papers.ingest import ingest_paper
+from ggbot.research.papers.store import PaperStore
 from ggbot.research.watcher.management_tools import (
     WatcherMonitorCreateTool,
     WatcherMonitorUpdateTool,
+    WatcherReportSaveTool,
 )
-from ggbot.research.watcher.workspace import WatcherWorkspace
 from ggbot.research.watcher.sources import WatchItem
 from ggbot.research.watcher.store import WatcherStore
+from ggbot.research.watcher.workspace import EMPTY_REPORT_MESSAGE, WatcherWorkspace
 from ggbot.session.manager import SessionManager
 from ggbot.session.store import MemoryStore
+from ggbot.tools.base import ToolContext
 
 
 def _workspace(tmp_path: Path) -> tuple[WatcherWorkspace, CronManager, PaperStore, SessionManager]:
@@ -381,6 +383,58 @@ def test_default_report_schedules_are_automatic_period_end_jobs(tmp_path: Path):
     assert "前一天" in cron.get_job(schedules["monthly"]["cron_job_id"]).text
 
 
+def test_report_schedule_due_on_only_selects_reports_needed_that_day(tmp_path: Path):
+    watcher = WatcherWorkspace(tmp_path)
+    sunday = date(2026, 8, 23)
+
+    assert watcher._report_schedule_due_on({
+        "report_type": "daily",
+        "enabled": True,
+    }, sunday) is True
+    assert watcher._report_schedule_due_on({
+        "report_type": "weekly",
+        "weekday": 6,
+        "enabled": True,
+    }, sunday) is True
+    assert watcher._report_schedule_due_on({
+        "report_type": "weekly",
+        "weekday": 0,
+        "enabled": True,
+    }, sunday) is False
+    assert watcher._report_schedule_due_on({
+        "report_type": "monthly",
+        "day_of_month": 23,
+        "enabled": True,
+    }, sunday) is True
+    assert watcher._report_schedule_due_on({
+        "report_type": "monthly",
+        "day_of_month": 1,
+        "enabled": True,
+    }, sunday) is False
+    assert watcher._report_schedule_due_on({
+        "report_type": "daily",
+        "enabled": False,
+    }, sunday) is False
+
+
+def test_report_schedule_marks_an_execution_updated_today(tmp_path: Path):
+    watcher = WatcherWorkspace(tmp_path, default_timezone="UTC")
+    weekly = watcher.get_report_schedule("weekly")
+    assert weekly is not None
+    weekly["execution"] = {
+        "execution_id": "bg_manual_weekly",
+        "status": "completed",
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+
+    listed = {
+        item["report_type"]: item
+        for item in watcher.list_report_schedules()
+    }
+
+    assert listed["weekly"]["execution_today"] is True
+
+
 def test_legacy_utc_watcher_defaults_migrate_to_local_timezone(tmp_path: Path):
     cron = CronManager(tmp_path)
     monitor_job = cron.add_job(
@@ -651,6 +705,61 @@ def test_report_prepare_run_uses_scheduled_timezone_and_save_requires_period(tmp
         raise AssertionError("save_report should require period_end")
 
 
+def test_empty_report_period_persists_hidden_success_and_rejects_false_skip(tmp_path: Path):
+    watcher = WatcherWorkspace(tmp_path, default_timezone="UTC")
+    skipped = watcher.skip_report({
+        "report_type": "daily",
+        "period_start": "2026-08-22",
+        "period_end": "2026-08-22",
+        "timezone": "UTC",
+    })
+
+    assert skipped["status"] == "skipped"
+    assert skipped["skip_reason"] == "no_activity"
+    assert skipped["message"] == EMPTY_REPORT_MESSAGE
+    assert watcher.list_reports("daily") == []
+    stored = [
+        json.loads(line)
+        for line in (tmp_path / "research" / "watcher" / "reports.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert stored == [skipped]
+
+    watcher.create_daily_task({
+        "title": "真实进展",
+        "date": "2026-08-23",
+    })
+    try:
+        watcher.skip_report({
+            "report_type": "daily",
+            "period_start": "2026-08-23",
+            "period_end": "2026-08-23",
+            "timezone": "UTC",
+        })
+    except ValueError as exc:
+        assert "period contains activity" in str(exc)
+    else:
+        raise AssertionError("skip_report should reject a period that contains activity")
+
+
+def test_report_save_tool_falls_back_to_hidden_skip_for_empty_period(tmp_path: Path):
+    watcher = WatcherWorkspace(tmp_path, default_timezone="UTC")
+    tool = WatcherReportSaveTool(watcher)
+
+    result = asyncio.run(tool.execute({
+        "report_type": "daily",
+        "period_start": "2026-08-22",
+        "period_end": "2026-08-22",
+        "timezone": "UTC",
+        "content": "# 科研日报 — 2026-08-22\n\n本周期暂无可总结记录。",
+    }, ToolContext(workspace=tmp_path)))
+
+    assert result.is_error is False
+    assert json.loads(result.output)["status"] == "skipped"
+    assert watcher.list_reports("daily") == []
+
+
 def test_report_prompt_uses_distinct_research_review_templates(tmp_path: Path):
     watcher, _, _, _ = _workspace(tmp_path)
 
@@ -665,13 +774,14 @@ def test_report_prompt_uses_distinct_research_review_templates(tmp_path: Path):
     assert "明日建议最多 3 条" in daily
     assert "watcher_report_prepare_run" in daily
     assert "scheduled_run_at='{{cron_scheduled_run_at}}'" in daily
-    assert "watcher_report_prepare_run 返回的 period_start 和 period_end" in daily
+    assert "watcher_report_prepare_run 返回的 timezone、period_start 和 period_end" in daily
     assert "周报要中等篇幅，偏复盘" in weekly
     assert "重要发现与阅读队列" in weekly
     assert "月报可以更完整，偏战略" in monthly
     assert "重要发现与决策记录" in monthly
-    assert "本周期暂无可总结记录" in daily
-    assert "不要凑空章节" in daily
+    assert "watcher_report_skip" in daily
+    assert EMPTY_REPORT_MESSAGE in daily
+    assert "不显示报告卡片" in daily
     assert "不要建议“配置自动日报/周报/月报”" in daily
     assert "有序列表必须使用递增编号" in daily
     assert "不要把默认 watcher_fetch 数据源描述为用户配置的监控器" in weekly

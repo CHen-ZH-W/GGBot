@@ -292,23 +292,41 @@ class RAGClient:
         stats["vector_store"] = vector_store
         return stats
 
-    async def reindex_document(self, doc_id: str, collection: str | None = None) -> dict[str, Any]:
+    async def reindex_document(
+        self,
+        doc_id: str,
+        collection: str | None = None,
+        *,
+        source_path: str | Path | None = None,
+        title: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         doc = self.store.get_document_summary(doc_id, collection=collection)
-        if doc is None:
+        if doc is None and source_path is None:
             return {"doc_id": doc_id, "indexed": False, "error": "document not found"}
-        if not doc.source_path:
+        effective_source_path = str(source_path or getattr(doc, "source_path", "") or "")
+        if not effective_source_path:
             return {"doc_id": doc_id, "indexed": False, "error": "document has no source_path"}
-        source = Path(doc.source_path).expanduser()
+        source = Path(effective_source_path).expanduser()
+        if not source.is_absolute():
+            source = (self.workspace / source).resolve()
         if not source.exists():
             return {"doc_id": doc_id, "indexed": False, "error": f"source file not found: {source}"}
-        metadata = dict(doc.metadata)
+        effective_collection = (
+            collection
+            if collection is not None
+            else str(getattr(doc, "collection", "") or "")
+        )
+        effective_metadata = dict(getattr(doc, "metadata", {}) or {})
+        if metadata:
+            effective_metadata.update(metadata)
         try:
             reindexed = self.store.ingest_path(
                 source,
-                collection=doc.collection,
-                document_id=doc.doc_id,
-                title=doc.title,
-                metadata=metadata,
+                collection=effective_collection,
+                document_id=doc_id,
+                title=title or str(getattr(doc, "title", "") or doc_id),
+                metadata=effective_metadata,
             )
             await self._embed_document_chunks(reindexed.doc_id, collection=reindexed.collection)
         except Exception as exc:
@@ -358,18 +376,19 @@ class RAGClient:
             "indexed": True,
             "collection": reindexed.collection,
             "chunk_count": summary.chunk_count if summary is not None else 0,
+            "source_path": reindexed.source_path,
             "vector_operation": upsert_status,
             "health": health,
         }
 
     async def reindex_all(self, collection: str | None = None) -> dict[str, Any]:
-        return await self.rebuild_vector_index(collection=collection, refresh_embeddings=True)
+        return await self.rebuild_vector_index(collection=collection, refresh_embeddings=False)
 
     async def rebuild_vector_index(
         self,
         *,
         collection: str | None = None,
-        refresh_embeddings: bool = True,
+        refresh_embeddings: bool = False,
         papers: list[Any] | None = None,
     ) -> dict[str, Any]:
         """Safely replace collection/all Chroma data from local RAG chunks."""
@@ -474,6 +493,60 @@ class RAGClient:
         output["recovery"] = recovery
         return output
 
+    async def cleanup_redundant_vector_collections(
+        self,
+        *,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Clean unused derived Chroma collections without rebuilding vectors."""
+        operation = {
+            "operation": "cleanup_redundant_collections",
+            "dry_run": dry_run,
+        }
+        if self.vector_index is None or not hasattr(
+            self.vector_index,
+            "cleanup_redundant_collections",
+        ):
+            return {
+                **operation,
+                "cleaned": False,
+                "error": "configured vector index does not support redundant cleanup",
+            }
+        try:
+            result = self.vector_index.cleanup_redundant_collections(
+                self.store.list_chunks(),
+                dry_run=dry_run,
+            )
+        except Exception as exc:
+            status = self._record_vector_status({
+                **operation,
+                "status": "failed",
+                "cleaned": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            return dict(status)
+        if result.get("error"):
+            status = self._record_vector_status({
+                **operation,
+                "status": "refused",
+                "cleaned": False,
+                "error": result["error"],
+            })
+            return {**result, **status}
+        if dry_run:
+            return {
+                **result,
+                **operation,
+                "status": "planned",
+            }
+        status = self._record_vector_status({
+            **operation,
+            "status": "cleaned",
+            "cleaned": True,
+            "removed_collections": result.get("removed_collections", []),
+        })
+        return {**result, **status}
+
     async def _recover_missing_paper_documents(
         self,
         papers: list[Any],
@@ -488,9 +561,7 @@ class RAGClient:
             paper_id = str(getattr(paper, "paper_id", "") or "").strip()
             if not paper_id:
                 continue
-            if self.store.get_document_summary(paper_id) is not None:
-                already_indexed.append(paper_id)
-                continue
+            current_document = self.store.get_document_summary(paper_id)
             extra = dict(getattr(paper, "extra", {}) or {})
             candidates = [
                 str(extra.get("parsed_text_path", "") or ""),
@@ -507,6 +578,20 @@ class RAGClient:
                 (source for source in resolved_sources if source.is_file()),
                 None,
             )
+            if current_document is not None and existing_source is not None:
+                current_source = Path(str(current_document.source_path or "")).expanduser()
+                if not current_source.is_absolute():
+                    current_source = self.workspace / current_source
+                try:
+                    sources_match = current_source.resolve() == existing_source.resolve()
+                except OSError:
+                    sources_match = current_source == existing_source
+                if sources_match:
+                    already_indexed.append(paper_id)
+                    continue
+            elif current_document is not None and not recorded_sources:
+                already_indexed.append(paper_id)
+                continue
             if existing_source is None:
                 if recorded_sources:
                     failures.append({

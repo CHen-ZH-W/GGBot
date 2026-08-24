@@ -202,6 +202,74 @@ class ChromaVectorIndex:
                 )
         return health
 
+    def cleanup_redundant_collections(
+        self,
+        chunks: list[LocalChunk],
+        *,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Remove only managed Chroma collections unused by authoritative chunks.
+
+        Redundancy is computed by the same full-library health probe used for
+        reporting.  Active logical collections, LocalRAG documents/chunks,
+        embeddings, PaperStore records, and paper source files are untouched.
+        """
+        before = self.health_check(chunks)
+        redundant = list(before.get("redundant_collections") or [])
+        if not before.get("healthy"):
+            return {
+                "cleaned": False,
+                "dry_run": dry_run,
+                "planned_collections": redundant,
+                "removed_collections": [],
+                "health": before,
+                "error": (
+                    "active Chroma collections are unhealthy; redundant cleanup "
+                    "cannot repair active ANN failures"
+                ),
+            }
+        if dry_run or not redundant:
+            return {
+                "cleaned": not redundant,
+                "dry_run": dry_run,
+                "planned_collections": redundant,
+                "removed_collections": [],
+                "health": before,
+            }
+
+        client = self._ensure_client()
+        listed_names = {
+            self._collection_item_name(item)
+            for item in self._list_collections(client)
+        }
+        allowed_prefixes = (f"{self.collection_prefix}_", "ggbot_stage_")
+        targets = []
+        for name in redundant:
+            if name not in listed_names:
+                raise RuntimeError(f"redundant collection disappeared before cleanup: {name}")
+            if not name.startswith(allowed_prefixes):
+                raise RuntimeError(f"refusing to delete unmanaged Chroma collection: {name}")
+            targets.append(name)
+
+        removed: list[str] = []
+        for name in targets:
+            client.delete_collection(name=name)
+            removed.append(name)
+
+        after = self.health_check(chunks)
+        if not after.get("healthy") or after.get("redundant_collections"):
+            raise RuntimeError(
+                "redundant cleanup did not leave a healthy, non-redundant index: "
+                f"{after}"
+            )
+        return {
+            "cleaned": True,
+            "dry_run": False,
+            "planned_collections": redundant,
+            "removed_collections": removed,
+            "health": after,
+        }
+
     def rebuild(
         self,
         chunks: list[LocalChunk],

@@ -143,6 +143,14 @@ class PaperIngestResult:
     duplicate: bool = False
 
 
+@dataclass
+class PaperSourceReplaceResult:
+    paper: Paper
+    rag: dict[str, Any]
+    previous_source_path: str
+    old_file_deleted: bool = False
+
+
 def queued_rag_status() -> dict[str, Any]:
     return {
         "indexed": False,
@@ -156,6 +164,30 @@ def _completed_rag_status(status: dict[str, Any]) -> dict[str, Any]:
     completed["indexing"] = False
     completed.setdefault("status", "indexed" if completed.get("indexed") else "failed")
     return completed
+
+
+def paper_index_source_path(paper: Paper) -> str:
+    """Return the source path that should back this paper's RAG document."""
+    parsed = str(paper.extra.get("parsed_text_path", "") or "")
+    if parsed and Path(parsed).expanduser().is_file():
+        return parsed
+    return str(paper.pdf_path or parsed or "")
+
+
+def paper_rag_metadata(paper: Paper, *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the canonical metadata attached to a paper's RAG document."""
+    return {
+        "paper_id": paper.paper_id,
+        "authors": paper.authors,
+        "venue": paper.venue,
+        "year": paper.year,
+        "arxiv_id": paper.arxiv_id,
+        "doi": paper.doi,
+        "tags": paper.tags,
+        "source_url": paper.source_url,
+        "collection_id": paper.collection_id,
+        **(extra if extra is not None else paper.extra),
+    }
 
 
 @dataclass
@@ -784,6 +816,120 @@ async def ingest_paper(
     return result
 
 
+async def replace_paper_source(
+    *,
+    store: PaperStore,
+    rag_client: Any,
+    paper_id: str,
+    source_path: str | Path | None = None,
+    source_url: str | None = None,
+    workspace: Path | None = None,
+) -> PaperSourceReplaceResult:
+    """Replace one paper's source while keeping PaperStore and RAG aligned."""
+    paper = store.get(paper_id)
+    if paper is None:
+        raise ValueError(f"paper not found: {paper_id}")
+    if rag_client is None:
+        raise ValueError("RAG client is not available")
+    if source_path is None and not str(source_url or "").strip():
+        raise ValueError("source_path or source_url is required")
+
+    resolved_source = _resolve_source_path(source_path, workspace) if source_path else None
+    downloaded_source = False
+    if resolved_source is None:
+        if workspace is None:
+            raise ValueError("workspace is required when importing from source_url")
+        resolved_source = await download_paper_source(
+            str(source_url or "").strip(),
+            workspace / "research" / "papers" / "files",
+        )
+        downloaded_source = True
+    resolved_source = validate_paper_path(resolved_source)
+
+    managed_source = resolved_source
+    copied_source = False
+    if workspace is not None:
+        managed_source = _copy_into_paper_library(resolved_source, workspace)
+        copied_source = managed_source.resolve() != resolved_source.resolve()
+
+    previous_source_path = str(paper.pdf_path or "")
+    previous_parsed_path = str(paper.extra.get("parsed_text_path", "") or "")
+    effective_source_url = (
+        str(source_url).strip() if source_url is not None else paper.source_url
+    )
+    next_extra = dict(paper.extra)
+    for key in (
+        "parsed_text_path",
+        "original_pdf_path",
+        "text_parse_model_error",
+    ):
+        next_extra.pop(key, None)
+    next_extra["source_kind"] = "url" if effective_source_url else "file"
+    if managed_source.suffix.lower() == ".pdf":
+        next_extra["text_parse_method"] = "heuristic"
+    else:
+        next_extra.pop("text_parse_method", None)
+
+    paper_for_index = Paper.from_dict(paper.to_dict())
+    paper_for_index.pdf_path = str(managed_source)
+    paper_for_index.source_url = effective_source_url
+    paper_for_index.extra = next_extra
+    result = await rag_client.reindex_document(
+        paper.paper_id,
+        collection=paper.collection,
+        source_path=managed_source,
+        title=paper.title,
+        metadata=paper_rag_metadata(paper_for_index),
+    )
+    if not result.get("indexed"):
+        if downloaded_source or copied_source:
+            _delete_managed_paper_file(managed_source, workspace)
+        raise ValueError(result.get("error", "source reindex failed"))
+
+    rag_status = _completed_rag_status({
+        "indexed": True,
+        "doc_id": paper.paper_id,
+        "chunk_count": int(result.get("chunk_count", 0) or 0),
+    })
+    updated = store.update_source(
+        paper.paper_id,
+        pdf_path=str(managed_source),
+        source_url=effective_source_url,
+        extra={
+            **next_extra,
+            "rag_status": rag_status,
+        },
+        extra_remove={
+            "parsed_text_path",
+            "original_pdf_path",
+            "text_parse_model_error",
+        },
+    )
+    if updated is None:
+        raise ValueError(f"paper disappeared while replacing source: {paper.paper_id}")
+
+    old_file_deleted = False
+    for old_path in dict.fromkeys((previous_source_path, previous_parsed_path)):
+        if not old_path:
+            continue
+        try:
+            previous = Path(old_path).expanduser().resolve()
+            current = managed_source.expanduser().resolve()
+        except OSError:
+            previous = Path(old_path).expanduser()
+            current = managed_source.expanduser()
+        if previous != current:
+            old_file_deleted = (
+                _delete_managed_paper_file(previous, workspace) or old_file_deleted
+            )
+    return PaperSourceReplaceResult(
+        paper=updated,
+        rag=rag_status,
+        previous_source_path=previous_source_path,
+        old_file_deleted=old_file_deleted,
+    )
+
+
 async def index_paper_for_rag(
     *,
     store: PaperStore,
@@ -805,18 +951,7 @@ async def index_paper_for_rag(
                 collection=paper.collection,
                 document_id=paper.paper_id,
                 title=paper.title,
-                metadata={
-                    "paper_id": paper.paper_id,
-                    "authors": paper.authors,
-                    "venue": paper.venue,
-                    "year": paper.year,
-                    "arxiv_id": paper.arxiv_id,
-                    "doi": paper.doi,
-                    "tags": paper.tags,
-                    "source_url": paper.source_url,
-                    "collection_id": paper.collection_id,
-                    **(evidence_metadata or {}),
-                },
+                metadata=paper_rag_metadata(paper, extra=evidence_metadata or {}),
                 image_paths=image_paths or [],
             )
             summary = await rag_client.get_document_summary(doc.doc_id, collection=paper.collection)
@@ -2009,6 +2144,22 @@ def _copy_into_paper_library(source: Path, workspace: Path) -> Path:
     dest = destination_dir / f"paper-{uuid.uuid4().hex[:12]}{source.suffix.lower()}"
     shutil.copy2(source, dest)
     return dest
+
+
+def _delete_managed_paper_file(source_path: str | Path, workspace: Path | None) -> bool:
+    """Delete a replaced source only when it belongs to the managed paper library."""
+    if workspace is None:
+        return False
+    try:
+        source = Path(source_path).expanduser().resolve()
+        library = (workspace / "research" / "papers" / "files").resolve()
+        source.relative_to(library)
+        if not source.is_file():
+            return False
+        source.unlink()
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _delete_duplicate_managed_source(

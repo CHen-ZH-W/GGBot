@@ -18,6 +18,7 @@ class ToolContext:
     channel: str = ""
     session_key: str = ""
     user_id: str | None = None
+    mutation_scope: str = "unrestricted"
 
 
 class Tool(ABC):

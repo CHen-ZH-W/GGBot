@@ -67,3 +67,6 @@ secrets.*
 .ipynb_checkpoints/
 .DS_Store
 Thumbs.db
+
+# Local interview notes
+/GGbot-面试详解.md

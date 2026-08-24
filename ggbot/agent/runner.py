@@ -146,13 +146,14 @@ class AgentRunner:
                 )
             except Exception as exc:
                 logger.exception("LLM call failed")
+                detail = str(exc).strip()
                 return AgentRunResult(
                     final_content=None,
                     messages=messages,
                     tools_used=tools_used,
                     usage=total_usage,
                     stop_reason=StopReason.ERROR,
-                    error=str(exc),
+                    error=detail or type(exc).__name__,
                     new_messages=list(new_messages),
                 )
 

@@ -139,6 +139,13 @@ class Gateway:
 
     async def publish(self, inbound: InboundMessage) -> None:
         """Publish an inbound message to the bus."""
+        background_runs = getattr(self, "_background_run_manager", None)
+        prepare = getattr(background_runs, "prepare_message", None)
+        if callable(prepare):
+            inbound = prepare(inbound)
+            if inbound is None:
+                logger.info("Suppressed duplicate durable background delivery")
+                return
         await self.message_bus.publish(inbound)
 
     async def notify_session(

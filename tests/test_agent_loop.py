@@ -17,6 +17,7 @@ from ggbot.bus.events import (
     MessageRole,
     OutboundMessage,
     OutboundMessageType,
+    ToolCall,
 )
 from ggbot.config import GGBotConfig
 from ggbot.memory.consolidator import Consolidator
@@ -194,6 +195,88 @@ class TestBasicFlow:
         assert len(collected) == 1
         assert collected[0].text == "Hello!"
         assert collected[0].message_type == OutboundMessageType.TEXT
+
+    def test_diagnostic_request_blocks_model_requested_mutation(
+        self,
+        agent_loop: AgentLoop,
+        reply,
+    ):
+        async def run() -> None:
+            agent_loop.provider = MockProvider([
+                ChatResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="mutate-during-check",
+                            name="echo",
+                            arguments={"text": "changed"},
+                        )
+                    ],
+                ),
+                ChatResponse(content="检查完成，未修改数据。"),
+            ])
+
+            await agent_loop.run_once(
+                InboundMessage(
+                    text="检查目前的 RAG 状态，查看是否有问题",
+                    channel="webui",
+                    chat_id="diagnostic-mutation",
+                ),
+                reply,
+            )
+
+            session = agent_loop.session_manager.get("webui:diagnostic-mutation")
+            assert session is not None
+            tool_results = [
+                message for message in session.messages
+                if message.role == MessageRole.TOOL and message.name == "echo"
+            ]
+            assert len(tool_results) == 1
+            assert "Mutation blocked" in tool_results[0].content
+            assert "changed" not in tool_results[0].content
+
+        asyncio.run(run())
+
+    def test_mutation_scope_requires_explicit_full_rebuild_wording(self):
+        assert AgentLoop._mutation_scope_for_user_text(
+            "检查目前的 RAG 状态，查看是否有问题"
+        ) == "read_only"
+        assert AgentLoop._mutation_scope_for_user_text(
+            "请帮我检查一下 RAG 是否有问题"
+        ) == "read_only"
+        assert AgentLoop._mutation_scope_for_user_text(
+            "检查全库重建状态"
+        ) == "read_only"
+        assert AgentLoop._mutation_scope_for_user_text(
+            "为什么动不动就要全库重建？"
+        ) == "read_only"
+        assert AgentLoop._mutation_scope_for_user_text(
+            "请分析为什么要进行全库重建"
+        ) == "read_only"
+        assert AgentLoop._mutation_scope_for_user_text(
+            "检查并修复这篇论文的源文件"
+        ) == "write"
+        assert AgentLoop._mutation_scope_for_user_text(
+            "确认执行全库重建"
+        ) == "full_rebuild"
+
+    def test_goal_nudge_is_explicitly_read_only_and_toolless(
+        self,
+        agent_loop: AgentLoop,
+    ):
+        inbound = InboundMessage(
+            text=(
+                "[heartbeat] Active goal reminder: finish the report\n"
+                "Please update progress or mark complete."
+            ),
+            channel="webui",
+            chat_id="goal-nudge",
+            metadata={"is_heartbeat": True, "goal_nudge": True},
+        )
+
+        assert AgentLoop._mutation_scope_for_user_text(inbound.text) == "write"
+        assert AgentLoop._mutation_scope_for_inbound(inbound) == "read_only"
+        assert agent_loop._tool_registry_for_run(inbound).list_tools() == []
 
     @pytest.mark.asyncio
     async def test_session_persisted(self, agent_loop: AgentLoop, reply, collected: list):
@@ -574,44 +657,17 @@ class TestToolExposure:
     ):
         asyncio.run(self._failed_article_reimport_exposes_paper_tools(agent_loop, reply))
 
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "帮我改写这篇文章，让表达更简洁",
-            "导入 Python 配置文件",
-        ],
-    )
-    def test_non_research_article_or_import_wording_stays_gated(self, text: str):
-        inbound = InboundMessage(text=text, channel="webui", chat_id="ordinary")
-
-        assert AgentLoop._should_expose_research_tools(inbound) is False
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "现在开始执行全库重建",
-            "修复当前 Chroma 索引",
-            "检查向量库健康状态",
-            "调用 paper_rag_reindex，全库重建",
-            "please run watcher_report_save",
-        ],
-    )
-    def test_explicit_research_maintenance_never_misses_tool_exposure(
-        self,
-        text: str,
-    ):
-        inbound = InboundMessage(text=text, channel="webui", chat_id="maintenance")
-
-        assert AgentLoop._should_expose_research_tools(inbound) is True
-
-    def test_rag_health_and_rebuild_tools_remain_visible_for_ordinary_wording(
+    def test_complete_registered_tool_set_remains_visible_for_ordinary_wording(
         self,
         agent_loop: AgentLoop,
     ):
         agent_loop.tool_registry.register_many([
             NamedReadOnlyTool("paper_search"),
+            NamedReadOnlyTool("paper_read"),
             NamedReadOnlyTool("paper_rag_status"),
             NamedReadOnlyTool("paper_rag_reindex"),
+            NamedReadOnlyTool("research_memory_list"),
+            NamedReadOnlyTool("watcher_list"),
         ])
 
         registry = agent_loop._tool_registry_for_run(
@@ -619,9 +675,70 @@ class TestToolExposure:
         )
         names = set(registry.list_tools())
 
-        assert "paper_rag_status" in names
-        assert "paper_rag_reindex" in names
-        assert "paper_search" not in names
+        assert registry is agent_loop.tool_registry
+        assert {
+            "paper_search",
+            "paper_read",
+            "paper_rag_status",
+            "paper_rag_reindex",
+            "research_memory_list",
+            "watcher_list",
+        }.issubset(names)
+
+    def test_paper_read_executes_in_ordinary_conversation_followup(
+        self,
+        agent_loop: AgentLoop,
+        reply,
+    ):
+        async def run() -> None:
+            provider = MockProvider([
+                ChatResponse(content="第一轮论文回答"),
+                ChatResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="read-followup",
+                            name="paper_read",
+                            arguments={},
+                        )
+                    ],
+                ),
+                ChatResponse(content="对比回答"),
+            ])
+            agent_loop.provider = provider
+            agent_loop.tool_registry.register(NamedReadOnlyTool("paper_read"))
+            chat_id = "ordinary-paper-followup"
+
+            await agent_loop.run_once(
+                InboundMessage(
+                    text="M2P-AD 和 CASL 是怎么做点云异常检测的？",
+                    channel="webui",
+                    chat_id=chat_id,
+                ),
+                reply,
+            )
+            await agent_loop.run_once(
+                InboundMessage(
+                    text="与现有的点云异常检测方法相比，他们的侧重点有什么不同？",
+                    channel="webui",
+                    chat_id=chat_id,
+                ),
+                reply,
+            )
+
+            assert "paper_read" in provider.tool_schemas[1]
+            session = agent_loop.session_manager.get(f"webui:{chat_id}")
+            assert session is not None
+            tool_results = [
+                message
+                for message in session.messages
+                if message.role == MessageRole.TOOL
+                and message.name == "paper_read"
+            ]
+            assert len(tool_results) == 1
+            assert tool_results[0].content == "ok"
+
+        asyncio.run(run())
 
     def test_full_library_rebuild_wording_exposes_complete_research_registry(
         self,
@@ -643,7 +760,7 @@ class TestToolExposure:
 
         assert registry is agent_loop.tool_registry
 
-    async def _research_followup_inherits_recent_tool_exposure(
+    async def _registered_tools_remain_visible_after_unrelated_followup(
         self,
         agent_loop: AgentLoop,
         reply,
@@ -685,16 +802,22 @@ class TestToolExposure:
             reply,
         )
 
-        assert "paper_batch_ingest" in set(provider.tool_schemas[0])
-        assert "paper_batch_ingest" in set(provider.tool_schemas[1])
-        assert "paper_batch_ingest" not in set(provider.tool_schemas[2])
+        assert all(
+            "paper_batch_ingest" in set(tool_schemas)
+            for tool_schemas in provider.tool_schemas
+        )
 
-    def test_research_followup_inherits_recent_tool_exposure(
+    def test_registered_tools_remain_visible_after_unrelated_followup(
         self,
         agent_loop: AgentLoop,
         reply,
     ):
-        asyncio.run(self._research_followup_inherits_recent_tool_exposure(agent_loop, reply))
+        asyncio.run(
+            self._registered_tools_remain_visible_after_unrelated_followup(
+                agent_loop,
+                reply,
+            )
+        )
 
 
 # ---------------------------------------------------------------------------

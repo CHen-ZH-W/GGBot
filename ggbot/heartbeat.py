@@ -111,6 +111,15 @@ class Heartbeat:
             if executed:
                 logger.debug("Heartbeat executed %d cron job(s)", executed)
 
+        # Durable research retries are independent from Cron delivery.  This
+        # also replays attempts that were queued/running when the process died.
+        background_runs = getattr(gateway, "_background_run_manager", None)
+        retry_due = getattr(background_runs, "retry_due", None)
+        if callable(retry_due):
+            retried = await retry_due(gateway)
+            if retried:
+                logger.info("Heartbeat resumed %d durable background run(s)", retried)
+
         # 2. Goal nudges
         if session_manager is not None:
             await self._check_goals(gateway, session_manager, now)

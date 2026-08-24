@@ -2252,6 +2252,7 @@ function showPaperContent(paperId) {
 function openPaperReader(paper, data) {
   const content = data.content || '';
   const chunkCount = data.chunk_count || 0;
+  const contentState = data.content_state || 'available';
   const fileType = (data.file_type || '').toLowerCase();
   const fileUrl = data.file_url || '';
   const isPdf = fileType === 'pdf' && fileUrl;
@@ -2277,6 +2278,15 @@ function openPaperReader(paper, data) {
   }
   if (paper.notes_summary) {
     html += '<section><h3>Notes</h3><p>' + escapeHtml(paper.notes_summary) + '</p></section>';
+  }
+  if (contentState === 'out_of_sync') {
+    html += '<div class="paper-source-warning">The paper file has changed, but its search index still points to the previous source. The current file is shown below; old indexed text is not displayed.</div>';
+  } else if (contentState === 'missing_source') {
+    html += '<div class="paper-source-warning error">The paper source file is missing. Stored index text is not displayed because it may be stale.</div>';
+  } else if (contentState === 'not_indexed') {
+    html += '<div class="paper-source-warning">The current paper file has not been indexed yet.</div>';
+  } else if (contentState === 'unavailable') {
+    html += '<div class="paper-source-warning error">The paper content state could not be verified.</div>';
   }
   if (isPdf) {
     html += '<iframe class="paper-pdf-frame" src="' + escapeHtml(fileUrl) + '#view=FitH"></iframe>';
@@ -2412,7 +2422,13 @@ function renderMonitorCards() {
     return;
   }
   dom.monitorTaskCards.innerHTML = tasks.map(task => {
-    const state = escapeHtml(task.last_status || 'never');
+    const execution = task.execution || {};
+    const executionState = String(execution.status || '');
+    const state = escapeHtml(
+      ['queued', 'running', 'retry_wait', 'failed'].includes(executionState)
+        ? executionState
+        : (task.last_status || 'never')
+    );
     const schedule = task.schedule_kind === 'weekly'
       ? 'Weekly · day ' + (Number(task.weekday) + 1)
       : 'Daily';
@@ -2421,12 +2437,21 @@ function renderMonitorCards() {
       : 'Review candidates only';
     const coverageStart = formatWatcherDateTime(task.cursor_at || task.start_at || '', task.timezone);
     const nextRun = task.next_run_at ? formatWatcherDateTime(task.next_run_at, task.timezone) : '';
+    const retryAt = execution.next_retry_at ? formatWatcherDateTime(execution.next_retry_at, task.timezone) : '';
+    const executionMeta = execution.execution_id
+      ? '<br>Execution ' + escapeHtml(execution.status || 'queued') +
+        ' · attempt ' + escapeHtml(String(execution.attempts || 0)) + '/' +
+        escapeHtml(String(execution.max_attempts || 0)) +
+        (retryAt ? ' · retry ' + escapeHtml(retryAt) : '') +
+        (execution.last_error ? '<br><span class="background-run-error">' + escapeHtml(execution.last_error) + '</span>' : '')
+      : '';
     return '<article class="watcher-card' + (task.enabled ? '' : ' disabled') + '" data-monitor-id="' + escapeHtml(task.task_id) + '">' +
       '<div class="watcher-card-header"><h3>' + escapeHtml(task.title) + '</h3>' +
       '<span class="watcher-card-state ' + state + '">' + state + '</span></div>' +
       '<div class="watcher-card-meta">' + escapeHtml(schedule) + ' at ' + escapeHtml(task.schedule_time) +
       ' · ' + escapeHtml(task.timezone) +
       (nextRun ? '<br>Next run ' + escapeHtml(nextRun) : '') +
+      executionMeta +
       '<br>Coverage since ' + escapeHtml(coverageStart) +
       '<br>' + ingestPolicy + '<br>' + (task.target_urls || []).map(escapeHtml).join('<br>') + '</div>' +
       '<div class="watcher-card-prompt">' + escapeHtml(task.prompt) + '</div>' +
@@ -2525,21 +2550,64 @@ function formatReportPeriod(report) {
   return start + ' → ' + end;
 }
 
+function formatReportCompletionDetail(value) {
+  const detail = String(value || '').trim();
+  if (detail === '本周期暂无可总结记录，未生成报告。') {
+    return 'No activity in this period. Report was not generated.';
+  }
+  return detail;
+}
+
 function renderWatcherReports() {
   if (!dom.watcherReportCards) return;
   const reports = watcherDashboard.reports || [];
-  if (!reports.length) {
-    dom.watcherReportCards.innerHTML = '<div class="watcher-empty">No reports yet.</div>';
-    return;
-  }
-  dom.watcherReportCards.innerHTML = reports.map(report =>
+  const scheduleExecutionRows = (watcherDashboard.report_schedules || [])
+    .filter(schedule => {
+      const status = String((schedule.execution || {}).status || '');
+      const active = ['queued', 'running', 'retry_wait'].includes(status);
+      return Boolean(schedule.due_today || schedule.execution_today || active);
+    })
+    .map(schedule => {
+      const savedExecution = schedule.execution || {};
+      const savedStatus = String(savedExecution.status || '');
+      const savedActive = ['queued', 'running', 'retry_wait'].includes(savedStatus);
+      const execution = schedule.execution_today || savedActive ? savedExecution : {};
+      const status = String(execution.status || '');
+      const retryAt = execution.next_retry_at
+        ? formatWatcherDateTime(execution.next_retry_at, schedule.timezone)
+        : '';
+      const nextRun = schedule.next_run_at
+        ? formatWatcherDateTime(schedule.next_run_at, schedule.timezone)
+        : '';
+      const detail = formatReportCompletionDetail(execution.completion_detail);
+      const state = execution.execution_id
+        ? (status || 'completed')
+        : (schedule.enabled === false ? 'disabled' : 'scheduled');
+      const attempts = execution.execution_id
+        ? ' · attempt ' + escapeHtml(String(execution.attempts || 0)) + '/' +
+          escapeHtml(String(execution.max_attempts || 0))
+        : '';
+      return '<div class="background-run-row ' + escapeHtml(status || 'scheduled') + '">' +
+        '<strong>' + escapeHtml(schedule.report_type || 'report') + '</strong> · ' +
+        escapeHtml(state) + attempts +
+        (retryAt ? ' · retry ' + escapeHtml(retryAt) : '') +
+        (!execution.execution_id && nextRun ? ' · next ' + escapeHtml(nextRun) : '') +
+        (detail ? '<span class="background-run-detail">' + escapeHtml(detail) + '</span>' : '') +
+        (execution.last_error ? '<span class="background-run-error">' + escapeHtml(execution.last_error) + '</span>' : '') +
+        '</div>';
+    }).join('');
+  const scheduleExecutions = scheduleExecutionRows
+    ? '<div class="report-run-status-list">' + scheduleExecutionRows + '</div>'
+    : '';
+  const reportCards = reports.length ? reports.map(report =>
     '<article class="watcher-card report-card" data-report-id="' + escapeHtml(report.report_id) + '">' +
     '<button class="report-delete-btn" data-report-action="delete" title="Delete report">×</button>' +
     '<div class="report-type">' + escapeHtml(report.report_type) + '</div>' +
     '<div class="watcher-card-header"><h3>' + escapeHtml(report.title) + '</h3></div>' +
     '<div class="watcher-card-meta">' + escapeHtml(formatReportPeriod(report)) + '</div>' +
     '<div class="watcher-card-summary">' + escapeHtml(report.content) + '</div></article>'
-  ).join('');
+  ).join('') : '<div class="watcher-empty">No reports yet.</div>';
+  dom.watcherReportCards.innerHTML = scheduleExecutions + reportCards;
 }
 
 async function handleWatcherReportClick(event) {
@@ -2701,7 +2769,12 @@ function renderWorkflowRuns() {
     return;
   }
   dom.workflowRunCards.innerHTML = runs.map(run => {
-    const status = escapeHtml(run.status || 'queued');
+    const execution = run.execution || {};
+    const executionStatus = String(execution.status || '');
+    const rawStatus = ['queued', 'running', 'retry_wait', 'failed'].includes(executionStatus)
+      ? executionStatus
+      : (run.status || 'queued');
+    const status = escapeHtml(rawStatus);
     const title = escapeHtml(run.objective || 'Untitled research');
     const created = (run.created_at || '').slice(0, 19).replace('T', ' ');
     const phases = (run.phases || []).map(phase =>
@@ -2713,12 +2786,25 @@ function renderWorkflowRuns() {
       (run.claims || []).length + ' claims',
       (run.evidence || []).length + ' evidence',
     ].join(' · ');
+    const retryAt = execution.next_retry_at
+      ? formatWatcherDateTime(execution.next_retry_at, '')
+      : '';
+    const executionMeta = execution.execution_id
+      ? '<div class="background-run-row ' + status + '">Execution ' +
+        escapeHtml(execution.status || 'queued') + ' · attempt ' +
+        escapeHtml(String(execution.attempts || 0)) + '/' +
+        escapeHtml(String(execution.max_attempts || 0)) +
+        (retryAt ? ' · retry ' + escapeHtml(retryAt) : '') +
+        (execution.last_error ? '<span class="background-run-error">' + escapeHtml(execution.last_error) + '</span>' : '') +
+        '</div>'
+      : '';
     return '<article class="workflow-run-card" data-workflow-run-id="' + escapeHtml(run.run_id) + '">' +
       '<button class="workflow-delete-btn" data-workflow-action="delete" title="Delete run">×</button>' +
       '<div class="workflow-run-top"><h3>' + title + '</h3>' +
       '<span class="workflow-status ' + status + '">' + status + '</span></div>' +
       '<div class="workflow-run-meta">' + escapeHtml(run.mode || 'deepresearch') + ' · ' +
       escapeHtml(created || 'queued') + '<br>' + escapeHtml(counts) + '</div>' +
+      executionMeta +
       '<div class="workflow-phase-strip">' + phases + '</div>' +
       (run.summary ? '<div class="workflow-run-summary">' + escapeHtml(run.summary) + '</div>' : '') +
       '</article>';

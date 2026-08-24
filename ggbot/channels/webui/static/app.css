@@ -695,6 +695,13 @@ button.paper-collection-picker-caret { cursor: pointer; }
   padding: 2px 7px; border: 1px solid #e5e7eb; border-radius: 6px;
   color: #4b5563; font-size: 12px; background: #fff;
 }
+.paper-source-warning {
+  margin: 10px 0; padding: 9px 12px; border: 1px solid #f59e0b; border-radius: 7px;
+  background: #fffbeb; color: #92400e; font-size: 13px; line-height: 1.45;
+}
+.paper-source-warning.error {
+  border-color: #ef4444; background: #fef2f2; color: #991b1b;
+}
 .paper-pdf-frame {
   width: 100%; min-height: calc(100vh - 128px);
   border: none; background: #f3f4f6;
@@ -777,7 +784,8 @@ button.paper-collection-picker-caret { cursor: pointer; }
   color: #6b7280; font-size: 10px; text-transform: uppercase;
 }
 .watcher-card-state.success, .watcher-card-state.completed { background: #ecfdf5; color: #047857; }
-.watcher-card-state.partial { background: #fffbeb; color: #b45309; }
+.watcher-card-state.partial, .watcher-card-state.retry_wait { background: #fffbeb; color: #b45309; }
+.watcher-card-state.queued, .watcher-card-state.running { background: #eff6ff; color: #1d4ed8; }
 .watcher-card-state.failed { background: #fef2f2; color: #dc2626; }
 .watcher-card-meta { margin-top: 8px; color: #6b7280; font-size: 11px; line-height: 1.55; }
 .watcher-card-prompt {
@@ -833,6 +841,25 @@ button.paper-collection-picker-caret { cursor: pointer; }
 .report-type {
   color: #2563eb; font-size: 10px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase;
 }
+.report-run-status-list {
+  grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+}
+.report-run-status-list .background-run-row {
+  width: auto; max-width: 100%; margin: 0; padding: 3px 7px; border-radius: 5px;
+  font-size: 10px; line-height: 1.3;
+}
+.report-run-status-list .background-run-detail,
+.report-run-status-list .background-run-error { display: inline; margin: 0 0 0 6px; }
+.background-run-row {
+  margin: 0 0 8px; padding: 7px 9px; border-radius: 7px; background: #f3f4f6;
+  color: #4b5563; font-size: 11px; line-height: 1.45;
+}
+.background-run-row.running, .background-run-row.queued { background: #eff6ff; color: #1d4ed8; }
+.background-run-row.retry_wait { background: #fffbeb; color: #b45309; }
+.background-run-row.failed { background: #fef2f2; color: #dc2626; }
+.background-run-row.completed { background: #ecfdf5; color: #047857; }
+.background-run-detail { display: block; margin-top: 3px; overflow-wrap: anywhere; }
+.background-run-error { display: block; margin-top: 3px; overflow-wrap: anywhere; }
 	@media (max-width: 760px) {
 	  .watcher-workbench {
 	    grid-template-columns: 1fr;
@@ -933,7 +960,7 @@ button.paper-collection-picker-caret { cursor: pointer; }
 }
 .workflow-status.completed { background: #ecfdf5; color: #047857; }
 .workflow-status.running, .workflow-status.queued { background: #eff6ff; color: #1d4ed8; }
-.workflow-status.needs_repair { background: #fffbeb; color: #b45309; }
+.workflow-status.needs_repair, .workflow-status.retry_wait { background: #fffbeb; color: #b45309; }
 .workflow-status.failed { background: #fef2f2; color: #dc2626; }
 .workflow-run-meta { margin-top: 8px; color: #6b7280; font-size: 11px; line-height: 1.55; }
 .workflow-phase-strip {

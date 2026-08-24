@@ -11,6 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_WATCHER_TIMEZONE = "local"
+EMPTY_REPORT_MESSAGE = "No activity in this period. Report was not generated."
 
 
 def _now() -> str:
@@ -127,6 +128,7 @@ class WatcherWorkspace:
             "last_status": "never",
             "last_summary": "",
             "match_count": 0,
+            "execution": {},
             "created_at": _now(),
             "updated_at": _now(),
         }
@@ -235,6 +237,96 @@ class WatcherWorkspace:
     def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
         return list(reversed(self._load_jsonl(self._runs_path)))[: max(1, limit)]
 
+    def background_checkpoint(self, metadata: dict[str, Any]) -> dict[str, Any]:
+        """Capture artifact ids so retries require new durable completion."""
+        task_id = str(metadata.get("watcher_task_id", "")).strip()
+        report_type = str(metadata.get("watcher_report_type", "")).strip()
+        if task_id:
+            return {
+                "run_ids": [
+                    str(row.get("run_id", ""))
+                    for row in self._load_jsonl(self._runs_path)
+                    if row.get("task_id") == task_id
+                ]
+            }
+        if report_type:
+            return {
+                "report_ids": [
+                    str(row.get("report_id", ""))
+                    for row in self._load_jsonl(self._reports_path)
+                    if row.get("report_type") == report_type
+                ]
+            }
+        return {}
+
+    def background_outcome(
+        self,
+        metadata: dict[str, Any],
+        checkpoint: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Resolve Agent completion from saved business artifacts."""
+        task_id = str(metadata.get("watcher_task_id", "")).strip()
+        if task_id:
+            baseline = set(checkpoint.get("run_ids", []))
+            new_runs = [
+                row
+                for row in self._load_jsonl(self._runs_path)
+                if row.get("task_id") == task_id
+                and row.get("run_id") not in baseline
+            ]
+            if any(row.get("status") == "success" for row in new_runs):
+                return "completed", ""
+            if new_runs:
+                latest = new_runs[-1]
+                return "", str(latest.get("summary", "")) or (
+                    f"monitor recorded {latest.get('status', 'incomplete')}"
+                )
+            return "", "monitor ended without watcher_monitor_record_run"
+
+        report_type = str(metadata.get("watcher_report_type", "")).strip()
+        if report_type:
+            baseline = set(checkpoint.get("report_ids", []))
+            new_reports = [
+                row
+                for row in self._load_jsonl(self._reports_path)
+                if row.get("report_type") == report_type
+                and row.get("report_id") not in baseline
+            ]
+            if any(row.get("status") != "skipped" for row in new_reports):
+                return "completed", ""
+            if new_reports:
+                return "completed", EMPTY_REPORT_MESSAGE
+            return "", "report ended without watcher_report_save or watcher_report_skip"
+        return "", ""
+
+    def update_background_execution(self, record: dict[str, Any]) -> None:
+        """Expose persisted retry state through existing Watcher dashboard data."""
+        state = {
+            "execution_id": str(record.get("execution_id", "")),
+            "status": str(record.get("status", "")),
+            "attempts": int(record.get("attempts", 0)),
+            "max_attempts": int(record.get("max_attempts", 0)),
+            "last_error": str(record.get("last_error", "")),
+            "completion_detail": str(record.get("completion_detail", "")),
+            "next_retry_at": str(record.get("next_retry_at", "")),
+            "updated_at": str(record.get("updated_at", "")),
+        }
+        kind = str(record.get("kind", ""))
+        target_id = str(record.get("target_id", ""))
+        if kind == "watcher_monitor":
+            task = self.get_monitor_task(target_id)
+            if task is None:
+                return
+            task["execution"] = state
+            self._save_list(self._tasks_path, self._tasks)
+            return
+        if kind == "watcher_report":
+            schedule = self.get_report_schedule(target_id)
+            if schedule is None:
+                return
+            schedule["execution"] = state
+            self._save_list(self._report_schedules_path, self._report_schedules)
+
     # ------------------------------------------------------------------
     # Daily tasks
     # ------------------------------------------------------------------
@@ -308,7 +400,11 @@ class WatcherWorkspace:
     # ------------------------------------------------------------------
 
     def list_reports(self, report_type: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
-        reports = self._load_jsonl(self._reports_path)
+        reports = [
+            item
+            for item in self._load_jsonl(self._reports_path)
+            if item.get("status") != "skipped"
+        ]
         if report_type:
             reports = [item for item in reports if item.get("report_type") == report_type]
         return list(reversed(reports))[: max(1, limit)]
@@ -345,6 +441,50 @@ class WatcherWorkspace:
         self._sediment_report(report)
         return report
 
+    def skip_report(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Persist an invisible successful outcome for a period with no activity."""
+        report_type = str(data.get("report_type", "daily"))
+        if report_type not in {"daily", "weekly", "monthly"}:
+            raise ValueError("report_type must be daily, weekly, or monthly")
+        period_end = str(data.get("period_end", "")).strip()
+        if not period_end:
+            raise ValueError(
+                "period_end is required; call watcher_report_prepare_run first "
+                "and use the returned period_end"
+            )
+        timezone = self._coerce_timezone(
+            str(data.get("timezone", "")).strip() or self.default_timezone
+        )
+        context = self.report_context(report_type, period_end, timezone=timezone)
+        period_start = str(data.get("period_start", "")).strip()
+        if period_start and period_start != context["period_start"]:
+            raise ValueError(
+                f"period_start must match the {report_type} period for "
+                f"period_end={context['period_end']}: {context['period_start']}"
+            )
+        if any(
+            context[name]
+            for name in ("monitor_runs", "daily_tasks", "conversations")
+        ):
+            raise ValueError(
+                "report period contains activity; generate and save the report with "
+                "watcher_report_save"
+            )
+        report = {
+            "report_id": _id("report"),
+            "report_type": report_type,
+            "title": self._report_display_title(report_type),
+            "period_start": context["period_start"],
+            "period_end": context["period_end"],
+            "status": "skipped",
+            "skip_reason": "no_activity",
+            "message": EMPTY_REPORT_MESSAGE,
+            "content": "",
+            "created_at": _now(),
+        }
+        self._append_jsonl(self._reports_path, report)
+        return report
+
     @staticmethod
     def _report_display_title(report_type: str) -> str:
         return {
@@ -372,7 +512,7 @@ class WatcherWorkspace:
 
     def list_report_schedules(self) -> list[dict[str, Any]]:
         return [
-            self._with_cron_state(dict(item))
+            self._with_report_schedule_state(dict(item))
             for item in sorted(
                 self._report_schedules,
                 key=lambda item: item.get("report_type", ""),
@@ -624,19 +764,22 @@ class WatcherWorkspace:
             f"scheduled_run_at='{{{{cron_scheduled_run_at}}}}'。"
             f"{period_instruction}"
             f"报告只能基于 watcher_report_prepare_run 返回的 monitor_runs、daily_tasks 和 conversations 写作。"
-            f"调用 watcher_report_save 时必须传入 watcher_report_prepare_run 返回的 period_start 和 period_end，"
-            f"不要自行改写保存日期。"
+            f"调用 watcher_report_save 时必须传入 watcher_report_prepare_run 返回的 timezone、period_start "
+            f"和 period_end，不要自行改写保存日期。"
             f"不要调用 watcher_list_sources，不要把默认 watcher_fetch 数据源描述为用户配置的监控器，"
             f"也不要因为存在默认数据源就推断有待拉取论文。不要编造项目名、论文、实验、入库状态或"
             f"用户意图；例如只有上下文明确出现时，才可以写某个项目名。不要输出“数据源概览”“待审核条目”"
             f"“事实 vs 推断”等审计式标题或表格，不要写“今日未执行 watcher_fetch”这类内部状态，"
             f"也不要建议“配置自动日报/周报/月报”，因为报告已由自动计划生成。"
-            f"若本周期没有监控运行、任务或会话记录，只生成极短报告：标题、一句“本周期暂无可总结记录”，"
-            f"以及 1-2 条下一周期建议；不要凑空章节。若有内容，围绕研究意义组织，保留必要的不确定性，"
+            f"若 monitor_runs、daily_tasks 和 conversations 三者都为空，不要生成报告正文，也不要调用 "
+            f"watcher_report_save；请调用 watcher_report_skip，并原样传入 prepare 返回的 report_type、"
+            f"timezone、period_start 和 period_end。该周期会作为成功跳过，不显示报告卡片，并提示"
+            f"“{EMPTY_REPORT_MESSAGE}”。若任一列表有内容，则围绕研究意义组织报告，保留必要的不确定性，"
             f"但不确定性应写成自然语言的“卡点与不确定性”，不要做事实/推断对照表。"
             f"Markdown 有序列表必须使用递增编号（1.、2.、3.），不要每一项都写成 1.。"
             f"{report_guides.get(report_type, report_guides['daily'])}"
-            f"最后调用 watcher_report_save，保存完整的中文 Markdown 报告。"
+            f"最后必须且只能调用 watcher_report_save 或 watcher_report_skip 其中一个：有内容时保存完整的"
+            f"中文 Markdown 报告，无内容时记录成功跳过。"
         )
 
     @staticmethod
@@ -891,6 +1034,31 @@ class WatcherWorkspace:
         item["last_run_at"] = self._timestamp_to_iso(job.last_run)
         return item
 
+    def _with_report_schedule_state(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = self._with_cron_state(item)
+        timezone = str(item.get("timezone", "")) or self.default_timezone
+        today = self._today_date(timezone)
+        item["due_today"] = self._report_schedule_due_on(item, today)
+        execution = item.get("execution", {})
+        updated_at = execution.get("updated_at", "") if isinstance(execution, dict) else ""
+        item["execution_today"] = bool(updated_at) and (
+            self._timestamp_date(updated_at, timezone) == today.isoformat()
+        )
+        return item
+
+    @staticmethod
+    def _report_schedule_due_on(schedule: dict[str, Any], candidate: date) -> bool:
+        if not schedule.get("enabled", True):
+            return False
+        report_type = str(schedule.get("report_type", ""))
+        if report_type == "daily":
+            return True
+        if report_type == "weekly":
+            return candidate.weekday() == int(schedule.get("weekday", 0))
+        if report_type == "monthly":
+            return candidate.day == int(schedule.get("day_of_month", 1))
+        return False
+
     @staticmethod
     def _timestamp_to_iso(value: float | int | str | None) -> str:
         if not value:
@@ -962,6 +1130,7 @@ class WatcherWorkspace:
                 "enabled": True,
                 "created_at": _now(),
                 "updated_at": _now(),
+                "execution": {},
                 **values,
             })
             changed = True

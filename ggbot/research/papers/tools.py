@@ -7,7 +7,9 @@ Exposes paper and RAG tools:
 - ``paper_read`` — read a paper's chunks / summary
 - ``paper_cite`` — generate a citation reference
 - ``paper_ingest`` — ingest a paper into the library
+- ``paper_replace_source`` — replace one paper's source and synchronise its RAG document
 - ``paper_rag_status`` — inspect local RAG index health
+- ``paper_rag_cleanup`` — remove unused derived Chroma collections only
 - ``paper_rag_reindex`` — rebuild local RAG chunks/embeddings
 """
 
@@ -21,7 +23,12 @@ from typing import Any
 
 from ggbot.bus.events import ToolResult
 from ggbot.research.papers.batch import PaperBatchIngestService
-from ggbot.research.papers.ingest import ingest_paper
+from ggbot.research.papers.ingest import (
+    ingest_paper,
+    paper_index_source_path,
+    paper_rag_metadata,
+    replace_paper_source,
+)
 from ggbot.research.papers.store import PaperStore
 from ggbot.tools.base import Tool, ToolContext
 
@@ -729,6 +736,25 @@ class PaperReadTool(Tool):
                 paper.paper_id,
                 collection=paper.collection,
             )
+            indexed_source_path = str(getattr(summary, "source_path", "") or "")
+            expected_source_path = paper_index_source_path(paper)
+            if (
+                summary is not None
+                and expected_source_path
+                and indexed_source_path
+                and not self._source_paths_match(expected_source_path, indexed_source_path)
+            ):
+                return ToolResult(
+                    tool_call_id="",
+                    name=self.name,
+                    output=(
+                        f"Paper source is out of sync for '{paper.paper_id}': PaperStore "
+                        f"points to {expected_source_path}, while LocalRAG points to "
+                        f"{indexed_source_path}. Reindex from the current PaperStore source "
+                        "before reading indexed chunks."
+                    ),
+                    is_error=True,
+                )
             chunk_count = int(getattr(summary, "chunk_count", 0) or 0)
             candidate_limit = (
                 max(top_k, chunk_count)
@@ -991,18 +1017,29 @@ class PaperReadTool(Tool):
                 )
                 if summary is not None:
                     indexed_source_path = str(getattr(summary, "source_path", "") or "")
-                text = await self._rag_client.get_document_text(
-                    paper.paper_id,
-                    collection=paper.collection,
-                    max_chars=0,
-                )
-                if text.strip():
-                    return (
-                        text.strip(),
-                        "RAG indexed text",
-                        indexed_source_path,
-                        "; ".join(warnings),
+                expected_source_path = paper_index_source_path(paper)
+                if (
+                    summary is not None
+                    and expected_source_path
+                    and indexed_source_path
+                    and not self._source_paths_match(expected_source_path, indexed_source_path)
+                ):
+                    warnings.append(
+                        "PaperStore and LocalRAG source paths differ; stale indexed text was not used"
                     )
+                else:
+                    text = await self._rag_client.get_document_text(
+                        paper.paper_id,
+                        collection=paper.collection,
+                        max_chars=0,
+                    )
+                    if text.strip():
+                        return (
+                            text.strip(),
+                            "RAG indexed text",
+                            indexed_source_path,
+                            "; ".join(warnings),
+                        )
             except Exception as exc:
                 detail = str(exc).strip() or type(exc).__name__
                 warnings.append(f"RAG: {type(exc).__name__}: {detail}")
@@ -1020,6 +1057,15 @@ class PaperReadTool(Tool):
                 warnings.append(f"source extraction: {error}")
 
         return "", "unavailable", indexed_source_path, "; ".join(warnings)
+
+    @staticmethod
+    def _source_paths_match(expected: str, indexed: str) -> bool:
+        expected_path = Path(expected).expanduser()
+        indexed_path = Path(indexed).expanduser()
+        try:
+            return expected_path.resolve() == indexed_path.resolve()
+        except OSError:
+            return expected_path == indexed_path
 
     @staticmethod
     def _read_source_file(path: str) -> tuple[str, str]:
@@ -1276,7 +1322,7 @@ class PaperIngestTool(Tool):
                 memory_store=self._memory,
                 metadata_enricher=self._metadata_enricher,
             )
-        except (FileNotFoundError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             return ToolResult(
                 tool_call_id="",
                 name=self.name,
@@ -1329,6 +1375,107 @@ class PaperIngestTool(Tool):
             output=(
                 f"Paper ingested: **{result.paper.title}** "
                 f"(ID: {result.paper.paper_id}){rag_line}{cleanup_line}"
+            ),
+        )
+
+
+class PaperReplaceSourceTool(Tool):
+    """Replace an existing paper source and synchronise its RAG document."""
+
+    def __init__(self, store: PaperStore, rag_client: Any = None) -> None:
+        self._store = store
+        self._rag = rag_client
+
+    @property
+    def name(self) -> str:
+        return "paper_replace_source"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Replace the PDF or Markdown source of an existing paper without creating a "
+            "duplicate. This is the required tool when a paper was indexed from the wrong "
+            "file or URL: it keeps the paper_id and metadata, updates the live PaperStore, "
+            "rebuilds that paper's LocalRAG chunks and Chroma vectors from the new source, "
+            "then removes the old managed file. Do not edit papers.jsonl or paper files "
+            "directly."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "paper_id": {
+                    "type": "string",
+                    "description": "Existing paper ID whose source should be replaced.",
+                },
+                "pdf_path": {
+                    "type": "string",
+                    "description": "Local PDF or Markdown path to use as the new source.",
+                },
+                "source_url": {
+                    "type": "string",
+                    "description": (
+                        "Optional HTTP(S) PDF/Markdown/HTML source URL. When pdf_path is "
+                        "omitted, the URL is downloaded into the managed paper library."
+                    ),
+                },
+            },
+            "required": ["paper_id"],
+        }
+
+    @property
+    def read_only(self) -> bool:
+        return False
+
+    @property
+    def exclusive(self) -> bool:
+        return True
+
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        paper_id = str(arguments.get("paper_id", "")).strip()
+        source_path = arguments.get("pdf_path") or arguments.get("source_path")
+        source_url = arguments.get("source_url")
+        if not paper_id:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="paper_id is required.",
+                is_error=True,
+            )
+        if not source_path and not str(source_url or "").strip():
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="pdf_path or source_url is required.",
+                is_error=True,
+            )
+        try:
+            result = await replace_paper_source(
+                store=self._store,
+                rag_client=self._rag,
+                paper_id=paper_id,
+                source_path=source_path,
+                source_url=(str(source_url).strip() if source_url is not None else None),
+                workspace=ctx.workspace,
+            )
+        except (OSError, ValueError) as exc:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"Paper source replacement failed: {exc}",
+                is_error=True,
+            )
+        cleanup = " Old managed source deleted." if result.old_file_deleted else ""
+        return ToolResult(
+            tool_call_id="",
+            name=self.name,
+            output=(
+                f"Paper source replaced: **{result.paper.title}** "
+                f"(ID: {result.paper.paper_id}). RAG indexed "
+                f"{result.rag.get('chunk_count', 0)} chunk(s) from "
+                f"{result.paper.pdf_path}.{cleanup}"
             ),
         )
 
@@ -1674,8 +1821,9 @@ class PaperBatchStatusTool(Tool):
 class PaperRAGStatusTool(Tool):
     """Inspect the local paper RAG index."""
 
-    def __init__(self, rag_client: Any = None) -> None:
+    def __init__(self, rag_client: Any = None, store: PaperStore | None = None) -> None:
         self._rag = rag_client
+        self._store = store
 
     @property
     def name(self) -> str:
@@ -1728,6 +1876,7 @@ class PaperRAGStatusTool(Tool):
         ]
         vector_operation = (stats.get("vector_store") or {}).get("last_operation") or {}
         vector_health = (stats.get("vector_store") or {}).get("health") or {}
+        redundant: list[str] = []
         if vector_health:
             lines.append(
                 f"Chroma health: {'healthy' if vector_health.get('healthy') else 'unhealthy'}"
@@ -1739,9 +1888,7 @@ class PaperRAGStatusTool(Tool):
                     f"- {item.get('collection', 'unknown')}: "
                     f"{item.get('error', 'health probe failed')}"
                 )
-            redundant = vector_health.get("redundant_collections", [])
-            if redundant:
-                lines.append(f"Redundant derived collections: {len(redundant)}")
+            redundant = list(vector_health.get("redundant_collections") or [])
         if vector_operation:
             vector_line = (
                 f"{vector_operation.get('operation', 'vector')} "
@@ -1767,7 +1914,167 @@ class PaperRAGStatusTool(Tool):
                 lines.append(f"- {item['doc_id']}: {item['source_path']}")
             if len(stale_sources) > 20:
                 lines.append(f"- ... {len(stale_sources) - 20} more not shown")
+        source_mismatches: list[dict[str, str]] = []
+        if self._store is not None:
+            workspace = getattr(ctx, "workspace", Path.cwd())
+            for paper in self._store.list(collection=arguments.get("collection") or None):
+                summary = await self._rag.get_document_summary(
+                    paper.paper_id,
+                    collection=paper.collection,
+                )
+                expected = paper_index_source_path(paper)
+                indexed = str(getattr(summary, "source_path", "") or "")
+                if summary is None or not expected or not indexed:
+                    continue
+                expected_path = Path(expected).expanduser()
+                indexed_path = Path(indexed).expanduser()
+                if not expected_path.is_absolute():
+                    expected_path = workspace / expected_path
+                if not indexed_path.is_absolute():
+                    indexed_path = workspace / indexed_path
+                try:
+                    matches = expected_path.resolve() == indexed_path.resolve()
+                except OSError:
+                    matches = expected_path == indexed_path
+                if not matches:
+                    source_mismatches.append({
+                        "paper_id": paper.paper_id,
+                        "paper_source_path": str(expected_path),
+                        "indexed_source_path": str(indexed_path),
+                    })
+        if source_mismatches:
+            lines.append(
+                f"\n## Source Mismatches ({len(source_mismatches)}; PaperStore and LocalRAG differ)"
+            )
+            for item in source_mismatches[:20]:
+                lines.append(
+                    f"- {item['paper_id']}: {item['paper_source_path']} != "
+                    f"{item['indexed_source_path']}"
+                )
+            if len(source_mismatches) > 20:
+                lines.append(f"- ... {len(source_mismatches) - 20} more not shown")
+        vector_unhealthy = bool(vector_health and not vector_health.get("healthy"))
+        source_repairs = len(missing_sources) + len(stale_sources) + len(source_mismatches)
+        if vector_unhealthy:
+            overall = "unhealthy"
+        elif source_repairs:
+            overall = "needs_repair"
+        else:
+            overall = "healthy"
+        lines.insert(1, f"Overall health: {overall}")
+        if redundant:
+            lines.extend([
+                f"\n## Maintenance Warnings ({len(redundant)})",
+                f"- Redundant derived collections: {len(redundant)}",
+                "- Retrieval health is unaffected when Chroma health is healthy.",
+                "- Full-library rebuild is not recommended for this warning; "
+                "use paper_rag_cleanup instead.",
+            ])
+            lines.extend(f"  - {name}" for name in redundant[:20])
+            if len(redundant) > 20:
+                lines.append(f"  - ... {len(redundant) - 20} more not shown")
+        lines.extend([
+            "\n## Repair Decision",
+            f"- blocking_issue_count: {source_repairs + int(vector_unhealthy)}",
+            f"- maintenance_warning_count: {len(redundant)}",
+            "- full_rebuild_recommended: false",
+        ])
+        if source_repairs:
+            lines.append(
+                "- recommended_scope: repair only the affected paper(s); do not rebuild the library"
+            )
+        elif vector_unhealthy:
+            lines.append(
+                "- recommended_scope: inspect failed collections and try scoped repair first"
+            )
+        else:
+            lines.append("- recommended_scope: none")
         return ToolResult(tool_call_id="", name=self.name, output="\n".join(lines))
+
+
+class PaperRAGCleanupTool(Tool):
+    """Remove only derived Chroma collections unused by LocalRAG chunks."""
+
+    def __init__(self, rag_client: Any = None) -> None:
+        self._rag = rag_client
+
+    @property
+    def name(self) -> str:
+        return "paper_rag_cleanup"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Preview or remove redundant derived Chroma collections without rebuilding "
+            "documents, chunks, or embeddings. Use this only for the non-blocking "
+            "'Redundant derived collections' maintenance warning. Never run a full-library "
+            "reindex merely to clear that warning. dry_run defaults to true."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "dry_run": {
+                    "type": "boolean",
+                    "description": (
+                        "Preview exact redundant collection names when true; remove only "
+                        "those validated derived collections when false."
+                    ),
+                    "default": True,
+                },
+            },
+        }
+
+    @property
+    def read_only(self) -> bool:
+        return False
+
+    @property
+    def exclusive(self) -> bool:
+        return True
+
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if self._rag is None:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output="RAG client is not available.",
+                is_error=True,
+            )
+        dry_run = bool(arguments.get("dry_run", True))
+        result = await self._rag.cleanup_redundant_vector_collections(dry_run=dry_run)
+        if result.get("error"):
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"RAG redundant cleanup refused: {result['error']}",
+                is_error=True,
+            )
+        planned = list(result.get("planned_collections") or [])
+        removed = list(result.get("removed_collections") or [])
+        if dry_run:
+            detail = "\n".join(f"- {name}" for name in planned) or "- none"
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=(
+                    "# Paper RAG Cleanup Preview\n"
+                    f"Redundant derived collections: {len(planned)}\n{detail}\n"
+                    "No data was changed. Set dry_run=false only after explicit repair approval."
+                ),
+            )
+        return ToolResult(
+            tool_call_id="",
+            name=self.name,
+            output=(
+                "# Paper RAG Cleanup\n"
+                f"Removed redundant derived collections: {len(removed)}"
+                + ("\n" + "\n".join(f"- {name}" for name in removed) if removed else "")
+                + "\nDocuments, chunks, embeddings, PaperStore records, and source files were unchanged."
+            ),
+        )
 
 
 class PaperRAGReindexTool(Tool):
@@ -1784,10 +2091,11 @@ class PaperRAGReindexTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Repair ggbot's configured RAG index for one paper, one collection, or the "
-            "full library. Collection/full rebuilds regenerate embeddings, validate a "
-            "staging Chroma index, replace derived collections, and remove stale derived "
-            "collections without deleting papers, source files, documents, or chunks."
+            "Repair one paper or one unhealthy collection in ggbot's configured RAG "
+            "index. A full-library rebuild is a last-resort recovery operation for broad "
+            "Chroma/HNSW corruption and runs only when the current user explicitly confirms "
+            "a full rebuild. Do not use it for source mismatches, missing paper sources, or "
+            "redundant derived collections. Existing embeddings are reused by default."
         )
 
     @property
@@ -1808,6 +2116,14 @@ class PaperRAGReindexTool(Tool):
                     "description": (
                         "Safely rebuild the optional collection, or the full Chroma index "
                         "when collection is omitted."
+                    ),
+                    "default": False,
+                },
+                "refresh_embeddings": {
+                    "type": "boolean",
+                    "description": (
+                        "Regenerate embeddings during collection/full rebuild. Defaults to "
+                        "false; enable only for missing embeddings or an embedding model change."
                     ),
                     "default": False,
                 },
@@ -1833,9 +2149,22 @@ class PaperRAGReindexTool(Tool):
             )
         collection = arguments.get("collection") or None
         if arguments.get("all") is True:
+            if collection is None and getattr(ctx, "mutation_scope", "") != "full_rebuild":
+                return ToolResult(
+                    tool_call_id="",
+                    name=self.name,
+                    output=(
+                        "Full-library rebuild not executed. It is a last-resort operation "
+                        "and requires a new explicit user instruction such as "
+                        "'确认执行全库重建'. Use paper_rag_cleanup for redundant derived "
+                        "collections and paper_replace_source for a source mismatch."
+                    ),
+                    is_error=True,
+                )
+            refresh_embeddings = bool(arguments.get("refresh_embeddings", False))
             result = await self._rag.rebuild_vector_index(
                 collection=collection,
-                refresh_embeddings=True,
+                refresh_embeddings=refresh_embeddings,
                 papers=self._store.list(collection=collection),
             )
             if not result.get("rebuilt"):
@@ -1868,6 +2197,7 @@ class PaperRAGReindexTool(Tool):
                     "# Paper RAG Reindex\n"
                     f"Indexed: {result['indexed']} / {result['count']}\n"
                     f"Failed: {result['failed']}\n"
+                    f"Embeddings refreshed: {'yes' if refresh_embeddings else 'no'}\n"
                     f"Strategy: {result.get('rebuild_strategy', 'collection_swap')}\n"
                     f"Removed derived collections: {len(result.get('removed_collections', []))}"
                     + (
@@ -1885,7 +2215,22 @@ class PaperRAGReindexTool(Tool):
                 output="paper_id is required unless all=true.",
                 is_error=True,
             )
-        result = await self._rag.reindex_document(paper_id, collection=collection)
+        paper = self._store.get(paper_id)
+        if paper is None:
+            return ToolResult(
+                tool_call_id="",
+                name=self.name,
+                output=f"Paper not found: {paper_id}",
+                is_error=True,
+            )
+        source_path = paper_index_source_path(paper)
+        result = await self._rag.reindex_document(
+            paper_id,
+            collection=paper.collection if collection is None else collection,
+            source_path=source_path,
+            title=paper.title,
+            metadata=paper_rag_metadata(paper),
+        )
         if not result.get("indexed"):
             return ToolResult(
                 tool_call_id="",
@@ -2026,8 +2371,10 @@ def create_paper_tools(
         PaperReadTool(store, rag_client),
         PaperCiteTool(store),
         PaperIngestTool(store, rag_client, memory_store, metadata_enricher),
+        PaperReplaceSourceTool(store, rag_client),
         PaperBatchIngestTool(store, rag_client, memory_store, metadata_enricher, batch_service),
         PaperBatchStatusTool(store, rag_client, memory_store, metadata_enricher, batch_service),
-        PaperRAGStatusTool(rag_client),
+        PaperRAGStatusTool(rag_client, store),
+        PaperRAGCleanupTool(rag_client),
         PaperRAGReindexTool(store, rag_client),
     ]

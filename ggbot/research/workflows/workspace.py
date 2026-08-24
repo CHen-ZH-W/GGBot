@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -147,6 +148,7 @@ class DeepResearchWorkspace:
                 "dynamic_tasks_created": 0,
                 "last_deadlock_reason": "",
             },
+            "execution": {},
             "phases": [
                 {"name": name, "status": "pending", "updated_at": ""}
                 for name in self.templates()[0]["phases"]
@@ -188,23 +190,74 @@ class DeepResearchWorkspace:
         self._save_runs(kept)
         return True
 
-    def mark_started(self, run_id: str) -> dict[str, Any]:
+    def mark_started(self, run_id: str, *, recover_tasks: bool = False) -> dict[str, Any]:
         run = self._require_run(run_id)
-        if run.get("status") in {"completed", "failed"}:
+        if run.get("status") == "completed":
             raise ValueError("completed runs cannot be restarted")
+        if recover_tasks:
+            self._recover_interrupted_tasks(run)
         now = _now()
         run["status"] = "running"
         run["started_at"] = run.get("started_at") or now
+        run["completed_at"] = ""
         run["updated_at"] = now
         self._set_phase(run, "context", "running")
         self._update_run(run)
         return self._public_run(run)
 
-    def start_prompt(self, run_id: str) -> str:
-        run = self.mark_started(run_id)
+    def start_prompt(self, run_id: str, *, recovery_error: str = "") -> str:
+        current = self._require_run(run_id)
+        execution_status = str(current.get("execution", {}).get("status", ""))
+        recover_tasks = bool(recovery_error) or current.get("status") in {
+            "failed",
+            "needs_repair",
+        } or execution_status == "retry_wait"
+        run = self.mark_started(run_id, recover_tasks=recover_tasks)
         constraints = "\n".join(f"- {item}" for item in run.get("constraints", [])) or "- none"
         collection = run.get("collection") or "all collections"
         budget = json.dumps(run.get("budget", {}), ensure_ascii=False, indent=2)
+        has_plan = bool(run.get("tasks"))
+        if has_plan:
+            snapshot = self.scheduler_snapshot(run_id)
+            checkpoint = json.dumps(
+                {
+                    "ready_task_ids": snapshot["ready_task_ids"],
+                    "completed_task_ids": snapshot["completed_task_ids"],
+                    "failed_task_ids": snapshot["failed_task_ids"],
+                    "unfinished_task_ids": snapshot["unfinished_task_ids"],
+                    "evidence_count": len(run.get("evidence", [])),
+                    "claim_count": len(run.get("claims", [])),
+                    "verification_count": len(run.get("verifications", [])),
+                    "has_report_draft": bool(run.get("final_report")),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            resume_contract = (
+                "Persisted recovery checkpoint:\n"
+                f"{checkpoint}\n"
+                f"Previous failure: {recovery_error or 'interrupted before durable completion'}\n"
+                "This run already has a validated plan. Do not call deepresearch_plan_save again and "
+                "do not repeat completed tasks. Start with deepresearch_scheduler_status, run only ready "
+                "or automatically recovered retryable tasks, then continue verification/writing from the "
+                "persisted evidence, claims, and artifacts.\n\n"
+            )
+            planning_contract = (
+                "1. The context and plan are already persisted; do not replace them. Call "
+                "deepresearch_scheduler_status and resume at the first unfinished node.\n"
+                "2. Preserve completed task outputs, evidence ids, claims, and verification records. "
+                "Only redo a node explicitly returned as ready.\n"
+            )
+        else:
+            resume_contract = ""
+            planning_contract = (
+                "1. First call deepresearch_context with this run_id. Use the returned research memory "
+                "and paper-library coverage to build a grounded ResearchBrief.\n"
+                "2. Act as Planner and create a dynamic DAG with 6-10 focused tasks, max depth 3. "
+                "Each task must answer one concrete sub-question and declare dependencies explicitly. "
+                "Call deepresearch_plan_save before doing the worker phase; the harness rejects missing "
+                "dependencies, cycles, and DAG depth > 3.\n"
+            )
         return (
             "[Deep Research workflow]\n"
             f"Run ID: {run['run_id']}\n"
@@ -213,16 +266,12 @@ class DeepResearchWorkspace:
             f"Paper collection scope: {collection}\n"
             f"Constraints:\n{constraints}\n"
             f"Budget:\n{budget}\n\n"
+            f"{resume_contract}"
             "You are running ggbot's Deep Research harness for a personal research workflow. "
             "This is an asynchronous background run; do not answer the user directly. Persist every "
             "important artifact with the deepresearch_* tools.\n\n"
             "Execution contract:\n"
-            "1. First call deepresearch_context with this run_id. Use the returned research memory "
-            "and paper-library coverage to build a grounded ResearchBrief.\n"
-            "2. Act as Planner and create a dynamic DAG with 6-10 focused tasks, max depth 3. "
-            "Each task must answer one concrete sub-question and declare dependencies explicitly. "
-            "Call deepresearch_plan_save before doing the worker phase; the harness rejects missing "
-            "dependencies, cycles, and DAG depth > 3.\n"
+            f"{planning_contract}"
             "3. Call deepresearch_scheduler_status after saving the plan and between worker waves. "
             "Only work on tasks listed in ready_task_ids; do not mark a task running or completed before "
             "its dependencies are completed.\n"
@@ -459,6 +508,20 @@ class DeepResearchWorkspace:
         status = str(data.get("status", "completed")).strip()
         if status not in {"completed", "failed", "needs_repair"}:
             raise ValueError("status must be completed, failed, or needs_repair")
+        if status == "completed":
+            unfinished = [
+                str(task.get("task_id", ""))
+                for task in run.get("tasks", [])
+                if task.get("status") != "completed"
+                and not (
+                    task.get("dynamic")
+                    and task.get("repair_for_claim_id")
+                )
+            ]
+            if unfinished:
+                raise ValueError(
+                    "cannot complete run with unfinished tasks: " + ", ".join(unfinished)
+                )
         final_report = str(data.get("final_report", "")).strip()
         summary = str(data.get("summary", "")).strip() or _excerpt(final_report, 500)
         now = _now()
@@ -478,6 +541,24 @@ class DeepResearchWorkspace:
             self._save_artifact(run, kind="report", title="Final report", content=final_report)
         self._update_run(run)
         return self._public_run(run)
+
+    def update_background_execution(self, record: dict[str, Any]) -> None:
+        """Persist outer delivery/retry state beside the workflow DAG."""
+        run_id = str(record.get("target_id", ""))
+        run = self._find_run(run_id)
+        if run is None:
+            return
+        run["execution"] = {
+            "execution_id": str(record.get("execution_id", "")),
+            "status": str(record.get("status", "")),
+            "attempts": int(record.get("attempts", 0)),
+            "max_attempts": int(record.get("max_attempts", 0)),
+            "last_error": str(record.get("last_error", "")),
+            "next_retry_at": str(record.get("next_retry_at", "")),
+            "updated_at": str(record.get("updated_at", "")),
+        }
+        run["updated_at"] = _now()
+        self._update_run(run)
 
     # ------------------------------------------------------------------
     # Scheduler-facing state
@@ -562,7 +643,16 @@ class DeepResearchWorkspace:
         now = _now()
         task["status"] = "running"
         task["attempts"] = int(task.get("attempts", 0)) + 1
+        task["cycle_attempts"] = int(task.get("cycle_attempts", 0)) + 1
         task["last_error"] = ""
+        task.setdefault("attempt_history", []).append({
+            "attempt": task["attempts"],
+            "recovery_cycle": int(task.get("recovery_attempts", 0)),
+            "status": "running",
+            "started_at": now,
+            "finished_at": "",
+            "error": "",
+        })
         task["started_at"] = task.get("started_at") or now
         task["updated_at"] = now
         run["status"] = "running"
@@ -577,6 +667,8 @@ class DeepResearchWorkspace:
         now = _now()
         task["status"] = "pending"
         task["last_error"] = str(error)
+        task["retryable"] = True
+        self._close_task_attempt(task, "retry_wait", str(error))
         task["updated_at"] = now
         run["updated_at"] = now
         self._update_run(run)
@@ -606,11 +698,16 @@ class DeepResearchWorkspace:
                 if tagged not in run_unresolved:
                     run_unresolved.append(tagged)
         task["last_error"] = str(result.get("error", "")).strip()
+        task["last_error_type"] = str(result.get("error_type", "")).strip()
+        task["retryable"] = bool(
+            result.get("retryable", task["status"] in {"failed", "blocked"})
+        )
         task["updated_at"] = now
         if task["status"] == "completed":
             task["completed_at"] = now
         elif task["status"] == "failed":
             task["failed_at"] = now
+        self._close_task_attempt(task, task["status"], task["last_error"])
 
         for evidence in result.get("evidence", []) or []:
             if isinstance(evidence, dict):
@@ -650,6 +747,49 @@ class DeepResearchWorkspace:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _recover_interrupted_tasks(self, run: dict[str, Any]) -> None:
+        """Requeue only interrupted/transiently failed nodes on outer resume."""
+        self._ensure_runtime_defaults(run)
+        now = _now()
+        for task in run.get("tasks", []):
+            status = str(task.get("status", "pending"))
+            recoverable = status == "running" or (
+                status in {"failed", "blocked"} and bool(task.get("retryable"))
+            )
+            if not recoverable:
+                continue
+            recoveries = int(task.get("recovery_attempts", 0))
+            if recoveries >= 2:
+                if status == "running":
+                    task["status"] = "failed"
+                    task["failed_at"] = now
+                    task["last_error"] = (
+                        task.get("last_error")
+                        or "interrupted task exhausted recovery cycles"
+                    )
+                    task["retryable"] = False
+                    self._close_task_attempt(task, "failed", task["last_error"])
+                continue
+            previous_error = str(task.get("last_error", "")).strip()
+            interruption = previous_error or "interrupted before task result checkpoint"
+            self._close_task_attempt(task, "interrupted", interruption)
+            task["status"] = "pending"
+            task["cycle_attempts"] = 0
+            task["recovery_attempts"] = recoveries + 1
+            task["last_error"] = interruption
+            task["retryable"] = True
+            task["failed_at"] = ""
+            task["updated_at"] = now
+
+    @staticmethod
+    def _close_task_attempt(task: dict[str, Any], status: str, error: str) -> None:
+        history = task.setdefault("attempt_history", [])
+        if not history or history[-1].get("status") != "running":
+            return
+        history[-1]["status"] = status
+        history[-1]["finished_at"] = _now()
+        history[-1]["error"] = str(error)
+
     @staticmethod
     def _empty_budget_used() -> dict[str, int]:
         return {
@@ -682,6 +822,12 @@ class DeepResearchWorkspace:
             run["scheduler"]["initial_task_count"] = len([
                 task for task in run.get("tasks", []) if not task.get("dynamic")
             ])
+        for task in run.get("tasks", []):
+            task.setdefault("cycle_attempts", int(task.get("attempts", 0)))
+            task.setdefault("recovery_attempts", 0)
+            task.setdefault("retryable", False)
+            task.setdefault("last_error_type", "")
+            task.setdefault("attempt_history", [])
 
     def _normalise_budget(self, value: Any) -> dict[str, Any]:
         budget = self.default_budget()
@@ -725,7 +871,17 @@ class DeepResearchWorkspace:
             "repair_for_claim_id": str(data.get("repair_for_claim_id", "")).strip(),
             "repair_round": max(0, int(data.get("repair_round", 0) or 0)),
             "attempts": max(0, int(data.get("attempts", 0) or 0)),
+            "cycle_attempts": max(
+                0,
+                int(data.get("cycle_attempts", data.get("attempts", 0)) or 0),
+            ),
+            "recovery_attempts": max(0, int(data.get("recovery_attempts", 0) or 0)),
+            "retryable": bool(data.get("retryable", False)),
             "last_error": str(data.get("last_error", "")).strip(),
+            "last_error_type": str(data.get("last_error_type", "")).strip(),
+            "attempt_history": list(data.get("attempt_history", []))
+            if isinstance(data.get("attempt_history", []), list)
+            else [],
             "created_at": str(data.get("created_at", "")).strip() or _now(),
             "updated_at": str(data.get("updated_at", "")).strip() or _now(),
             "started_at": str(data.get("started_at", "")).strip(),
@@ -970,10 +1126,12 @@ class DeepResearchWorkspace:
 
     def _save_runs(self, runs: list[dict[str, Any]]) -> None:
         self._runs_path.parent.mkdir(parents=True, exist_ok=True)
-        self._runs_path.write_text(
+        temporary = self._runs_path.with_suffix(self._runs_path.suffix + ".tmp")
+        temporary.write_text(
             json.dumps(runs, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        os.replace(temporary, self._runs_path)
 
 
 def _str_list(value: Any) -> list[str]:

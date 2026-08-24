@@ -104,10 +104,13 @@ def register_research_runtime(gateway: Any, config: Any) -> None:
     # 6. Register workflow tools and stores
     _register_workflows(gateway, workspace)
 
-    # 7. Register HTTP routes for research APIs
+    # 7. Persist background delivery/attempt state and resume interrupted runs
+    _register_background_recovery(gateway, workspace, config)
+
+    # 8. Register HTTP routes for research APIs
     _register_research_routes(gateway)
 
-    # 8. Register research commands on the command router
+    # 9. Register research commands on the command router
     _register_research_commands(gateway)
 
     logger.info("Research runtime mounted successfully")
@@ -397,6 +400,41 @@ def _register_workflows(gateway: Any, workspace: Path) -> None:
         logger.info("Registered %d workflow tool(s)", len(tools))
     except Exception:
         logger.exception("Failed to register workflow tools")
+
+
+def _register_background_recovery(gateway: Any, workspace: Path, config: Any) -> None:
+    """Attach durable lifecycle callbacks shared by Watcher and Deep Research."""
+    try:
+        from ggbot.research.background_runs import DurableBackgroundRunManager
+
+        research = getattr(config, "research", None)
+        manager = DurableBackgroundRunManager(
+            workspace,
+            watcher_workspace=getattr(gateway, "_watcher_workspace", None),
+            workflow_workspace=getattr(gateway, "_workflow_workspace", None),
+            max_attempts=getattr(research, "background_max_attempts", 3),
+            retry_base_seconds=getattr(
+                research,
+                "background_retry_base_seconds",
+                15.0,
+            ),
+            retry_max_seconds=getattr(
+                research,
+                "background_retry_max_seconds",
+                300.0,
+            ),
+        )
+        gateway._background_run_manager = manager  # type: ignore[attr-defined]
+        agent_loop = getattr(gateway, "agent_loop", None)
+        if agent_loop is not None:
+            agent_loop.register_callbacks(
+                on_run_started=manager.on_run_started,
+                on_run_finished=manager.on_run_finished,
+                execution_policy=manager.execution_policy,
+            )
+        logger.info("Registered durable research background recovery")
+    except Exception:
+        logger.exception("Failed to register durable research background recovery")
 
 
 def _remove_default_watcher_cron(gateway: Any) -> None:

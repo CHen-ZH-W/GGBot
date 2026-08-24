@@ -23,6 +23,8 @@ class TaskResult:
     search_calls: int = 0
     full_reads: int = 0
     error: str = ""
+    error_type: str = ""
+    retryable: bool = False
 
     @classmethod
     def from_value(cls, value: Any, *, task_id: str) -> "TaskResult":
@@ -46,6 +48,13 @@ class TaskResult:
                 search_calls=int(value.get("search_calls", 0)),
                 full_reads=int(value.get("full_reads", 0)),
                 error=str(value.get("error", "")),
+                error_type=str(value.get("error_type", "")),
+                retryable=bool(
+                    value.get(
+                        "retryable",
+                        str(value.get("status", "completed")) in {"failed", "blocked"},
+                    )
+                ),
             )
         return cls(task_id=task_id, summary=str(value))
 
@@ -63,6 +72,8 @@ class TaskResult:
             "search_calls": self.search_calls,
             "full_reads": self.full_reads,
             "error": self.error,
+            "error_type": self.error_type,
+            "retryable": self.retryable,
         }
 
 
@@ -153,16 +164,25 @@ class DAGScheduler:
                 task_id=live_task["task_id"],
                 status="failed",
                 error=f"task timed out after {self.node_timeout_seconds:g}s",
+                error_type="TimeoutError",
+                retryable=True,
             )
         except Exception as exc:
+            detail = str(exc).strip()
             result = TaskResult(
                 task_id=live_task["task_id"],
                 status="failed",
-                error=str(exc),
+                error=detail or type(exc).__name__,
+                error_type=type(exc).__name__,
+                retryable=True,
             )
 
-        attempts = int(live_task.get("attempts", 1))
-        if result.status == "failed" and attempts <= self.max_retries:
+        cycle_attempts = int(live_task.get("cycle_attempts", 1))
+        if (
+            result.status == "failed"
+            and result.retryable
+            and cycle_attempts <= self.max_retries
+        ):
             self.workspace.defer_task_retry(run_id, live_task["task_id"], result.error)
             return TaskResult(
                 task_id=live_task["task_id"],

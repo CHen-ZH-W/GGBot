@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Callable, Awaitable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import httpx
 
@@ -77,7 +78,32 @@ class OpenAIProvider(LLMProvider):
         )
 
         if on_delta is not None:
-            return await self._stream_response(payload, headers, on_delta)
+            emitted = False
+
+            async def tracked_delta(text: str) -> None:
+                nonlocal emitted
+                emitted = True
+                await on_delta(text)
+
+            last_exc: Exception | None = None
+            for attempt in range(_MAX_RETRIES + 1):
+                try:
+                    return await self._stream_response(payload, headers, tracked_delta)
+                except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as exc:
+                    last_exc = exc
+                    if (
+                        emitted
+                        or not self._is_retryable_exception(exc)
+                        or attempt >= _MAX_RETRIES
+                    ):
+                        raise
+                    delay = _RETRY_BASE_DELAY * (2 ** attempt)
+                    logger.warning(
+                        "OpenAI stream setup retry after %s on attempt %d/%d, waiting %.1fs",
+                        self._exception_text(exc), attempt + 1, _MAX_RETRIES, delay,
+                    )
+                    await asyncio.sleep(delay)
+            raise last_exc  # type: ignore[misc]
 
         last_exc: Exception | None = None
         for attempt in range(_MAX_RETRIES + 1):
@@ -99,12 +125,11 @@ class OpenAIProvider(LLMProvider):
                 return self._parse_response(response.json())
             except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as exc:
                 last_exc = exc
-                status = getattr(getattr(exc, "response", None), "status_code", 0)
-                if status in _RETRYABLE and attempt < _MAX_RETRIES:
+                if self._is_retryable_exception(exc) and attempt < _MAX_RETRIES:
                     delay = _RETRY_BASE_DELAY * (2 ** attempt)
                     logger.warning(
                         "OpenAI retryable error %s on attempt %d/%d, waiting %.1fs",
-                        exc, attempt + 1, _MAX_RETRIES, delay,
+                        self._exception_text(exc), attempt + 1, _MAX_RETRIES, delay,
                     )
                     await asyncio.sleep(delay)
                     continue
@@ -311,6 +336,18 @@ class OpenAIProvider(LLMProvider):
                 request=exc.request,
                 response=exc.response,
             ) from exc
+
+    @staticmethod
+    def _is_retryable_exception(exc: Exception) -> bool:
+        if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
+            return True
+        status = getattr(getattr(exc, "response", None), "status_code", 0)
+        return status in _RETRYABLE
+
+    @staticmethod
+    def _exception_text(exc: Exception) -> str:
+        detail = str(exc).strip()
+        return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
     def _parse_response(self, data: dict[str, Any]) -> LLMResponse:
         choice = data["choices"][0]

@@ -182,6 +182,24 @@ def _read_markdown_library_file(path: str, workspace: Path) -> str:
         return ""
 
 
+def _resolve_research_source_path(path: str, workspace: Path) -> Path | None:
+    if not str(path or "").strip():
+        return None
+    source = Path(path).expanduser()
+    if not source.is_absolute():
+        source = workspace / source
+    try:
+        return source.resolve()
+    except OSError:
+        return source
+
+
+def _same_research_source(left: str, right: str, workspace: Path) -> bool:
+    left_path = _resolve_research_source_path(left, workspace)
+    right_path = _resolve_research_source_path(right, workspace)
+    return left_path is not None and right_path is not None and left_path == right_path
+
+
 def _watch_item_to_dict(item: Any, status: str = "new") -> dict[str, Any]:
     return {
         "item_id": item.item_id,
@@ -315,6 +333,7 @@ def register_routes(gateway: Any) -> None:
     watcher_workspace = getattr(gateway, "_watcher_workspace", None)
     workflow_workspace = getattr(gateway, "_workflow_workspace", None)
     workflow_service = getattr(gateway, "_deepresearch_service", None)
+    background_run_manager = getattr(gateway, "_background_run_manager", None)
     if workflow_service is None and workflow_workspace is not None:
         try:
             from ggbot.research.workflows import DeepResearchAgentTeam, DeepResearchService
@@ -340,6 +359,19 @@ def register_routes(gateway: Any) -> None:
             gateway._deepresearch_service = workflow_service
         except Exception:
             logger.exception("Failed to initialise Deep Research service")
+
+    # ------------------------------------------------------------------
+    # GET /api/research/background-runs
+    # ------------------------------------------------------------------
+    @app.get("/api/research/background-runs")
+    async def list_background_runs(kind: str = "", limit: int = 100):
+        if background_run_manager is None:
+            return {"runs": [], "count": 0}
+        runs = background_run_manager.list_runs(
+            kind=kind.strip(),
+            limit=max(1, min(500, int(limit))),
+        )
+        return {"runs": runs, "count": len(runs)}
 
     # ------------------------------------------------------------------
     # GET /api/research/papers
@@ -576,6 +608,40 @@ def register_routes(gateway: Any) -> None:
         return {**paper.to_dict(), "rag_updated": rag_updated}
 
     # ------------------------------------------------------------------
+    # POST /api/research/papers/{paper_id}/source
+    # ------------------------------------------------------------------
+    @app.post("/api/research/papers/{paper_id}/source")
+    async def replace_paper_source_route(paper_id: str, body: dict[str, Any]):
+        if paper_store is None:
+            raise HTTPException(status_code=503, detail="Paper store not available")
+        if rag_client is None:
+            raise HTTPException(status_code=503, detail="RAG client not available")
+        source_path = body.get("pdf_path") or body.get("source_path")
+        source_url = body.get("source_url") if "source_url" in body else None
+        if not source_path and not str(source_url or "").strip():
+            raise HTTPException(status_code=400, detail="pdf_path or source_url is required")
+        from ggbot.research.papers.ingest import replace_paper_source
+
+        try:
+            result = await replace_paper_source(
+                store=paper_store,
+                rag_client=rag_client,
+                paper_id=paper_id,
+                source_path=source_path,
+                source_url=(str(source_url).strip() if source_url is not None else None),
+                workspace=_research_workspace(gateway),
+            )
+        except (OSError, ValueError) as exc:
+            status_code = 404 if str(exc).startswith("paper not found:") else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        return {
+            **result.paper.to_dict(),
+            "rag": result.rag,
+            "previous_source_path": result.previous_source_path,
+            "old_file_deleted": result.old_file_deleted,
+        }
+
+    # ------------------------------------------------------------------
     # GET /api/research/papers/{paper_id}/content
     # ------------------------------------------------------------------
     @app.get("/api/research/papers/{paper_id}/content")
@@ -585,30 +651,70 @@ def register_routes(gateway: Any) -> None:
         paper = paper_store.get(paper_id)
         if paper is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found")
+        from ggbot.research.papers.ingest import paper_index_source_path
+
         workspace = _research_workspace(gateway)
         text = _read_markdown_library_file(paper.pdf_path, workspace)
         chunk_count = 0
+        indexed_source_path = ""
+        expected_index_source = paper_index_source_path(paper)
+        display_source = _resolve_research_source_path(paper.pdf_path, workspace)
+        display_source_exists = bool(display_source and display_source.is_file())
+        content_state = "available"
         if rag_client is not None:
             try:
                 summary = await rag_client.get_document_summary(paper.paper_id, collection=paper.collection)
-                chunk_count = summary.chunk_count if summary is not None else 0
-                if not text:
+                if summary is not None:
+                    chunk_count = summary.chunk_count
+                    indexed_source_path = str(summary.source_path or "")
+                if paper.pdf_path and not display_source_exists:
+                    content_state = "missing_source"
+                elif summary is None:
+                    content_state = "not_indexed"
+                elif expected_index_source and not _same_research_source(
+                    expected_index_source,
+                    indexed_source_path,
+                    workspace,
+                ):
+                    content_state = "out_of_sync"
+                elif not expected_index_source:
+                    content_state = "rag_only"
+                else:
+                    content_state = "indexed"
+                if not text and content_state in {"indexed", "rag_only"}:
                     text = await rag_client.get_document_text(paper.paper_id, collection=paper.collection)
             except Exception:
                 if not text:
                     text = ""
+                content_state = "unavailable"
+        elif paper.pdf_path and not display_source_exists:
+            content_state = "missing_source"
         if not text and paper.pdf_path:
-            try:
-                from ggbot.research.papers.ingest import extract_paper_text
+            if content_state not in {"out_of_sync", "missing_source"}:
+                try:
+                    from ggbot.research.papers.ingest import extract_paper_text
 
-                text = extract_paper_text(paper.pdf_path)
-            except Exception:
-                text = ""
+                    text = extract_paper_text(paper.pdf_path)
+                except Exception:
+                    text = ""
+        file_url = ""
+        if paper.pdf_path and display_source_exists:
+            try:
+                stat = display_source.stat() if display_source is not None else None
+                version = f"{stat.st_mtime_ns}-{stat.st_size}" if stat is not None else ""
+            except OSError:
+                version = ""
+            file_url = f"/api/research/papers/{paper.paper_id}/file"
+            if version:
+                file_url += f"?v={version}"
         return {
             "paper": paper.to_dict(),
             "content": text,
             "chunk_count": chunk_count,
-            "file_url": f"/api/research/papers/{paper.paper_id}/file" if paper.pdf_path else "",
+            "content_state": content_state,
+            "source_path": paper.pdf_path,
+            "indexed_source_path": indexed_source_path,
+            "file_url": file_url,
             "file_type": Path(paper.pdf_path).suffix.lower().lstrip(".") if paper.pdf_path else "",
         }
 
@@ -1113,6 +1219,24 @@ def register_routes(gateway: Any) -> None:
         return await rag_client.stats(collection=collection)
 
     # ------------------------------------------------------------------
+    # POST /api/research/rag/cleanup
+    # ------------------------------------------------------------------
+    @app.post("/api/research/rag/cleanup")
+    async def rag_cleanup(body: dict[str, Any]):
+        if rag_client is None:
+            raise HTTPException(status_code=503, detail="RAG client not available")
+        dry_run = bool(body.get("dry_run", True))
+        if not dry_run and body.get("confirm_cleanup") is not True:
+            raise HTTPException(
+                status_code=409,
+                detail="confirm_cleanup=true is required to remove redundant collections",
+            )
+        result = await rag_client.cleanup_redundant_vector_collections(dry_run=dry_run)
+        if result.get("error"):
+            raise HTTPException(status_code=409, detail=result["error"])
+        return result
+
+    # ------------------------------------------------------------------
     # POST /api/research/rag/reindex
     # ------------------------------------------------------------------
     @app.post("/api/research/rag/reindex")
@@ -1121,9 +1245,16 @@ def register_routes(gateway: Any) -> None:
             raise HTTPException(status_code=503, detail="RAG client not available")
         collection = body.get("collection") or None
         if body.get("all") is True:
+            if collection is None and body.get("confirm_full_rebuild") is not True:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "confirm_full_rebuild=true is required for a full-library rebuild"
+                    ),
+                )
             result = await rag_client.rebuild_vector_index(
                 collection=collection,
-                refresh_embeddings=bool(body.get("refresh_embeddings", True)),
+                refresh_embeddings=bool(body.get("refresh_embeddings", False)),
                 papers=paper_store.list(collection=collection),
             )
             if not result.get("rebuilt"):
@@ -1145,9 +1276,32 @@ def register_routes(gateway: Any) -> None:
         paper_id = str(body.get("paper_id", "")).strip()
         if not paper_id:
             raise HTTPException(status_code=400, detail="paper_id is required unless all=true")
-        result = await rag_client.reindex_document(paper_id, collection=collection)
+        paper = paper_store.get(paper_id)
+        if paper is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found")
+        from ggbot.research.papers.ingest import paper_index_source_path, paper_rag_metadata
+
+        result = await rag_client.reindex_document(
+            paper_id,
+            collection=paper.collection if collection is None else collection,
+            source_path=paper_index_source_path(paper),
+            title=paper.title,
+            metadata=paper_rag_metadata(paper),
+        )
         if not result.get("indexed"):
             raise HTTPException(status_code=400, detail=result.get("error", "reindex failed"))
+        paper_store.update_metadata(
+            paper_id,
+            extra={
+                "rag_status": {
+                    "indexed": True,
+                    "indexing": False,
+                    "status": "indexed",
+                    "doc_id": paper_id,
+                    "chunk_count": result.get("chunk_count", 0),
+                }
+            },
+        )
         return result
 
     # ------------------------------------------------------------------
@@ -1206,6 +1360,7 @@ def register_routes(gateway: Any) -> None:
                 "reports": [],
                 "report_schedules": [],
                 "runs": [],
+                "background_runs": [],
             }
         return {
             "date": daily_date,
@@ -1215,6 +1370,11 @@ def register_routes(gateway: Any) -> None:
             "reports": watcher_workspace.list_reports(),
             "report_schedules": watcher_workspace.list_report_schedules(),
             "runs": watcher_workspace.list_runs(limit=20),
+            "background_runs": (
+                background_run_manager.list_runs(kind="watcher_", limit=50)
+                if background_run_manager is not None
+                else []
+            ),
         }
 
     @app.post("/api/research/watcher/tasks")
@@ -1254,7 +1414,7 @@ def register_routes(gateway: Any) -> None:
         from ggbot.bus.events import InboundMessage
         from ggbot.research.watcher.workspace import watcher_background_metadata
 
-        await gateway.publish(InboundMessage(
+        inbound = InboundMessage(
             text=watcher_workspace.monitor_prompt(task),
             channel="webui",
             chat_id=f"watcher-{task_id}",
@@ -1262,8 +1422,13 @@ def register_routes(gateway: Any) -> None:
                 watcher_task_id=task_id,
                 manual_run=True,
             ),
-        ))
-        return {"task_id": task_id, "queued": True}
+        )
+        await gateway.publish(inbound)
+        return {
+            "task_id": task_id,
+            "queued": True,
+            "execution_id": inbound.metadata.get("background_execution_id", ""),
+        }
 
     @app.post("/api/research/watcher/daily-tasks")
     async def create_daily_task(body: dict[str, Any]):
@@ -1312,20 +1477,27 @@ def register_routes(gateway: Any) -> None:
         from ggbot.research.watcher.workspace import watcher_background_metadata
 
         schedule = watcher_workspace.get_report_schedule(report_type) or {"report_type": report_type}
+        scheduled_run_at = datetime.now(UTC).isoformat()
         prompt = watcher_workspace.report_prompt(schedule).replace(
             "{{cron_scheduled_run_at}}",
-            datetime.now(UTC).isoformat(),
+            scheduled_run_at,
         )
-        await gateway.publish(InboundMessage(
+        inbound = InboundMessage(
             text=prompt,
             channel="webui",
             chat_id=f"watcher-report-{report_type}",
             metadata=watcher_background_metadata(
                 watcher_report_type=report_type,
                 manual_run=True,
+                scheduled_run_at=scheduled_run_at,
             ),
-        ))
-        return {"report_type": report_type, "queued": True}
+        )
+        await gateway.publish(inbound)
+        return {
+            "report_type": report_type,
+            "queued": True,
+            "execution_id": inbound.metadata.get("background_execution_id", ""),
+        }
 
     @app.delete("/api/research/watcher/reports/{report_id}")
     async def delete_watcher_report(report_id: str):

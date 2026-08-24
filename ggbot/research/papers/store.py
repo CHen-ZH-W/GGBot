@@ -69,6 +69,7 @@ class PaperStore:
         self._papers: dict[str, Paper] = {}
         self._collections: dict[str, PaperCollection] = {}
         self._lock = threading.RLock()
+        self._papers_signature: tuple[int, int] | None = None
         self._load()
         self._load_collections()
         self._migrate_collections()
@@ -80,6 +81,7 @@ class PaperStore:
     def add(self, paper: Paper) -> Paper:
         """Insert or update a paper (keyed by paper_id)."""
         with self._lock:
+            self._reload_papers_if_changed_locked()
             if paper.collection_id or paper.collection.strip():
                 collection = self.resolve_collection(
                     collection_id=paper.collection_id,
@@ -97,7 +99,9 @@ class PaperStore:
             return paper
 
     def get(self, paper_id: str) -> Paper | None:
-        return self._papers.get(paper_id)
+        with self._lock:
+            self._reload_papers_if_changed_locked()
+            return self._papers.get(paper_id)
 
     def find_duplicate(
         self,
@@ -130,6 +134,7 @@ class PaperStore:
         clean_url = self._normalise_url(source_url)
         clean_title = self._normalise_title(title)
         with self._lock:
+            self._reload_papers_if_changed_locked()
             for paper in self._papers.values():
                 if clean_doi and self._normalise_doi(paper.doi) == clean_doi:
                     return PaperDuplicateMatch(paper=paper, matched_by="doi")
@@ -152,57 +157,62 @@ class PaperStore:
         tag: str | None = None,
     ) -> list[Paper]:
         """Return papers matching optional filters."""
-        allowed_collection_ids: set[str] | None = None
-        if collection_id:
-            if collection_id not in self._collections:
-                return []
-            allowed_collection_ids = (
-                self.descendant_ids(collection_id, include_self=True)
-                if include_descendants
-                else {collection_id}
-            )
-        elif collection is not None:
-            node = self.find_collection(collection)
-            if node is not None:
+        with self._lock:
+            self._reload_papers_if_changed_locked()
+            allowed_collection_ids: set[str] | None = None
+            if collection_id:
+                if collection_id not in self._collections:
+                    return []
                 allowed_collection_ids = (
-                    self.descendant_ids(node.collection_id, include_self=True)
+                    self.descendant_ids(collection_id, include_self=True)
                     if include_descendants
-                    else {node.collection_id}
+                    else {collection_id}
                 )
-        result: list[Paper] = []
-        for p in self._papers.values():
-            if allowed_collection_ids is not None and p.collection_id not in allowed_collection_ids:
-                continue
-            if allowed_collection_ids is None and collection is not None and p.collection != collection:
-                continue
-            if status is not None and p.reading_status.value != status:
-                continue
-            if tag is not None and tag not in p.tags:
-                continue
-            result.append(p)
-        return sorted(result, key=lambda x: x.updated_at, reverse=True)
+            elif collection is not None:
+                node = self.find_collection(collection)
+                if node is not None:
+                    allowed_collection_ids = (
+                        self.descendant_ids(node.collection_id, include_self=True)
+                        if include_descendants
+                        else {node.collection_id}
+                    )
+            result: list[Paper] = []
+            for p in self._papers.values():
+                if allowed_collection_ids is not None and p.collection_id not in allowed_collection_ids:
+                    continue
+                if allowed_collection_ids is None and collection is not None and p.collection != collection:
+                    continue
+                if status is not None and p.reading_status.value != status:
+                    continue
+                if tag is not None and tag not in p.tags:
+                    continue
+                result.append(p)
+            return sorted(result, key=lambda x: x.updated_at, reverse=True)
 
     def list_collections(self) -> list[dict[str, Any]]:
         """Return a flat, tree-aware collection list with direct and recursive counts."""
-        direct_counts = {collection_id: 0 for collection_id in self._collections}
-        for paper in self._papers.values():
-            direct_counts[paper.collection_id] = direct_counts.get(paper.collection_id, 0) + 1
-        result: list[dict[str, Any]] = []
-        for node in self._collections.values():
-            subtree = self.descendant_ids(node.collection_id, include_self=True)
-            result.append({
-                "collection_id": node.collection_id,
-                "name": node.name,
-                "parent_id": node.parent_id,
-                "path": self.collection_path(node.collection_id),
-                "paper_count": direct_counts.get(node.collection_id, 0),
-                "total_paper_count": sum(direct_counts.get(item, 0) for item in subtree),
-            })
-        return sorted(result, key=lambda item: (item["path"].casefold(), item["collection_id"]))
+        with self._lock:
+            self._reload_papers_if_changed_locked()
+            direct_counts = {collection_id: 0 for collection_id in self._collections}
+            for paper in self._papers.values():
+                direct_counts[paper.collection_id] = direct_counts.get(paper.collection_id, 0) + 1
+            result: list[dict[str, Any]] = []
+            for node in self._collections.values():
+                subtree = self.descendant_ids(node.collection_id, include_self=True)
+                result.append({
+                    "collection_id": node.collection_id,
+                    "name": node.name,
+                    "parent_id": node.parent_id,
+                    "path": self.collection_path(node.collection_id),
+                    "paper_count": direct_counts.get(node.collection_id, 0),
+                    "total_paper_count": sum(direct_counts.get(item, 0) for item in subtree),
+                })
+            return sorted(result, key=lambda item: (item["path"].casefold(), item["collection_id"]))
 
     def create_collection(self, name: str, parent_id: str | None = None) -> dict[str, Any]:
         """Create a directory below ``parent_id`` or return its existing sibling."""
         with self._lock:
+            self._reload_papers_if_changed_locked()
             collection = name.strip()
             if not collection:
                 raise ValueError("collection name is required")
@@ -310,6 +320,7 @@ class PaperStore:
         parent_id: str | None | object = ...,
     ) -> dict[str, Any]:
         with self._lock:
+            self._reload_papers_if_changed_locked()
             node = self._collections.get(collection_id)
             if node is None:
                 raise ValueError("collection not found")
@@ -338,6 +349,7 @@ class PaperStore:
     def delete_collection(self, collection_id: str) -> dict[str, int]:
         """Remove a collection subtree and keep its papers in the library."""
         with self._lock:
+            self._reload_papers_if_changed_locked()
             if collection_id not in self._collections:
                 raise ValueError("collection not found")
             removed_ids = self.descendant_ids(collection_id, include_self=True)
@@ -358,6 +370,7 @@ class PaperStore:
 
     def update_status(self, paper_id: str, status: ReadingStatus) -> Paper | None:
         with self._lock:
+            self._reload_papers_if_changed_locked()
             p = self._papers.get(paper_id)
             if p is None:
                 return None
@@ -381,6 +394,7 @@ class PaperStore:
     ) -> Paper | None:
         """Update user-managed library metadata for a paper."""
         with self._lock:
+            self._reload_papers_if_changed_locked()
             paper = self._papers.get(paper_id)
             if paper is None or paper.extra.get("collection_marker"):
                 return None
@@ -413,8 +427,35 @@ class PaperStore:
             self._save()
             return paper
 
+    def update_source(
+        self,
+        paper_id: str,
+        *,
+        pdf_path: str,
+        source_url: str | None = None,
+        extra: dict[str, Any] | None = None,
+        extra_remove: set[str] | None = None,
+    ) -> Paper | None:
+        """Update a paper's managed source through the live store."""
+        with self._lock:
+            self._reload_papers_if_changed_locked()
+            paper = self._papers.get(paper_id)
+            if paper is None or paper.extra.get("collection_marker"):
+                return None
+            paper.pdf_path = str(pdf_path).strip()
+            if source_url is not None:
+                paper.source_url = str(source_url).strip()
+            for key in extra_remove or set():
+                paper.extra.pop(key, None)
+            if extra:
+                paper.extra.update(extra)
+            paper.updated_at = datetime.now(UTC).isoformat()
+            self._save()
+            return paper
+
     def add_note(self, paper_id: str, note: str) -> Paper | None:
         with self._lock:
+            self._reload_papers_if_changed_locked()
             p = self._papers.get(paper_id)
             if p is None:
                 return None
@@ -425,6 +466,7 @@ class PaperStore:
 
     def remove(self, paper_id: str) -> bool:
         with self._lock:
+            self._reload_papers_if_changed_locked()
             if paper_id in self._papers:
                 del self._papers[paper_id]
                 self._save()
@@ -432,7 +474,9 @@ class PaperStore:
             return False
 
     def count(self) -> int:
-        return len(self._papers)
+        with self._lock:
+            self._reload_papers_if_changed_locked()
+            return len(self._papers)
 
     def papers_in_collection(self, collection_id: str, *, include_descendants: bool = True) -> list[Paper]:
         return self.list(
@@ -445,8 +489,34 @@ class PaperStore:
     # ------------------------------------------------------------------
 
     def _load(self) -> None:
+        snapshot = self._read_papers_snapshot(strict=False)
+        if snapshot is not None:
+            self._papers = snapshot
+        self._papers_signature = self._file_signature(self._path)
+
+    def refresh(self) -> bool:
+        """Reload externally modified paper metadata without restarting ggbot."""
+        with self._lock:
+            return self._reload_papers_if_changed_locked()
+
+    def _reload_papers_if_changed_locked(self) -> bool:
+        signature = self._file_signature(self._path)
+        if signature == self._papers_signature:
+            return False
+        snapshot = self._read_papers_snapshot(strict=True)
+        stable_signature = self._file_signature(self._path)
+        if snapshot is None or stable_signature != signature:
+            logger.warning("Paper store changed while it was being read; keeping live state")
+            return False
+        self._papers = snapshot
+        self._papers_signature = stable_signature
+        logger.info("Reloaded %d paper record(s) after external metadata change", len(snapshot))
+        return True
+
+    def _read_papers_snapshot(self, *, strict: bool) -> dict[str, Paper] | None:
         if not self._path.exists():
-            return
+            return {}
+        papers: dict[str, Paper] = {}
         try:
             with open(self._path, encoding="utf-8") as f:
                 for line in f:
@@ -454,13 +524,25 @@ class PaperStore:
                     if not line:
                         continue
                     try:
-                        data = json.loads(line)
-                        paper = Paper.from_dict(data)
-                        self._papers[paper.paper_id] = paper
+                        paper = Paper.from_dict(json.loads(line))
                     except Exception:
                         logger.warning("Skipping invalid paper line: %s", line[:80])
+                        if strict:
+                            return None
+                        continue
+                    papers[paper.paper_id] = paper
         except OSError:
             logger.exception("Failed to load paper store")
+            return None
+        return papers
+
+    @staticmethod
+    def _file_signature(path: Path) -> tuple[int, int] | None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
 
     def _load_collections(self) -> None:
         if not self._collections_path.exists():
@@ -611,6 +693,7 @@ class PaperStore:
                 with open(self._path, "w", encoding="utf-8") as f:
                     for paper in self._papers.values():
                         f.write(json.dumps(paper.to_dict(), ensure_ascii=False) + "\n")
+                self._papers_signature = self._file_signature(self._path)
                 with open(self._collections_path, "w", encoding="utf-8") as f:
                     for node in self._collections.values():
                         f.write(json.dumps(node.to_dict(), ensure_ascii=False) + "\n")

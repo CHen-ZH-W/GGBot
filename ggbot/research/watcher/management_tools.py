@@ -455,6 +455,7 @@ class WatcherReportSaveTool(Tool):
                 "title": {"type": "string"},
                 "period_start": {"type": "string"},
                 "period_end": {"type": "string"},
+                "timezone": {"type": "string", "default": self.store.default_timezone},
                 "content": {"type": "string", "description": "Complete Markdown report."},
             },
             "required": ["report_type", "period_end", "content"],
@@ -462,7 +463,52 @@ class WatcherReportSaveTool(Tool):
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
+            context = self.store.report_context(
+                str(arguments.get("report_type", "daily")),
+                str(arguments.get("period_end", "")) or None,
+                timezone=str(arguments.get("timezone", "")) or None,
+            )
+            if not any(
+                context[name]
+                for name in ("monitor_runs", "daily_tasks", "conversations")
+            ):
+                return _result(self.name, self.store.skip_report(arguments))
             return _result(self.name, self.store.save_report(arguments))
+        except ValueError as exc:
+            return _result(self.name, str(exc), error=True)
+
+
+class WatcherReportSkipTool(Tool):
+    def __init__(self, workspace: WatcherWorkspace) -> None:
+        self.store = workspace
+
+    @property
+    def name(self) -> str:
+        return "watcher_report_skip"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Record successful report completion without a visible report when the prepared "
+            "period has no monitor runs, daily tasks, or conversations."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "report_type": {"type": "string", "enum": ["daily", "weekly", "monthly"]},
+                "period_start": {"type": "string"},
+                "period_end": {"type": "string"},
+                "timezone": {"type": "string", "default": self.store.default_timezone},
+            },
+            "required": ["report_type", "period_start", "period_end", "timezone"],
+        }
+
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        try:
+            return _result(self.name, self.store.skip_report(arguments))
         except ValueError as exc:
             return _result(self.name, str(exc), error=True)
 
@@ -517,5 +563,6 @@ def create_management_tools(workspace: WatcherWorkspace) -> list[Tool]:
         WatcherReportContextTool(workspace),
         WatcherReportListTool(workspace),
         WatcherReportSaveTool(workspace),
+        WatcherReportSkipTool(workspace),
         WatcherReportScheduleTool(workspace),
     ]

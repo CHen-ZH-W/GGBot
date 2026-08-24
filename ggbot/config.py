@@ -217,6 +217,15 @@ class ResearchConfig(BaseModel):
     paper_batch_prepare_concurrency: int = Field(default=4, alias="paperBatchPrepareConcurrency")
     paper_batch_metadata_concurrency: int = Field(default=1, alias="paperBatchMetadataConcurrency")
     paper_batch_index_concurrency: int = Field(default=1, alias="paperBatchIndexConcurrency")
+    background_max_attempts: int = Field(default=3, alias="backgroundMaxAttempts")
+    background_retry_base_seconds: float = Field(
+        default=15.0,
+        alias="backgroundRetryBaseSeconds",
+    )
+    background_retry_max_seconds: float = Field(
+        default=300.0,
+        alias="backgroundRetryMaxSeconds",
+    )
 
 
 class GatewayConfig(BaseModel):

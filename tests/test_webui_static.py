@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-
 STATIC_DIR = Path(__file__).parents[1] / "ggbot" / "channels" / "webui" / "static"
 
 
@@ -27,6 +26,24 @@ def test_webui_reconnect_keeps_only_one_current_socket_and_timer() -> None:
     assert "if (ws !== socket) return;" in app_js
     assert "previous.onclose = null;" in app_js
     assert "clearTimeout(reconnectTimer);" in app_js
+
+
+def test_watcher_empty_report_completion_shows_neutral_detail() -> None:
+    app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    app_css = (STATIC_DIR / "app.css").read_text(encoding="utf-8")
+
+    assert "execution.completion_detail" in app_js
+    assert 'class="background-run-detail"' in app_js
+    assert "No activity in this period. Report was not generated." in app_js
+    assert "schedule.next_run_at" in app_js
+    assert "schedule.enabled === false ? 'disabled' : 'scheduled'" in app_js
+    assert "schedule.due_today || schedule.execution_today || active" in app_js
+    assert "schedule.execution_today || savedActive ? savedExecution : {}" in app_js
+    assert 'class="report-run-status-list"' in app_js
+    assert ".report-run-status-list .background-run-row" in app_css
+    assert "grid-column: 1 / -1" in app_css
+    assert ".filter(schedule => schedule.execution && schedule.execution.execution_id)" not in app_js
+    assert ".background-run-detail" in app_css
 
 
 def test_webui_preserves_and_typesets_latex_math() -> None:

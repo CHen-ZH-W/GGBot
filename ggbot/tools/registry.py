@@ -194,6 +194,18 @@ class ToolRegistry:
                 is_error=True,
             )
 
+        if ctx.mutation_scope == "read_only" and not tool.read_only:
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                name=tool_call.name,
+                output=(
+                    "Mutation blocked: the current user request is diagnostic-only. "
+                    "Report the findings and ask the user for explicit repair approval "
+                    "before calling a write-capable tool."
+                ),
+                is_error=True,
+            )
+
         # Coerce arguments before passing to tool
         coerced = _coerce_arguments(tool_call.arguments, tool.parameters)
 

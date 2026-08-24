@@ -25,6 +25,8 @@ from ggbot.research.papers.tools import (
     PaperBatchStatusTool,
     PaperCollectionListTool,
     PaperIngestTool,
+    PaperRAGCleanupTool,
+    PaperRAGReindexTool,
     PaperRAGStatusTool,
     PaperReadTool,
     PaperSearchTool,
@@ -129,6 +131,11 @@ def test_all_paper_tool_schemas_build_with_paper_read_pagination(tmp_path: Path)
     schemas = registry.get_schemas()
     paper_search = next(schema for schema in schemas if schema["name"] == "paper_search")
     paper_read = next(schema for schema in schemas if schema["name"] == "paper_read")
+    replace_source = next(
+        schema for schema in schemas if schema["name"] == "paper_replace_source"
+    )
+    cleanup = next(schema for schema in schemas if schema["name"] == "paper_rag_cleanup")
+    reindex = next(schema for schema in schemas if schema["name"] == "paper_rag_reindex")
     search_top_k = paper_search["parameters"]["properties"]["top_k"]
     page_size = paper_read["parameters"]["properties"]["page_size"]
     query = paper_read["parameters"]["properties"]["query"]
@@ -160,6 +167,40 @@ def test_all_paper_tool_schemas_build_with_paper_read_pagination(tmp_path: Path)
         "minimum": 1,
         "maximum": 10,
     }
+    assert replace_source["parameters"]["required"] == ["paper_id"]
+    assert "Do not edit papers.jsonl" in replace_source["description"]
+    assert cleanup["parameters"]["properties"]["dry_run"]["default"] is True
+    assert "Never run a full-library reindex" in cleanup["description"]
+    assert reindex["parameters"]["properties"]["refresh_embeddings"]["default"] is False
+    assert "last-resort" in reindex["description"]
+
+
+def test_paper_store_hot_reloads_externally_changed_source_path(tmp_path: Path):
+    old_source = tmp_path / "old.md"
+    new_source = tmp_path / "replacement.pdf"
+    old_source.write_text("# Old source", encoding="utf-8")
+    new_source.write_bytes(b"%PDF-1.7 replacement")
+    store = PaperStore(tmp_path)
+    store.add(Paper(
+        paper_id="paper-hot-reload",
+        title="Hot Reload Paper",
+        pdf_path=str(old_source),
+    ))
+
+    papers_path = tmp_path / "research" / "papers" / "papers.jsonl"
+    record = json.loads(papers_path.read_text(encoding="utf-8"))
+    record["pdf_path"] = str(new_source)
+    papers_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    refreshed = store.get("paper-hot-reload")
+    assert refreshed is not None
+    assert refreshed.pdf_path == str(new_source)
+
+    store.update_metadata("paper-hot-reload", tags=["preserved"])
+    reloaded = PaperStore(tmp_path).get("paper-hot-reload")
+    assert reloaded is not None
+    assert reloaded.pdf_path == str(new_source)
+    assert reloaded.tags == ["preserved"]
 
 
 def test_paper_read_returns_source_body_and_character_pages(tmp_path: Path):
@@ -211,11 +252,17 @@ def test_paper_read_returns_source_body_and_character_pages(tmp_path: Path):
 def test_paper_read_uses_rag_body_and_reports_indexed_source_path(tmp_path: Path):
     paper_store = PaperStore(tmp_path)
     paper_store.create_collection("papers")
+    parsed_source = tmp_path / "parsed-source.md"
+    parsed_source.write_text(
+        "# Indexed body\n\nThe full method and formula are available here.",
+        encoding="utf-8",
+    )
     paper_store.add(Paper(
         paper_id="rag-body-test",
         title="Indexed Paper",
         pdf_path=str(tmp_path / "missing-original.pdf"),
         collection="papers",
+        extra={"parsed_text_path": str(parsed_source)},
     ))
     rag_client = RAGClient(workspace=tmp_path)
     rag_client.store.ingest_text(
@@ -223,7 +270,7 @@ def test_paper_read_uses_rag_body_and_reports_indexed_source_path(tmp_path: Path
         collection="papers",
         document_id="rag-body-test",
         title="Indexed Paper",
-        source_path=str(tmp_path / "parsed-source.md"),
+        source_path=str(parsed_source),
     )
     tool = PaperReadTool(paper_store, rag_client)
     ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
@@ -231,12 +278,55 @@ def test_paper_read_uses_rag_body_and_reports_indexed_source_path(tmp_path: Path
     result = asyncio.run(tool.execute({"paper_id": "rag-body-test"}, ctx))
 
     assert not result.is_error
-    assert "**Content Source**: RAG indexed text" in result.output
+    assert "**Content Source**: parsed text file" in result.output
     assert f"**Indexed Source Path**: {tmp_path / 'parsed-source.md'}" in result.output
     assert "The full method and formula are available here." in result.output
 
 
+def test_paper_read_rejects_stale_rag_chunks_after_source_path_changes(tmp_path: Path):
+    current_source = tmp_path / "current.md"
+    indexed_source = tmp_path / "old.md"
+    current_source.write_text("# Current\n\nCURRENT_SOURCE_MARKER", encoding="utf-8")
+    indexed_source.write_text("# Old\n\nOLD_INDEX_MARKER", encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    paper_store.add(Paper(
+        paper_id="stale-reader",
+        title="Stale Reader",
+        pdf_path=str(current_source),
+    ))
+    rag_client = RAGClient(workspace=tmp_path)
+    rag_client.store.ingest_path(
+        indexed_source,
+        collection="",
+        document_id="stale-reader",
+        title="Stale Reader",
+    )
+    tool = PaperReadTool(paper_store, rag_client)
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    direct = asyncio.run(tool.execute({"paper_id": "stale-reader"}, ctx))
+    queried = asyncio.run(tool.execute(
+        {"paper_id": "stale-reader", "query": "marker"},
+        ctx,
+    ))
+
+    assert not direct.is_error
+    assert "CURRENT_SOURCE_MARKER" in direct.output
+    assert "OLD_INDEX_MARKER" not in direct.output
+    assert queried.is_error
+    assert "Paper source is out of sync" in queried.output
+
+
 def test_paper_read_query_returns_only_document_scoped_relevant_chunks(tmp_path: Path):
+    indexed_source = tmp_path / "target.md"
+    indexed_source.write_text(
+        (
+            "# Method\n\nBoundary-aware score refinement uses prototype distance. "
+            "The main formula combines local anomaly scores.\n\n"
+            "# Unrelated Appendix\n\nThis appendix discusses deployment hardware only."
+        ),
+        encoding="utf-8",
+    )
     paper_store = PaperStore(tmp_path)
     paper_store.create_collection("papers")
     paper_store.add(Paper(
@@ -244,18 +334,14 @@ def test_paper_read_query_returns_only_document_scoped_relevant_chunks(tmp_path:
         title="Target Paper",
         pdf_path=str(tmp_path / "missing-target.pdf"),
         collection="papers",
+        extra={"parsed_text_path": str(indexed_source)},
     ))
     rag_client = RAGClient(workspace=tmp_path)
-    rag_client.store.ingest_text(
-        (
-            "# Method\n\nBoundary-aware score refinement uses prototype distance. "
-            "The main formula combines local anomaly scores.\n\n"
-            "# Unrelated Appendix\n\nThis appendix discusses deployment hardware only."
-        ),
+    rag_client.store.ingest_path(
+        indexed_source,
         collection="papers",
         document_id="target-paper",
         title="Target Paper",
-        source_path=str(tmp_path / "target.md"),
     )
     rag_client.store.ingest_text(
         "Boundary score formula " * 200,
@@ -723,6 +809,129 @@ def test_paper_rag_status_reports_source_totals_and_truncation():
 
     assert "## Stale Sources (27; path exists, source fingerprint changed)" in result.output
     assert "- ... 7 more not shown" in result.output
+
+
+def test_paper_rag_status_reports_paper_store_local_rag_source_mismatch(tmp_path: Path):
+    current_source = tmp_path / "current.md"
+    indexed_source = tmp_path / "indexed.md"
+    current_source.write_text("# Current", encoding="utf-8")
+    indexed_source.write_text("# Indexed", encoding="utf-8")
+    paper_store = PaperStore(tmp_path)
+    paper_store.add(Paper(
+        paper_id="mismatch-paper",
+        title="Mismatch Paper",
+        pdf_path=str(current_source),
+    ))
+    rag_client = RAGClient(workspace=tmp_path)
+    rag_client.store.ingest_path(
+        indexed_source,
+        collection="",
+        document_id="mismatch-paper",
+    )
+    tool = PaperRAGStatusTool(rag_client, paper_store)
+    ctx = ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test")
+
+    result = asyncio.run(tool.execute({}, ctx))
+
+    assert "## Source Mismatches (1; PaperStore and LocalRAG differ)" in result.output
+    assert "mismatch-paper" in result.output
+    assert str(current_source) in result.output
+    assert str(indexed_source) in result.output
+
+
+def test_paper_rag_status_marks_redundancy_as_non_blocking_maintenance():
+    class _RAG:
+        async def stats(self, collection=None):
+            return {
+                "document_count": 2,
+                "chunk_count": 4,
+                "embedded_chunk_count": 4,
+                "embedding_coverage": 1.0,
+                "embedding_provider": "static",
+                "vector_store_provider": "chroma",
+                "retrieval_mode": "hybrid",
+                "rerank_method": "none",
+                "chunk_size": 1000,
+                "chunk_overlap": 200,
+                "missing_sources": [],
+                "stale_sources": [],
+                "vector_store": {
+                    "health": {
+                        "healthy": True,
+                        "collections": [],
+                        "redundant_collections": ["ggbot_rag_old", "ggbot_stage_old"],
+                    },
+                },
+            }
+
+    result = asyncio.run(PaperRAGStatusTool(_RAG()).execute({}, None))
+
+    assert "Overall health: healthy" in result.output
+    assert "## Maintenance Warnings (2)" in result.output
+    assert "Retrieval health is unaffected" in result.output
+    assert "use paper_rag_cleanup instead" in result.output
+    assert "full_rebuild_recommended: false" in result.output
+
+
+def test_paper_rag_reindex_requires_explicit_full_scope_and_reuses_embeddings(tmp_path: Path):
+    class _RAG:
+        def __init__(self):
+            self.calls: list[dict[str, Any]] = []
+
+        async def rebuild_vector_index(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            return {
+                "rebuilt": True,
+                "count": 0,
+                "indexed": 0,
+                "failed": 0,
+                "removed_collections": [],
+            }
+
+    rag = _RAG()
+    tool = PaperRAGReindexTool(PaperStore(tmp_path), rag)
+    blocked = asyncio.run(tool.execute(
+        {"all": True},
+        ToolContext(workspace=tmp_path, mutation_scope="write"),
+    ))
+    approved = asyncio.run(tool.execute(
+        {"all": True},
+        ToolContext(workspace=tmp_path, mutation_scope="full_rebuild"),
+    ))
+
+    assert blocked.is_error is True
+    assert "确认执行全库重建" in blocked.output
+    assert not approved.is_error
+    assert "Embeddings refreshed: no" in approved.output
+    assert rag.calls == [{
+        "collection": None,
+        "refresh_embeddings": False,
+        "papers": [],
+    }]
+
+
+def test_paper_rag_cleanup_tool_defaults_to_preview():
+    class _RAG:
+        def __init__(self):
+            self.calls: list[bool] = []
+
+        async def cleanup_redundant_vector_collections(self, *, dry_run=True):
+            self.calls.append(dry_run)
+            return {
+                "planned_collections": ["ggbot_rag_stale"],
+                "removed_collections": [],
+            }
+
+    rag = _RAG()
+    result = asyncio.run(PaperRAGCleanupTool(rag).execute(
+        {},
+        ToolContext(workspace=Path.cwd(), mutation_scope="write"),
+    ))
+
+    assert not result.is_error
+    assert "Cleanup Preview" in result.output
+    assert "No data was changed" in result.output
+    assert rag.calls == [True]
 
 
 def test_paper_ingest_indexes_local_file_for_paper_search(tmp_path: Path):
@@ -3142,6 +3351,41 @@ def test_rag_rebuild_recovers_papers_missing_from_local_rag(tmp_path: Path):
     }
 
 
+def test_rag_rebuild_reconciles_existing_document_with_paper_store_source(tmp_path: Path):
+    old_source = tmp_path / "old.md"
+    current_source = tmp_path / "current.md"
+    old_source.write_text("# Old\n\nOLD_FULL_REBUILD_MARKER", encoding="utf-8")
+    current_source.write_text(
+        "# Current\n\nCURRENT_FULL_REBUILD_MARKER",
+        encoding="utf-8",
+    )
+    paper_store = PaperStore(tmp_path)
+    paper_store.add(Paper(
+        paper_id="reconciled-paper",
+        title="Reconciled Paper",
+        pdf_path=str(current_source),
+    ))
+    vector_index = RebuildableVectorIndex()
+    client = RAGClient(
+        workspace=tmp_path,
+        embedding_provider=StaticEmbeddingProvider(),
+        vector_index=vector_index,
+    )
+    client.vector_store_provider = "chroma"
+    client.store.ingest_path(old_source, document_id="reconciled-paper")
+
+    result = asyncio.run(client.rebuild_vector_index(papers=paper_store.list()))
+    summary = client.store.get_document_summary("reconciled-paper")
+    text = asyncio.run(client.get_document_text("reconciled-paper", max_chars=0))
+
+    assert result["rebuilt"] is True
+    assert result["recovery"]["recovered_paper_ids"] == ["reconciled-paper"]
+    assert summary is not None
+    assert summary.source_path == str(current_source)
+    assert "CURRENT_FULL_REBUILD_MARKER" in text
+    assert "OLD_FULL_REBUILD_MARKER" not in text
+
+
 def test_rag_rebuild_stops_before_chroma_replacement_when_recorded_source_is_missing(
     tmp_path: Path,
 ):
@@ -3423,6 +3667,50 @@ def test_chroma_rebuild_replaces_legacy_and_redundant_collections(tmp_path: Path
     assert "ggbot_rag_stale_collection" not in fake_client.collections
     assert not any(name.startswith("ggbot_stage_") for name in fake_client.collections)
     assert result["health"]["healthy"] is True
+
+
+def test_chroma_cleanup_removes_only_redundant_derived_collections(tmp_path: Path):
+    index = ChromaVectorIndex(tmp_path)
+    fake_client = FakeChromaClient()
+    index._client = fake_client
+    chunks = [
+        LocalChunk(
+            chunk_id="active_0001",
+            document_id="active",
+            text="active authoritative chunk",
+            collection="papers",
+            embedding=[1.0, 0.0],
+        )
+    ]
+    index.upsert_chunks(chunks)
+    active_name = index._chroma_collection_name("papers")
+    fake_client.create_collection(
+        name="ggbot_rag_stale_collection",
+        metadata={"ggbot_collection": "deleted"},
+    )
+    fake_client.create_collection(
+        name="ggbot_stage_deadbeef_orphan",
+        metadata={"ggbot_staging": True},
+    )
+
+    preview = index.cleanup_redundant_collections(chunks)
+
+    assert preview["dry_run"] is True
+    assert preview["planned_collections"] == [
+        "ggbot_rag_stale_collection",
+        "ggbot_stage_deadbeef_orphan",
+    ]
+    assert "ggbot_rag_stale_collection" in fake_client.collections
+
+    cleaned = index.cleanup_redundant_collections(chunks, dry_run=False)
+
+    assert cleaned["cleaned"] is True
+    assert cleaned["removed_collections"] == preview["planned_collections"]
+    assert active_name in fake_client.collections
+    assert fake_client.collections[active_name].count() == 1
+    assert chunks[0].embedding == [1.0, 0.0]
+    assert cleaned["health"]["healthy"] is True
+    assert cleaned["health"]["redundant_collections"] == []
 
 
 def test_chroma_scoped_rebuild_rejects_shared_legacy_collection(tmp_path: Path):

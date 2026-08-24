@@ -218,7 +218,7 @@ class LocalRAGStore:
             self._chunks = {
                 chunk_id: chunk
                 for chunk_id, chunk in self._chunks.items()
-                if not (chunk.document_id == doc.doc_id and chunk.collection == collection)
+                if chunk.document_id != doc.doc_id
             }
             for chunk in chunks:
                 self._chunks[chunk.chunk_id] = chunk
