@@ -191,3 +191,5 @@ class ChatResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str = "stop"
     usage: dict[str, int] = field(default_factory=dict)
+    # Some tool-enabled protocols require replay even on a text-only answer.
+    replay_reasoning: bool = False

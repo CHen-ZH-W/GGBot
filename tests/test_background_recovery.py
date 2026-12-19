@@ -32,6 +32,7 @@ from ggbot.research.workflows import (
 )
 from ggbot.session.manager import SessionManager
 from ggbot.session.store import MemoryStore
+from ggbot.tools.base import ToolContext
 from ggbot.tools.registry import ToolRegistry
 
 
@@ -199,7 +200,7 @@ def test_agent_completion_without_watcher_artifact_enters_retry_wait(tmp_path: P
     assert record is not None
     assert record["status"] == "retry_wait"
     assert record["last_error"] == (
-        "report ended without watcher_report_save or watcher_report_skip"
+        "report ended without watcher_report_save"
     )
 
 
@@ -233,7 +234,6 @@ def test_managed_execution_policies_are_verified_and_least_privilege(tmp_path: P
         assert set(policy["tool_names"]) == {
             "watcher_report_prepare_run",
             "watcher_report_save",
-            "watcher_report_skip",
         }
 
     monitor_task = watcher.create_monitor_task({
@@ -256,7 +256,7 @@ def test_managed_execution_policies_are_verified_and_least_privilege(tmp_path: P
     assert {
         "watcher_monitor_prepare_run",
         "watcher_monitor_record_run",
-        "paper_collection_list",
+        "paper_list",
         "paper_ingest",
         "watcher_fetch",
     }.issubset(set(monitor_policy["tool_names"]))
@@ -297,7 +297,7 @@ def test_managed_execution_policies_are_verified_and_least_privilege(tmp_path: P
     assert deepresearch_policy is not None
     assert {
         "deepresearch_plan_save",
-        "deepresearch_finish_run",
+        "deepresearch_report",
         "paper_search",
         "web_search",
     }.issubset(set(deepresearch_policy["tool_names"]))
@@ -312,7 +312,7 @@ def test_managed_execution_policies_are_verified_and_least_privilege(tmp_path: P
     assert manager.execution_policy(forged_route) is None
 
 
-def test_managed_daily_report_can_save_despite_diagnostic_words(tmp_path: Path):
+def test_managed_daily_report_saves_with_scoped_tools(tmp_path: Path):
     watcher = WatcherWorkspace(tmp_path, default_timezone="UTC")
     watcher.create_daily_task({
         "title": "完成稳定性验证",
@@ -374,7 +374,6 @@ def test_managed_daily_report_can_save_despite_diagnostic_words(tmp_path: Path):
             manual_run=True,
         ),
     )
-    assert AgentLoop._mutation_scope_for_user_text(inbound.text) == "read_only"
     manager.prepare_message(inbound)
 
     asyncio.run(loop.run_once(inbound, _no_background_reply))
@@ -385,11 +384,12 @@ def test_managed_daily_report_can_save_despite_diagnostic_words(tmp_path: Path):
     record = manager.get_run(inbound.metadata["background_execution_id"])
     assert record is not None
     assert record["status"] == "completed"
-    assert manager.execution_policy(inbound) is None
+    closed_policy = manager.execution_policy(inbound)
+    assert closed_policy is None
+    assert loop._tool_registry_for_run(inbound, execution_policy=closed_policy).list_tools() == []
     assert all(set(names) == {
         "watcher_report_prepare_run",
         "watcher_report_save",
-        "watcher_report_skip",
     } for names in provider.tool_schemas)
 
 
@@ -410,7 +410,7 @@ def test_managed_empty_report_is_completed_without_visible_report(tmp_path: Path
         LLMResponse(
             tool_calls=[ToolCall(
                 id="skip-report",
-                name="watcher_report_skip",
+                name="watcher_report_save",
                 arguments={
                     "report_type": "daily",
                     "period_start": "2026-08-22",
@@ -473,7 +473,7 @@ def test_managed_empty_report_is_completed_without_visible_report(tmp_path: Path
     assert schedule["execution"]["completion_detail"] == record["completion_detail"]
 
 
-def test_managed_manual_monitor_can_record_success_despite_status_word(tmp_path: Path):
+def test_managed_manual_monitor_records_success_with_scoped_tools(tmp_path: Path):
     watcher = WatcherWorkspace(tmp_path)
     task = watcher.create_monitor_task({
         "title": "Manual monitor",
@@ -523,7 +523,6 @@ def test_managed_manual_monitor_can_record_success_despite_status_word(tmp_path:
             manual_run=True,
         ),
     )
-    assert AgentLoop._mutation_scope_for_user_text(inbound.text) == "read_only"
     manager.prepare_message(inbound)
 
     asyncio.run(loop.run_once(inbound, _no_background_reply))
@@ -583,7 +582,6 @@ def test_managed_deepresearch_can_save_plan_with_scoped_write_policy(tmp_path: P
             manual_run=True,
         ),
     )
-    assert AgentLoop._mutation_scope_for_user_text(inbound.text) == "read_only"
     manager.prepare_message(inbound)
 
     asyncio.run(loop.run_once(inbound, _no_background_reply))
@@ -830,3 +828,75 @@ def test_agent_loop_lifecycle_persists_background_provider_failure(tmp_path: Pat
     assert record["status"] == "retry_wait"
     assert record["last_error"] == "offline"
     assert provider.on_delta_values == [None]
+
+
+def test_bus_refusal_preserves_retry_without_spending_attempt(tmp_path):
+    from ggbot.bus.queue import MessageBus
+    from ggbot.gateway import Gateway
+
+    watcher = WatcherWorkspace(tmp_path)
+    task = watcher.create_monitor_task({"title": "Delivery", "prompt": "Find updates"})
+    manager = DurableBackgroundRunManager(tmp_path, watcher_workspace=watcher, retry_base_seconds=0)
+    inbound = InboundMessage(
+        text=watcher.monitor_prompt(task), channel="webui", chat_id="watcher-busy",
+        metadata=watcher_background_metadata(watcher_task_id=task["task_id"], manual_run=True),
+    )
+    gateway = SimpleNamespace(
+        _background_run_manager=manager, message_bus=MessageBus(max_concurrent_sessions=0),
+        agent_loop=SimpleNamespace(),
+    )
+    gateway.publish = Gateway.publish.__get__(gateway)
+    assert not asyncio.run(gateway.publish(inbound))
+    assert asyncio.run(manager.retry_due(gateway)) == 0
+    record = manager.get_run(inbound.metadata["background_execution_id"])
+    assert record["status"] == "retry_wait"
+    assert record["attempts"] == 0
+
+async def test_verified_policy_binds_targets_in_both_schema_and_execution(tmp_path):
+    watcher = WatcherWorkspace(tmp_path)
+    workflow = DeepResearchWorkspace(tmp_path)
+    manager = DurableBackgroundRunManager(tmp_path, watcher_workspace=watcher, workflow_workspace=workflow)
+    loop = _background_loop(tmp_path, ScriptedProvider([]),
+                            create_management_tools(watcher) + create_deepresearch_tools(workflow))
+    monitor = watcher.create_monitor_task({"title": "one", "prompt": "topic"})["task_id"]
+    other_monitor = watcher.create_monitor_task({"title": "two", "prompt": "other"})["task_id"]
+    run = workflow.create_run({"objective": "one"})["run_id"]
+    other_run = workflow.create_run({"objective": "two"})["run_id"]
+    ctx = ToolContext(tmp_path, managed_run=True, mutation_scope="write")
+    for metadata, name, key, target, other, fields in [
+        (watcher_background_metadata(watcher_task_id=monitor, manual_run=True),
+         "watcher_monitor_prepare_run", "task_id", monitor, other_monitor, {}),
+        (watcher_background_metadata(watcher_report_type="daily", manual_run=True),
+         "watcher_report_prepare_run", "report_type", "daily", "weekly", {}),
+        (deepresearch_background_metadata(deepresearch_run_id=run, manual_run=True),
+         "deepresearch_plan_save", "run_id", run, other_run, {"tasks": [{"question": "Plan"}]}),
+    ]:
+        inbound = InboundMessage(text="run", channel="webui", chat_id=f"job-{target}", metadata=metadata)
+        manager.prepare_message(inbound)
+        view = loop._tool_registry_for_run(inbound, execution_policy=manager.execution_policy(inbound))
+        schema = next(s for s in view.get_schemas() if s["name"] == name)
+        assert schema["parameters"]["properties"][key]["const"] == target
+        wrong = ToolCall("cross", name, {key: other, **fields})
+        assert not view.validate(wrong)[0]
+        assert (await view.execute(wrong, ctx)).is_error
+        assert (await view.scoped({name}).execute(wrong, ctx)).is_error
+        assert view.validate(ToolCall("own", name, {key: target, **fields}))[0]
+    assert not workflow.get_run(other_run)["tasks"]
+
+
+def test_retry_refreshes_watcher_tools_and_keeps_the_original_cron_slot(tmp_path):
+    watcher = WatcherWorkspace(tmp_path)
+    task = watcher.create_monitor_task({"title": "Watch releases", "prompt": "Topic"})
+    manager = DurableBackgroundRunManager(tmp_path, watcher_workspace=watcher)
+    slot = "2026-08-23T00:10:00+00:00"
+    for kind, target, expected in [
+        ("watcher_monitor", task["task_id"], "watcher_monitor_prepare_run"),
+        ("watcher_report", "daily", "watcher_report_save"),
+    ]:
+        retry = manager._retry_message({
+            "execution_id": "retry", "target_id": target, "kind": kind,
+            "text": "outdated instructions", "metadata": {"cron_scheduled_run_at": slot},
+        })
+        assert expected in retry.text and "outdated instructions" not in retry.text
+        if kind == "watcher_report":
+            assert slot in retry.text and "省略 content" in retry.text

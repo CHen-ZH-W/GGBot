@@ -9,11 +9,13 @@ from pathlib import Path
 from ggbot.research.memory import ResearchMemoryStore
 from ggbot.research.workflows import DeepResearchWorkspace, VerifiedMemoryWriter, create_deepresearch_tools
 from ggbot.tools.base import ToolContext
+from tests.research_helpers import seed_source
 
 
 def _workspace_with_memory_candidates(tmp_path: Path) -> tuple[DeepResearchWorkspace, ResearchMemoryStore, str]:
     memory = ResearchMemoryStore(tmp_path)
     workspace = DeepResearchWorkspace(tmp_path, memory_store=memory)
+    seed_source(workspace, "paper-memory", "Verified claims should retain source evidence in memory writeback.")
     run = workspace.create_run({"objective": "Write verified claims into memory."})
     workspace.save_plan(run["run_id"], {
         "tasks": [{"task_id": "T1", "question": "Collect memory writeback claims."}],
@@ -124,3 +126,12 @@ def test_memory_writeback_tool_errors_without_memory_store(tmp_path: Path):
 
     assert result.is_error is True
     assert "research memory store is not configured" in result.output
+
+
+def test_verified_records_expire_when_grounding_chunk_disappears(tmp_path):
+    workspace, memory, run_id = _workspace_with_memory_candidates(tmp_path)
+    VerifiedMemoryWriter(memory).write_from_run(workspace.get_run(run_id))
+    assert memory.list_memory(kind="verified_knowledge")
+    workspace.rag_client.store.remove_document("paper-memory")
+    assert not memory.list_memory(kind="verified_knowledge")
+    assert not any(row["status"] == "verified" for row in memory.list_evidence())

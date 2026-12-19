@@ -20,17 +20,20 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from ggbot.research.papers.ingest import (
+    PaperIngestResult,
     PaperMetadataEnricher,
     index_paper_for_rag,
     ingest_paper,
 )
 from ggbot.research.papers.store import PaperStore
+from ggbot.research.storage import atomic_write
 
 logger = logging.getLogger(__name__)
 
 _BATCHES_FILE = "import_batches.jsonl"
 _DEFAULT_BATCH_PREVIEW_CHARS = 2500
 _BATCH_ITEM_RETRY_DELAY_SECONDS = 1.0
+_TERMINAL_ITEM_STATUSES = {"imported", "duplicate", "failed"}
 BatchCompletionCallback = Callable[[dict[str, Any]], Awaitable[bool | None] | bool | None]
 
 
@@ -173,11 +176,31 @@ class PaperBatchIngestStore:
             logger.exception("Failed to load paper batch import store")
 
     def _save(self) -> None:
-        tmp = self._path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            for job in self._jobs.values():
-                f.write(json.dumps(job, ensure_ascii=False) + "\n")
-        tmp.replace(self._path)
+        atomic_write(self._path, "".join(
+            json.dumps(job, ensure_ascii=False) + "\n" for job in self._jobs.values()
+        ))
+
+    def unfinished_ids(self) -> list[str]:
+        with self._lock:
+            return [
+                batch_id for batch_id, job in self._jobs.items()
+                if any(item.get("status") not in _TERMINAL_ITEM_STATUSES for item in job.get("items", []))
+            ]
+
+    def reset_interrupted(self, batch_id: str) -> None:
+        with self._lock:
+            job = self._jobs.get(batch_id)
+            if job is None:
+                return
+            changed = False
+            for item in job.get("items", []):
+                if item.get("status") not in _TERMINAL_ITEM_STATUSES | {"queued"}:
+                    item.update(status="queued", recovered=True, error="Interrupted import resumed")
+                    changed = True
+            if changed:
+                job["status"] = "queued"
+                job["summary"] = _summarise_items(job.get("items", []))
+                self._save()
 
 
 class PaperBatchIngestService:
@@ -205,6 +228,7 @@ class PaperBatchIngestService:
         self.store = batch_store or PaperBatchIngestStore(workspace)
         self.completion_callback = completion_callback
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._closing = False
         self._prepare_semaphore = asyncio.Semaphore(_positive_int(prepare_concurrency, 4))
         self._metadata_semaphore = asyncio.Semaphore(_positive_int(metadata_concurrency, 1))
         self._index_semaphore = asyncio.Semaphore(_positive_int(index_concurrency, 1))
@@ -226,12 +250,41 @@ class PaperBatchIngestService:
         return public or job
 
     def start(self, batch_id: str) -> None:
+        if self._closing:
+            return
         task = self._tasks.get(batch_id)
         if task is not None and not task.done():
             return
-        self._tasks[batch_id] = asyncio.create_task(self.run_batch(batch_id))
+        task = asyncio.create_task(self.run_batch(batch_id), name=f"paper-import:{batch_id}")
+        self._tasks[batch_id] = task
+        task.add_done_callback(lambda completed: self._task_finished(batch_id, completed))
+
+    def _task_finished(self, batch_id: str, task: asyncio.Task[Any]) -> None:
+        if self._tasks.get(batch_id) is task:
+            self._tasks.pop(batch_id, None)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Paper batch %s stopped: %s", batch_id, task.exception())
+
+    async def recover_pending(self) -> int:
+        """Resume unfinished item checkpoints after the gateway is ready."""
+        self._closing = False
+        pending = self.store.unfinished_ids()
+        for batch_id in pending:
+            self.start(batch_id)
+        return len(pending)
+
+    async def shutdown(self) -> None:
+        # Stop accepting dispatches before the first await. Requests arriving
+        # while channels drain may still persist jobs for the next startup.
+        self._closing = True
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def run_batch(self, batch_id: str) -> dict[str, Any] | None:
+        self.store.reset_interrupted(batch_id)
         job = self.store.get(batch_id)
         if job is None:
             return None
@@ -242,22 +295,32 @@ class PaperBatchIngestService:
                 continue
             runnable_items.append(item)
         if runnable_items:
-            await asyncio.gather(*(
-                self._run_item_guarded(batch_id, item, job.get("options", {}))
-                for item in runnable_items
-            ))
+            try:
+                await asyncio.gather(*(
+                    self._run_item_guarded(batch_id, item, job.get("options", {}))
+                    for item in runnable_items
+                ))
+            except asyncio.CancelledError:
+                self.store.reset_interrupted(batch_id)
+                raise
         final_job = self.store.get(batch_id)
         if final_job is None:
             return None
         summary = final_job.get("summary", {})
-        if summary.get("failed") == summary.get("total"):
+        unfinished = any(
+            item.get("status") not in _TERMINAL_ITEM_STATUSES
+            for item in final_job.get("items", [])
+        )
+        if unfinished:
+            status = "queued"
+        elif summary.get("failed") == summary.get("total"):
             status = "failed"
         elif summary.get("failed", 0) > 0:
             status = "completed_with_errors"
         else:
             status = "completed"
         completed_job = self.store.set_status(batch_id, status)
-        if completed_job is not None:
+        if completed_job is not None and not unfinished:
             await self._notify_completion(completed_job)
         return self.store.public_job(batch_id)
 
@@ -271,6 +334,7 @@ class PaperBatchIngestService:
         origin = job.get("origin", {})
         if (
             self.completion_callback is None
+            or origin.get("notify_on_completion") is False
             or not origin.get("session_key")
             or origin.get("completion_notified_at")
         ):
@@ -306,6 +370,11 @@ class PaperBatchIngestService:
         item_id = str(item.get("item_id", ""))
         max_attempts = 2
         for attempt in range(1, max_attempts + 1):
+            current = self.store.get(batch_id) or {}
+            item = next(
+                (row for row in current.get("items", []) if row.get("item_id") == item_id),
+                item,
+            )
             self.store.update_item(
                 batch_id,
                 item_id,
@@ -362,6 +431,14 @@ class PaperBatchIngestService:
     ) -> None:
         item_id = str(item.get("item_id", ""))
         try:
+            existing = self.paper_store.get(str(item.get("paper_id", "")))
+            if existing is not None:
+                result = PaperIngestResult(
+                    paper=existing,
+                    rag=dict(existing.extra.get("rag_status", {})),
+                )
+                await self._finish_ingest_item(batch_id, item, options, result)
+                return
             enricher = _budgeted_metadata_enricher(
                 self.metadata_enricher,
                 enabled=_bool_option(options, "metadata_model", True),
@@ -400,37 +477,50 @@ class PaperBatchIngestService:
                 metadata_enricher=enricher,
                 index_rag=False,
             )
-            rag_status = result.rag
-            if (
-                _bool_option(options, "index_rag", True)
-                and self.rag_client is not None
-                and result.paper.pdf_path
-                and not result.duplicate
-                and result.rag.get("indexing")
-            ):
-                self.store.update_item(
-                    batch_id,
-                    item_id,
-                    status="indexing",
-                    paper_id=result.paper.paper_id,
-                    duplicate=False,
-                    rag=result.rag,
-                )
-                rag_status = await self.index_paper(result.paper)
-            status = "duplicate" if result.duplicate else "imported"
+            await self._finish_ingest_item(batch_id, item, options, result)
+        except Exception:
+            raise
+
+    async def _finish_ingest_item(
+        self, batch_id: str, item: dict[str, Any], options: dict[str, Any], result: PaperIngestResult,
+    ) -> None:
+        item_id = str(item.get("item_id", ""))
+        rag_status = result.rag
+        persisted_rag = result.paper.extra.get("rag_status", {})
+        if item.get("recovered") and result.duplicate and persisted_rag.get("indexed"):
+            rag_status = {**result.rag, **persisted_rag}
+        needs_index = not persisted_rag.get("indexed")
+        if (
+            _bool_option(options, "index_rag", True)
+            and self.rag_client is not None
+            and result.paper.pdf_path
+            and needs_index
+            and (not result.duplicate or item.get("recovered"))
+        ):
             self.store.update_item(
                 batch_id,
                 item_id,
-                status=status,
+                status="indexing",
                 paper_id=result.paper.paper_id,
-                title=result.paper.title,
-                duplicate=result.duplicate,
-                duplicate_reason=str(result.rag.get("duplicate_reason", "")),
-                rag=rag_status,
-                error="",
+                duplicate=False,
+                rag=result.rag,
             )
-        except Exception:
-            raise
+            rag_status = await self.index_paper(result.paper)
+            if not rag_status.get("indexed"):
+                self.store.update_item(batch_id, item_id, rag=rag_status)
+                raise RuntimeError(str(rag_status.get("error") or "RAG indexing did not complete"))
+        status = "duplicate" if result.duplicate else "imported"
+        self.store.update_item(
+            batch_id,
+            item_id,
+            status=status,
+            paper_id=result.paper.paper_id,
+            title=result.paper.title,
+            duplicate=result.duplicate,
+            duplicate_reason=str(result.rag.get("duplicate_reason", "")),
+            rag=rag_status,
+            error="",
+        )
 
 
 def format_batch_completion_message(

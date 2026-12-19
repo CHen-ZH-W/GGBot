@@ -85,12 +85,11 @@ class GoalManager:
         if not goal:
             return None
 
-        lines = ["<active_goal>"]
+        lines = ["## Active goal"]
         lines.append(f"  {goal}")
         checklist = session.metadata.get("goal_checklist", [])
         if checklist:
             lines.append("  Checklist:")
             for item in checklist:
                 lines.append(f"    - {item}")
-        lines.append("</active_goal>")
         return "\n".join(lines)

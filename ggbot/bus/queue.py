@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ggbot.bus.events import InboundMessage, OutboundMessage, OutboundMessageType
@@ -41,7 +42,8 @@ class _SessionState:
     channel: str
     queue: asyncio.Queue[InboundMessage] = field(default_factory=asyncio.Queue)
     task: asyncio.Task[None] | None = None
-    created_at: float = field(default_factory=asyncio.get_event_loop().time)
+    busy: bool = False
+    created_at: float = field(default_factory=time.monotonic)
 
 
 # ---------------------------------------------------------------------------
@@ -131,19 +133,29 @@ class MessageBus:
     # Publishing
     # ------------------------------------------------------------------
 
-    async def publish(self, message: InboundMessage) -> None:
+    async def publish(self, message: InboundMessage) -> bool:
         """Publish an inbound message to the appropriate session.
 
         Creates the session lazily if it does not yet exist.
         """
         if self._shutdown:
             logger.warning("Bus is shutdown, dropping message from %s", message.channel)
-            return
+            return False
 
         session_key = message.derive_session_key()
         state = self._sessions.get(session_key)
 
         if state is None:
+            # No await between checking idleness and withdrawing the worker.
+            # asyncio.timeout keeps queue.get() in this task, so there is no
+            # interval where a dequeued message is unaccounted for.
+            if len(self._sessions) >= self.max_concurrent_sessions:
+                idle = next((s for s in self._sessions.values()
+                             if not s.busy and s.queue.empty()), None)
+                if idle is not None:
+                    self._sessions.pop(idle.session_key)
+                    if idle.task is not None:
+                        idle.task.cancel()
             if len(self._sessions) >= self.max_concurrent_sessions:
                 logger.error("Max concurrent sessions reached, dropping %s", session_key)
                 await self._send_to_channel(
@@ -155,7 +167,7 @@ class MessageBus:
                         chat_id=message.chat_id,
                     )
                 )
-                return
+                return False
 
             state = _SessionState(
                 session_key=session_key,
@@ -168,26 +180,54 @@ class MessageBus:
             )
             logger.info("Created session %s", session_key)
 
-        await state.queue.put(message)
+        state.queue.put_nowait(message)
         logger.debug("Published message to %s (queue size=%d)", session_key, state.queue.qsize())
+        return True
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    async def dispatch_priority(self, message: InboundMessage) -> None:
+        """Dispatch a control command without waiting behind a session run.
+
+        The caller must classify commands through the agent's command router;
+        ordinary conversation messages must continue through ``publish``.
+        """
+        if self._shutdown or self.agent_runner is None:
+            return
+
+        async def reply(out: OutboundMessage) -> None:
+            out = replace(
+                out, session_key=out.session_key or message.derive_session_key(),
+                channel=out.channel or message.channel,
+                chat_id=out.chat_id or message.chat_id,
+            )
+            await self._send_to_channel(out)
+
+        try:
+            await self.agent_runner(message, reply)
+        except Exception as exc:
+            logger.exception("Priority command failed for %s", message.derive_session_key())
+            await self._send_to_channel(OutboundMessage.from_inbound(
+                message, text=f"Internal error: {exc}",
+                message_type=OutboundMessageType.ERROR,
+            ))
 
     async def _session_worker(self, state: _SessionState) -> None:
         """Background task: consume messages from a session queue."""
         logger.info("Session worker started for %s", state.session_key)
         try:
             while not self._shutdown:
+                state.busy = False
                 try:
-                    # Wait for a message with a timeout so we can check shutdown
-                    message = await asyncio.wait_for(
-                        state.queue.get(),
-                        timeout=1.0,
-                    )
+                    async with asyncio.timeout(60):
+                        message = await state.queue.get()
                 except TimeoutError:
+                    if state.queue.empty():
+                        break
                     continue
+                state.busy = True
 
                 if self.agent_runner is None:
                     logger.warning("No agent_runner configured, echoing back")
@@ -230,7 +270,8 @@ class MessageBus:
             logger.info("Session worker cancelled for %s", state.session_key)
             raise
         finally:
-            self._sessions.pop(state.session_key, None)
+            if self._sessions.get(state.session_key) is state:
+                self._sessions.pop(state.session_key)
             logger.info("Session worker ended for %s", state.session_key)
 
     async def _send_to_channel(self, message: OutboundMessage) -> None:

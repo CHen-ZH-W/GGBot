@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-
 REPORT_SECTIONS = [
     "研究问题与范围",
     "核心结论",
@@ -182,6 +181,8 @@ class ReportWriter:
 
 
 def writer_claim_pool(run: dict[str, Any]) -> dict[str, Any]:
+    from ggbot.research.workflows.grounding import evidence_is_grounded, has_current_verification
+
     evidence_by_id = {
         str(item.get("evidence_id", "")): item
         for item in run.get("evidence", [])
@@ -200,17 +201,22 @@ def writer_claim_pool(run: dict[str, Any]) -> dict[str, Any]:
         claim_type = str(claim.get("claim_type", "reported_fact"))
         status = str(claim.get("status", "open"))
         verification = latest_verification.get(claim_id, {})
-        accepted_ids = _str_list(verification.get("accepted_evidence_ids")) or _str_list(claim.get("evidence_ids"))
-        if status == "supported" or (status == "partially_supported" and claim_type != "research_hypothesis"):
+        accepted_ids = _str_list(verification.get("accepted_evidence_ids"))
+        verified = has_current_verification(claim, verification, evidence_by_id)
+        if (verified and claim_type != "research_hypothesis"
+                and status in {"supported", "partially_supported"}):
             used_evidence_ids.update(accepted_ids)
             usable_claims.append({
                 "claim_id": claim_id,
-                "statement": str(claim.get("revised_claim") or claim.get("statement", "")).strip(),
+                "statement": str(verification.get("revised_claim") or claim.get("statement", "")).strip(),
                 "claim_type": claim_type,
                 "status": status,
                 "evidence_ids": accepted_ids,
+                "verification_method": verification.get("verification_method"),
             })
-        elif claim_type == "research_hypothesis" and status in {"open", "supported", "partially_supported"}:
+        elif claim_type == "research_hypothesis" and status not in {"contradicted", "dropped"}:
+            accepted_ids = [eid for eid in claim.get("evidence_ids", [])
+                            if evidence_is_grounded(evidence_by_id.get(eid, {}))]
             used_evidence_ids.update(accepted_ids)
             statement = str(claim.get("revised_claim") or claim.get("statement", "")).strip()
             if "尚待实验验证" not in statement and "待验证" not in statement:
@@ -222,12 +228,12 @@ def writer_claim_pool(run: dict[str, Any]) -> dict[str, Any]:
                 "status": status,
                 "evidence_ids": accepted_ids,
             })
-        elif status in {"contradicted", "insufficient_evidence", "invalid_comparison", "dropped"}:
+        else:
             disputes.append({
                 "claim_id": claim_id,
-                "status": status,
+                "status": status if status not in {"supported", "partially_supported", "open"} else "insufficient_evidence",
                 "claim_type": claim_type,
-                "issues": _str_list(verification.get("issues")),
+                "issues": _str_list(verification.get("issues")) or ["missing_current_verification: valid source-bound verification is required"],
                 "repair_queries": _str_list(verification.get("repair_queries")),
             })
 

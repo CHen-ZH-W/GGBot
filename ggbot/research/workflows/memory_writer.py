@@ -26,39 +26,24 @@ class VerifiedMemoryWriter:
             include_hypotheses=include_hypotheses,
             include_open_questions=include_open_questions,
         )
-        if dry_run:
-            return {
-                "run_id": run.get("run_id", ""),
-                "dry_run": True,
-                "planned_memory": entries["memory"],
-                "planned_evidence": entries["evidence"],
-                "written_memory": [],
-                "written_evidence": [],
-                "skipped": entries["skipped"],
-            }
-
-        written_memory = []
-        written_evidence = []
-        skipped = list(entries["skipped"])
-        for item in entries["memory"]:
-            if self._memory_exists(item):
-                skipped.append({"reason": "duplicate_memory", "source_refs": item.get("source_refs", [])})
-                continue
-            written_memory.append(self.memory_store.record_memory(item))
-        for item in entries["evidence"]:
-            if self._evidence_exists(item):
-                skipped.append({"reason": "duplicate_evidence", "source_refs": item.get("source_refs", [])})
-                continue
-            written_evidence.append(self.memory_store.record_evidence(item))
-        return {
-            "run_id": run.get("run_id", ""),
-            "dry_run": False,
-            "planned_memory": entries["memory"],
-            "planned_evidence": entries["evidence"],
-            "written_memory": written_memory,
-            "written_evidence": written_evidence,
-            "skipped": skipped,
+        result = {
+            "run_id": run.get("run_id", ""), "dry_run": dry_run,
+            "planned_memory": entries["memory"], "planned_evidence": entries["evidence"],
+            "written_memory": [], "written_evidence": [], "skipped": list(entries["skipped"]),
         }
+        if not dry_run:
+            for layer in ("memory", "evidence"):
+                for item in entries[layer]:
+                    record, changed = self.memory_store.record_workflow_entry(
+                        item, evidence=layer == "evidence",
+                    )
+                    if changed:
+                        result[f"written_{layer}"].append(record)
+                    else:
+                        result["skipped"].append({
+                            "reason": f"duplicate_{layer}", "source_refs": item.get("source_refs", []),
+                        })
+        return result
 
     def plan_from_run(
         self,
@@ -82,8 +67,17 @@ class VerifiedMemoryWriter:
             status = str(claim.get("status", ""))
             if status == "supported" and claim_type in {"reported_fact", "comparative_synthesis"}:
                 refs = _claim_refs(run, claim, evidence_by_id)
+                proofs = [
+                    {key: proof.get(key, "") for key in ("document_id", "chunk_id", "source_sha256")}
+                    for eid in claim.get("evidence_ids", [])
+                    if (proof := evidence_by_id.get(eid, {}).get("source_validation"))
+                ]
+                if not proofs or len(proofs) != len(claim.get("evidence_ids", [])):
+                    skipped.append({"reason": "missing_source_proofs", "claim_id": claim.get("claim_id")})
+                    continue
                 memory_entries.append({
                     "kind": "verified_knowledge",
+                    "source_proofs": proofs,
                     "content": str(claim.get("statement", "")).strip(),
                     "tags": ["deepresearch", claim_type],
                     "source_refs": refs,
@@ -92,6 +86,7 @@ class VerifiedMemoryWriter:
                 })
                 evidence_entries.append({
                     "kind": "claim",
+                    "source_proofs": proofs,
                     "content": str(claim.get("statement", "")).strip(),
                     "source_refs": refs,
                     "task_id": str(run.get("run_id", "")),
@@ -154,28 +149,6 @@ class VerifiedMemoryWriter:
             "evidence": _dedupe_entries(evidence_entries),
             "skipped": skipped,
         }
-
-    def _memory_exists(self, item: dict[str, Any]) -> bool:
-        refs = set(_str_list(item.get("source_refs")))
-        for memory in self.memory_store.list_memory(limit=200):
-            if str(memory.get("kind", "")) != str(item.get("kind", "")):
-                continue
-            if str(memory.get("content", "")) == str(item.get("content", "")):
-                return True
-            if refs and refs == set(_str_list(memory.get("source_refs"))):
-                return True
-        return False
-
-    def _evidence_exists(self, item: dict[str, Any]) -> bool:
-        refs = set(_str_list(item.get("source_refs")))
-        for evidence in self.memory_store.list_evidence(limit=200):
-            if str(evidence.get("kind", "")) != str(item.get("kind", "")):
-                continue
-            if str(evidence.get("content", "")) == str(item.get("content", "")):
-                return True
-            if refs and refs == set(_str_list(evidence.get("source_refs"))):
-                return True
-        return False
 
 
 def _claim_refs(

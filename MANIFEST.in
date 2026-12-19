@@ -1,2 +1,6 @@
 include pyproject.toml
 recursive-include ggbot/channels/webui/static *
+include frontend/build.mjs frontend/package.json frontend/package-lock.json
+recursive-include frontend/src *.js *.jsx
+recursive-include tests *.py *.cjs
+include deploy/doc-processing.yml

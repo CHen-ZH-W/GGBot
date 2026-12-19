@@ -6,11 +6,12 @@ Supports single-provider and fallback-provider setups.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
+from ggbot import deepseek
 from ggbot.bus.events import AgentMessage
 from ggbot.config import ProviderConfig
-from ggbot.providers.anthropic_provider import AnthropicProvider
 from ggbot.providers.base import LLMProvider, LLMResponse
 from ggbot.providers.openai_provider import OpenAIProvider
 
@@ -76,14 +77,22 @@ def create_provider(config: ProviderConfig) -> LLMProvider:
     """Create a single concrete provider from a configuration object."""
     name = config.name.lower()
     if name == "openai" or config.base_url is not None:
+        api_key = config.api_key
+        if deepseek.official(config.base_url) and not api_key:
+            api_key = os.environ.get("DEEPSEEK_API_KEY")
         return OpenAIProvider(
-            api_key=config.api_key,
+            api_key=api_key,
             base_url=config.base_url or "https://api.openai.com/v1",
             model=config.model,
             timeout=float(config.timeout),
+            thinking=config.thinking,
+            reasoning_effort=config.reasoning_effort,
         )
     if name == "anthropic":
-        return AnthropicProvider()
+        raise ValueError(
+            "The native Anthropic adapter is not implemented. Configure an "
+            "OpenAI-compatible provider with baseUrl, or select a supported provider."
+        )
     raise ValueError(f"Unknown provider: {config.name}")
 
 

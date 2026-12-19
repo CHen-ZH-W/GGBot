@@ -11,7 +11,6 @@ from httpx import Response
 
 from ggbot.bus.events import AgentMessage, MessageRole, ToolCall
 from ggbot.config import ProviderConfig
-from ggbot.providers.anthropic_provider import AnthropicProvider
 from ggbot.providers.base import LLMProvider, LLMResponse
 from ggbot.providers.factory import (
     FallbackProvider,
@@ -389,10 +388,14 @@ class TestFactory:
         assert isinstance(provider, OpenAIProvider)
         assert provider.default_model == "gpt-4"
 
-    def test_create_anthropic_provider(self):
+    def test_reject_native_anthropic_at_configuration_time(self):
         cfg = ProviderConfig(name="anthropic")
-        provider = create_provider(cfg)
-        assert isinstance(provider, AnthropicProvider)
+        with pytest.raises(ValueError, match="native Anthropic adapter is not implemented"):
+            create_provider(cfg)
+
+    def test_anthropic_compatible_gateway_uses_explicit_base_url(self):
+        cfg = ProviderConfig(name="anthropic", base_url="https://example.test/v1")
+        assert isinstance(create_provider(cfg), OpenAIProvider)
 
     def test_unknown_provider_raises(self):
         cfg = ProviderConfig(name="unknown")
@@ -416,15 +419,3 @@ class TestFactory:
     def test_empty_configs_raises(self):
         with pytest.raises(ValueError, match="No provider configs"):
             create_providers_from_configs([])
-
-
-# ---------------------------------------------------------------------------
-# Anthropic stub
-# ---------------------------------------------------------------------------
-
-class TestAnthropicStub:
-    @pytest.mark.asyncio
-    async def test_not_implemented(self):
-        provider = AnthropicProvider()
-        with pytest.raises(NotImplementedError):
-            await provider.chat([AgentMessage(role=MessageRole.USER, content="hi")])

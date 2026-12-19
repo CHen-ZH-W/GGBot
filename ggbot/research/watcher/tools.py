@@ -7,13 +7,14 @@ providing user feedback (accept / dismiss / ingest).
 from __future__ import annotations
 
 import logging
+from datetime import UTC, date, datetime
 from typing import Any
 
 from ggbot.bus.events import ToolResult
 from ggbot.research.watcher.dedup import WatcherDedup
 from ggbot.research.watcher.digest import DigestGenerator
 from ggbot.research.watcher.scorer import RelevanceScorer
-from ggbot.research.watcher.sources import WatchSource, WatchItem
+from ggbot.research.watcher.sources import WatchItem, WatchSource
 from ggbot.research.watcher.store import WatcherStore
 from ggbot.tools.base import Tool, ToolContext
 
@@ -91,42 +92,45 @@ class WatcherFetchTool(Tool):
                 )
 
         all_items: list[WatchItem] = []
+        failures: list[str] = []
         for source in targets:
             try:
                 items = await source.fetch()
                 all_items.extend(items)
-            except Exception:
+            except Exception as exc:
                 logger.exception("Source %s fetch error", source.name)
+                failures.append(f"{source.name}: {type(exc).__name__}: {exc}")
+
+        if len(failures) == len(targets):
+            return ToolResult(
+                tool_call_id="", name=self.name, is_error=True,
+                output="All watcher sources failed; no successful check was completed.\n" + "\n".join(failures),
+            )
 
         if not all_items:
             return ToolResult(
                 tool_call_id="", name=self.name,
-                output="No new items found from any source.",
+                output=("No new items found from successfully checked sources."
+                        + ("\nFailed sources:\n" + "\n".join(failures) if failures else "")),
             )
 
-        # Deduplicate
-        new_items = self._dedup.deduplicate(all_items)
-        dedup_count = len(all_items) - len(new_items)
-
-        # Mark new items as seen
-        self._dedup.mark_many_seen(new_items)
-
-        # Add to store
-        added = self._store.add_items(new_items)
-
-        # Score and generate digest
-        scored = self._scorer.score_many(new_items)
-        digest_path = self._digest_gen.save(scored)
+        day = datetime.now(UTC).date().isoformat()
+        with self._dedup.batch(all_items) as new_items:
+            dedup_count = len(all_items) - len(new_items)
+            added = self._store.add_items(new_items, discovered_on=day)
+            digest_path, scored = self._digest_gen.update(self._store, self._scorer, day)
 
         lines = [
-            f"# Watcher Fetch Results",
-            f"",
+            "# Watcher Fetch Results",
+            "",
             f"- **Total fetched**: {len(all_items)}",
             f"- **Duplicates removed**: {dedup_count}",
             f"- **New items**: {added}",
             f"- **Digest saved**: {digest_path}",
-            f"",
+            "",
         ]
+        if failures:
+            lines.extend(["## Failed sources", *failures, ""])
         for item, score, reason in scored[:5]:
             lines.append(f"- [{score:.2f}] {item.title[:80]} — {reason}")
 
@@ -208,102 +212,56 @@ class WatcherCreateDigestTool(Tool):
 
     @property
     def read_only(self) -> bool:
-        return True
+        return False
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        date_str = arguments.get("date") or None
-        # Get new items only
-        items = self._store.get_items(status="new")
-        if not items:
-            return ToolResult(
-                tool_call_id="", name=self.name,
-                output="No watcher items available for digest.",
-            )
-
-        scored = self._scorer.score_many(items)
-        path = self._digest_gen.save(scored, date_str)
+        try:
+            day = date.fromisoformat(arguments["date"]) if arguments.get("date") else datetime.now(UTC).date()
+        except (TypeError, ValueError):
+            return ToolResult(tool_call_id="", name=self.name, output="Use a date in YYYY-MM-DD format.", is_error=True)
+        path, _ = self._digest_gen.update(self._store, self._scorer, day.isoformat())
 
         return ToolResult(
             tool_call_id="", name=self.name,
-            output=f"Digest generated: {path}\n\n{self._digest_gen.generate(scored, date_str)[:1000]}",
+            output=f"Digest generated: {path}\n\n{path.read_text(encoding='utf-8')[:1000]}",
         )
 
 
 # ---------------------------------------------------------------------------
-# watcher_accept / dismiss / ingest
+# Review and ingest
 # ---------------------------------------------------------------------------
 
 
-class WatcherAcceptTool(Tool):
-    """Accept a watcher item."""
+class WatcherReviewTool(Tool):
+    name = "watcher_review"
+    description = "Accept or dismiss a discovery. A reason is optional for dismissal. Use watcher_ingest to import it."
+    parameters = {
+        "type": "object",
+        "properties": {
+            "item_id": {"type": "string", "minLength": 1},
+            "action": {"type": "string", "enum": ["accept", "dismiss"]},
+            "reason": {"type": "string"},
+        },
+        "required": ["item_id", "action"],
+        "additionalProperties": False,
+        "if": {"required": ["reason"]},
+        "then": {"properties": {"action": {"const": "dismiss"}}},
+    }
 
     def __init__(self, store: WatcherStore) -> None:
         self._store = store
 
-    @property
-    def name(self) -> str:
-        return "watcher_accept"
-
-    @property
-    def description(self) -> str:
-        return "Accept a watcher item as relevant."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "item_id": {"type": "string", "description": "The item ID to accept."},
-            },
-            "required": ["item_id"],
-        }
-
-    @property
-    def read_only(self) -> bool:
-        return False
-
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        item_id = str(arguments.get("item_id", ""))
-        if self._store.accept(item_id):
-            return ToolResult(tool_call_id="", name=self.name, output=f"Accepted: {item_id}")
-        return ToolResult(tool_call_id="", name=self.name, output=f"Item not found: {item_id}", is_error=True)
-
-
-class WatcherDismissTool(Tool):
-    """Dismiss a watcher item."""
-
-    def __init__(self, store: WatcherStore) -> None:
-        self._store = store
-
-    @property
-    def name(self) -> str:
-        return "watcher_dismiss"
-
-    @property
-    def description(self) -> str:
-        return "Dismiss a watcher item as not relevant."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "item_id": {"type": "string", "description": "The item ID to dismiss."},
-                "reason": {"type": "string", "description": "Optional reason for dismissal."},
-            },
-            "required": ["item_id"],
-        }
-
-    @property
-    def read_only(self) -> bool:
-        return False
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        item_id = str(arguments.get("item_id", ""))
-        reason = str(arguments.get("reason", ""))
-        if self._store.dismiss(item_id, reason):
-            return ToolResult(tool_call_id="", name=self.name, output=f"Dismissed: {item_id}")
-        return ToolResult(tool_call_id="", name=self.name, output=f"Item not found: {item_id}", is_error=True)
+        item_id = arguments["item_id"]
+        action = arguments["action"]
+        try:
+            ok = self._store.review(item_id, action, arguments.get("reason", ""))
+        except ValueError as exc:
+            return ToolResult("", self.name, str(exc), is_error=True)
+        if not ok:
+            return ToolResult("", self.name, f"Item not found: {item_id}", is_error=True)
+        status = "Accepted" if action == "accept" else "Dismissed"
+        return ToolResult("", self.name, f"{status}: {item_id}")
 
 
 class WatcherIngestTool(Tool):
@@ -319,8 +277,9 @@ class WatcherIngestTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Ingest a watcher item into the local paper library. Call "
-            "paper_collection_list first and select an existing collection_id only "
+            "Save a watcher item to the paper library and import its full text when a source URL is available. "
+            "Returns the paper ID, source status, and whether indexing succeeded. Call "
+            "paper_list(scope=collections) first and select an existing collection_id only "
             "for a clear match; otherwise leave it unclassified."
         )
 
@@ -346,9 +305,13 @@ class WatcherIngestTool(Tool):
         item_id = str(arguments.get("item_id", ""))
         collection = str(arguments.get("collection", ""))
         collection_id = str(arguments.get("collection_id", ""))
-        if self._store.ingest(item_id, collection, collection_id):
-            label = collection_id or collection or "Unclassified"
-            return ToolResult(tool_call_id="", name=self.name, output=f"Ingested: {item_id} → collection '{label}'")
+        result = await self._store.ingest_source(item_id, collection, collection_id)
+        if result is not None:
+            detail = (f"{item_id}: {result['status']}, paper_id={result['paper_id']}, "
+                      f"indexed={result['indexed']}")
+            if result.get("error"):
+                detail += f"\nSource or indexing error: {result['error']}"
+            return ToolResult(tool_call_id="", name=self.name, output=detail, is_error=bool(result.get("error")))
         return ToolResult(
             tool_call_id="",
             name=self.name,
@@ -377,7 +340,6 @@ def create_watcher_tools(
         WatcherFetchTool(sources, store, dedup, scorer, digest_gen),
         WatcherListSourcesTool(sources),
         WatcherCreateDigestTool(store, scorer, digest_gen),
-        WatcherAcceptTool(store),
-        WatcherDismissTool(store),
+        WatcherReviewTool(store),
         WatcherIngestTool(store),
     ]

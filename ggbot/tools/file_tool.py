@@ -8,6 +8,7 @@ from typing import Any
 
 from ggbot.bus.events import ToolResult
 from ggbot.tools.base import Tool, ToolContext
+from ggbot.tools.patch import apply_changes
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -40,43 +41,19 @@ def _error(msg: str) -> ToolResult:
 class ReadFileTool(Tool):
     """Read the contents of a file."""
 
-    @property
-    def name(self) -> str:
-        return "read_file"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Read the full contents of a text file. "
-            "The path must be relative to the workspace."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Relative path inside the workspace",
-                },
-                "offset": {
-                    "type": "integer",
-                    "description": "Line offset to start reading (0-based)",
-                    "default": 0,
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of lines to read",
-                    "default": 200,
-                },
-            },
-            "required": ["path"],
-        }
-
-    @property
-    def read_only(self) -> bool:
-        return True
+    name = "read_file"
+    read_only = True
+    description = "Read workspace text by line, starting at zero-based offset."
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+            "limit": {"type": "integer", "minimum": 1, "default": 200},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    }
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         rel = arguments.get("path", "")
@@ -87,7 +64,7 @@ class ReadFileTool(Tool):
             return _error("Path escapes workspace.")
         try:
             lines = target.read_text(encoding="utf-8").splitlines()
-            if offset >= len(lines):
+            if offset >= max(1, len(lines)):
                 return _error(f"Offset {offset} exceeds file length ({len(lines)} lines)")
             selected = lines[offset : offset + limit]
             result = "\n".join(selected)
@@ -105,356 +82,84 @@ class ReadFileTool(Tool):
 
 
 # ---------------------------------------------------------------------------
-# WriteFileTool
-# ---------------------------------------------------------------------------
-
-
-class WriteFileTool(Tool):
-    """Write (overwrite) a file inside the workspace."""
-
-    @property
-    def name(self) -> str:
-        return "write_file"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Write text to a file. Creates parent directories if needed. "
-            "The path must be relative to the workspace."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Relative path inside the workspace",
-                },
-                "content": {"type": "string", "description": "Text to write"},
-            },
-            "required": ["path", "content"],
-        }
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        rel = arguments.get("path", "")
-        content = arguments.get("content", "")
-        target = _resolve(ctx.workspace, rel)
-        if target is None:
-            return _error("Path escapes workspace.")
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            return ToolResult(
-                tool_call_id="",
-                name=self.name,
-                output=f"Written {len(content)} characters to {rel}",
-                is_error=False,
-            )
-        except Exception as exc:
-            return _error(str(exc))
-
-
-# ---------------------------------------------------------------------------
-# EditFileTool
-# ---------------------------------------------------------------------------
-
-
-class EditFileTool(Tool):
-    """Replace occurrences of old_text with new_text in a file."""
-
-    @property
-    def name(self) -> str:
-        return "edit_file"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Replace occurrences of old_text with new_text in a file. "
-            "If old_text is not found, returns an error."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Relative path inside the workspace",
-                },
-                "old_text": {
-                    "type": "string",
-                    "description": "Text to search for",
-                },
-                "new_text": {
-                    "type": "string",
-                    "description": "Text to replace with",
-                },
-            },
-            "required": ["path", "old_text", "new_text"],
-        }
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        rel = arguments.get("path", "")
-        old_text = arguments.get("old_text", "")
-        new_text = arguments.get("new_text", "")
-        target = _resolve(ctx.workspace, rel)
-        if target is None:
-            return _error("Path escapes workspace.")
-        try:
-            content = target.read_text(encoding="utf-8")
-            if old_text not in content:
-                return _error(
-                    f"old_text not found in {rel}. "
-                    f"Consider reading the file first to confirm the exact text."
-                )
-            new_content = content.replace(old_text, new_text, 1)
-            target.write_text(new_content, encoding="utf-8")
-            return ToolResult(
-                tool_call_id="",
-                name=self.name,
-                output=f"Edited {rel}: replaced 1 occurrence",
-                is_error=False,
-            )
-        except FileNotFoundError:
-            return _error(f"File not found: {rel}")
-        except Exception as exc:
-            return _error(str(exc))
-
-
-# ---------------------------------------------------------------------------
 # ApplyPatchTool
 # ---------------------------------------------------------------------------
 
 
 class ApplyPatchTool(Tool):
-    """Apply a unified diff patch to a file."""
+    """One guarded mutation entry for workspace text files."""
 
-    @property
-    def name(self) -> str:
-        return "apply_patch"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Apply a patch (in unified diff format) to a file. "
-            "The patch must include at least 2 lines of context."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Relative path inside the workspace",
-                },
-                "patch": {
-                    "type": "string",
-                    "description": "Unified diff patch text",
-                },
-            },
-            "required": ["path", "patch"],
-        }
+    name = "apply_patch"
+    description = (
+        "Create UTF-8 files with path + content, or replace unique old_text with new_text at path. "
+        "Use patch for unified diffs. Omit path for multi-file --- a/path +++ b/path diffs. "
+        "Use /dev/null to create/delete."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "content": {"type": "string"},
+            "old_text": {"type": "string", "minLength": 1},
+            "new_text": {"type": "string"},
+            "patch": {"type": "string", "minLength": 1},
+        },
+        "oneOf": [
+            {"required": ["path", "content"], "maxProperties": 2},
+            {"required": ["path", "old_text", "new_text"], "maxProperties": 3},
+            {"required": ["patch"], "propertyNames": {"enum": ["path", "patch"]}},
+        ],
+        "additionalProperties": False,
+    }
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        rel = arguments.get("path", "")
-        patch = arguments.get("patch", "")
-        target = _resolve(ctx.workspace, rel)
-        if target is None:
-            return _error("Path escapes workspace.")
         try:
-            content = target.read_text(encoding="utf-8")
-            # Simple patch: find "- old" / "+ new" lines
-            lines = content.splitlines()
-            patch_lines = patch.splitlines()
-            result_lines: list[str] = []
-            i = 0
-            patch_applied = False
-            while i < len(lines):
-                # Try to find a matching context block
-                matched = False
-                for start in range(len(patch_lines)):
-                    if patch_lines[start].startswith("---") or patch_lines[start].startswith("+++"):
-                        continue
-                    if patch_lines[start].startswith("@@"):
-                        continue
-                    # Simple heuristic: look for context line match
-                    if patch_lines[start].startswith(" ") and patch_lines[start][1:] == lines[i]:
-                        # Found potential context match
-                        context_len = 0
-                        j = start
-                        while j < len(patch_lines) and patch_lines[j].startswith(" "):
-                            if i + context_len < len(lines) and patch_lines[j][1:] == lines[i + context_len]:
-                                context_len += 1
-                                j += 1
-                            else:
-                                break
-                        if context_len >= 2:  # enough context
-                            # Apply patch
-                            patch_idx = start
-                            line_idx = i
-                            while patch_idx < len(patch_lines):
-                                pl = patch_lines[patch_idx]
-                                if pl.startswith(" "):
-                                    result_lines.append(pl[1:])
-                                    line_idx += 1
-                                elif pl.startswith("-"):
-                                    line_idx += 1
-                                elif pl.startswith("+"):
-                                    result_lines.append(pl[1:])
-                                else:
-                                    break
-                                patch_idx += 1
-                            i = line_idx
-                            patch_applied = True
-                            matched = True
-                            break
-                if not matched:
-                    result_lines.append(lines[i])
-                    i += 1
-
-            if not patch_applied:
-                return _error("Could not apply patch: context mismatch")
-
-            target.write_text("\n".join(result_lines), encoding="utf-8")
-            return ToolResult(
-                tool_call_id="",
-                name=self.name,
-                output=f"Patch applied to {rel}",
-                is_error=False,
-            )
-        except FileNotFoundError:
-            return _error(f"File not found: {rel}")
-        except Exception as exc:
+            changed = apply_changes(ctx.workspace, arguments)
+        except (OSError, ValueError, RuntimeError) as exc:
             return _error(str(exc))
+        return ToolResult("", self.name, "Patched: " + ", ".join(changed))
 
 
-# ---------------------------------------------------------------------------
-# ListDirTool
-# ---------------------------------------------------------------------------
+class ListFilesTool(Tool):
+    """Directory browsing and glob search for workspaces without general shell access."""
 
-
-class ListDirTool(Tool):
-    """List files and directories inside a workspace path."""
-
-    @property
-    def name(self) -> str:
-        return "list_dir"
-
-    @property
-    def description(self) -> str:
-        return "List files and subdirectories in a workspace directory."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Relative directory path (default: root)",
-                    "default": ".",
-                },
-            },
-        }
-
-    @property
-    def read_only(self) -> bool:
-        return True
+    name = "list_files"
+    read_only = True
+    description = "List directory entries, or recursively find paths matching a glob such as *.py."
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "default": "."},
+            "pattern": {"type": "string", "minLength": 1},
+        },
+        "additionalProperties": False,
+    }
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        rel = arguments.get("path", ".")
-        target = _resolve(ctx.workspace, rel)
+        root = ctx.workspace.resolve()
+        target = _resolve(root, arguments.get("path", "."))
         if target is None:
             return _error("Path escapes workspace.")
+        pattern = arguments.get("pattern")
+        if pattern and (Path(pattern).anchor or ".." in Path(pattern).parts):
+            return _error("Expected a relative glob within the workspace.")
         try:
-            entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
-            lines: list[str] = []
+            if not target.is_dir():
+                return _error(f"Directory not found: {arguments.get('path', '.')}")
+            entries = target.rglob(pattern) if pattern else target.iterdir()
+            lines = []
             for entry in entries:
-                prefix = "[D]" if entry.is_dir() else "[F]"
-                size = ""
-                if entry.is_file():
-                    try:
-                        size = f" {entry.stat().st_size}B"
-                    except OSError:
-                        pass
-                lines.append(f"{prefix} {entry.name}{size}")
-            return ToolResult(
-                tool_call_id="",
-                name=self.name,
-                output="\n".join(lines) or "(empty directory)",
-                is_error=False,
-            )
-        except FileNotFoundError:
-            return _error(f"Directory not found: {rel}")
-        except Exception as exc:
-            return _error(str(exc))
-
-
-# ---------------------------------------------------------------------------
-# FindFilesTool
-# ---------------------------------------------------------------------------
-
-
-class FindFilesTool(Tool):
-    """Find files by glob pattern inside the workspace."""
-
-    @property
-    def name(self) -> str:
-        return "find_files"
-
-    @property
-    def description(self) -> str:
-        return "Find files matching a glob pattern (e.g. '*.py', 'src/**/*.js')."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "pattern": {
-                    "type": "string",
-                    "description": "Glob pattern to match",
-                },
-                "path": {
-                    "type": "string",
-                    "description": "Relative directory to search in",
-                    "default": ".",
-                },
-            },
-            "required": ["pattern"],
-        }
-
-    @property
-    def read_only(self) -> bool:
-        return True
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        pattern = arguments.get("pattern", "")
-        rel = arguments.get("path", ".")
-        target = _resolve(ctx.workspace, rel)
-        if target is None:
-            return _error("Path escapes workspace.")
-        try:
-            matches: list[str] = []
-            for p in target.rglob(pattern):
-                try:
-                    p.relative_to(ctx.workspace.resolve())
-                    matches.append(str(p.relative_to(ctx.workspace)))
-                except ValueError:
-                    pass
-            matches.sort()
-            return ToolResult(
-                tool_call_id="",
-                name=self.name,
-                output="\n".join(matches) or f"(no files matching '{pattern}')",
-                is_error=False,
-            )
-        except Exception as exc:
+                if not entry.resolve().is_relative_to(root):
+                    continue
+                if pattern:
+                    lines.append(str(entry.relative_to(root)))
+                else:
+                    prefix = "[D]" if entry.is_dir() else "[F]"
+                    size = f" {entry.stat().st_size}B" if entry.is_file() else ""
+                    lines.append(f"{prefix} {entry.name}{size}")
+            empty = f"(no files matching '{pattern}')" if pattern else "(empty directory)"
+            return ToolResult("", self.name, "\n".join(sorted(lines)) or empty)
+        except (OSError, RuntimeError, ValueError) as exc:
             return _error(str(exc))
 
 
@@ -529,7 +234,7 @@ class GrepTool(Tool):
                     if not file_path.is_file():
                         continue
                     try:
-                        file_path.relative_to(ctx.workspace.resolve())
+                        file_path.resolve().relative_to(ctx.workspace.resolve())
                     except ValueError:
                         continue
                     try:

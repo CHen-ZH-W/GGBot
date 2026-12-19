@@ -5,44 +5,65 @@ Verifies wheel contents, CLI entry point, and Docker build configuration.
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
 import zipfile
+from configparser import ConfigParser
 from pathlib import Path
 
 import pytest
 
 
-class TestWheelContents:
-    def test_wheel_includes_webui_static(self):
-        """Wheel must contain the HTML SPA for the WebUI channel."""
-        dist_dir = Path(__file__).parent.parent / "dist"
-        wheels = list(dist_dir.glob("ggbot-*.whl"))
-        if not wheels:
-            pytest.skip("No wheel found — build it first with: python -m build --wheel")
-        whl = wheels[0]
-        with zipfile.ZipFile(whl) as zf:
-            names = zf.namelist()
-        static_files = [n for n in names if "webui/static/" in n]
-        assert len(static_files) > 0, f"No webui/static files in {whl}"
+ROOT = Path(__file__).resolve().parents[1]
 
-    def test_wheel_includes_pyproject_toml(self):
-        """Wheel should include pyproject.toml for PEP 621 metadata."""
-        dist_dir = Path(__file__).parent.parent / "dist"
-        wheels = list(dist_dir.glob("ggbot-*.whl"))
-        if not wheels:
-            pytest.skip("No wheel found")
-        whl = wheels[0]
-        with zipfile.ZipFile(whl) as zf:
-            names = zf.namelist()
-        # dist-info contains METADATA
-        has_metadata = any(".dist-info/METADATA" in n for n in names)
-        assert has_metadata, f"No .dist-info/METADATA in {whl}"
+
+@pytest.fixture(scope="module")
+def wheel(tmp_path_factory):
+    """Build the current package once, keeping all generated files outside the checkout."""
+    work = tmp_path_factory.mktemp("packaging")
+    source = work / "source"
+    shutil.copytree(
+        ROOT / "ggbot", source / "ggbot",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
+    for name in ("pyproject.toml", "MANIFEST.in", "LICENSE"):
+        shutil.copy2(ROOT / name, source / name)
+    subprocess.run(
+        [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir", str(work)],
+        cwd=source, check=True,
+    )
+    (path,) = work.glob("ggbot-*.whl")
+    with zipfile.ZipFile(path) as archive:
+        yield archive
+
+
+class TestWheelContents:
+    def test_packaged_sources_and_webui_match_checkout(self, wheel):
+        static = ROOT / "ggbot/channels/webui/static"
+        files = [*(ROOT / "ggbot").rglob("*.py"), *static.rglob("*")]
+        expected = {p.relative_to(ROOT).as_posix() for p in files if p.is_file()}
+        assert "ggbot/channels/webui/static/ui.js" in expected
+        packaged = {name for name in wheel.namelist() if name.startswith("ggbot/")}
+        assert packaged == expected
+        assert not any(name.startswith("ggbot/skills/") for name in packaged)
+        for name in expected:
+            assert wheel.read(name) == (ROOT / name).read_bytes(), name
+
+    def test_wheel_metadata_and_console_script(self, wheel):
+        (metadata,) = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
+        assert b"Name: ggbot" in wheel.read(metadata).splitlines()
+        scripts = ConfigParser()
+        scripts.read_string(wheel.read(metadata.removesuffix("METADATA") + "entry_points.txt").decode())
+        assert scripts["console_scripts"]["ggbot"] == "ggbot.cli:main"
 
 
 class TestCLIEntryPoint:
     def test_ggbot_command_available(self):
         """The 'ggbot' console script should be importable."""
         # Just check the module loads
-        from ggbot.cli import main  # noqa: F401
+        from ggbot.cli import main
+        assert callable(main)
 
     def test_ggbot_parser_no_args_targets_webui(self):
         """No args are valid because the console script starts the WebUI."""
@@ -65,20 +86,20 @@ class TestCLIEntryPoint:
 
 class TestDockerfile:
     def test_dockerfile_exists(self):
-        dockerfile = Path(__file__).parent.parent / "Dockerfile"
+        dockerfile = ROOT / "Dockerfile"
         assert dockerfile.exists(), "Dockerfile not found"
 
     def test_dockerfile_exposes_port(self):
-        dockerfile = Path(__file__).parent.parent / "Dockerfile"
+        dockerfile = ROOT / "Dockerfile"
         content = dockerfile.read_text()
         assert "EXPOSE 8080" in content
 
 
 class TestDeployFiles:
     def test_systemd_service_exists(self):
-        svc = Path(__file__).parent.parent / "deploy" / "ggbot-gateway.service"
+        svc = ROOT / "deploy" / "ggbot-gateway@.service"
         assert svc.exists(), "systemd service file not found"
 
     def test_launchd_plist_exists(self):
-        plist = Path(__file__).parent.parent / "deploy" / "com.ggbot.gateway.plist"
+        plist = ROOT / "deploy" / "com.ggbot.gateway.plist"
         assert plist.exists(), "launchd plist not found"

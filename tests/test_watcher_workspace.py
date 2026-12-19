@@ -14,9 +14,8 @@ from ggbot.research.memory import ResearchMemoryStore
 from ggbot.research.papers.ingest import ingest_paper
 from ggbot.research.papers.store import PaperStore
 from ggbot.research.watcher.management_tools import (
-    WatcherMonitorCreateTool,
-    WatcherMonitorUpdateTool,
     WatcherReportSaveTool,
+    WatcherTaskManageTool,
 )
 from ggbot.research.watcher.sources import WatchItem
 from ggbot.research.watcher.store import WatcherStore
@@ -95,7 +94,7 @@ def test_auto_ingest_classifies_each_paper_against_existing_collections_at_run_t
     assert task["timezone"] == "local"
     assert task["timezone_source"] == "default"
     prompt = watcher.monitor_prompt(task)
-    assert "call paper_collection_list once" in prompt
+    assert "call paper_list(scope=collections) once" in prompt
     assert "For each qualifying article independently" in prompt
     assert "otherwise omit collection_id" in prompt
     assert "Never create, guess" in prompt
@@ -113,12 +112,9 @@ def test_auto_ingest_classifies_each_paper_against_existing_collections_at_run_t
 
 def test_monitor_tools_and_saved_tasks_do_not_bind_collections(tmp_path: Path):
     watcher, cron, papers, sessions = _workspace(tmp_path)
-    properties = WatcherMonitorCreateTool(watcher).parameters["properties"]
-    update_properties = WatcherMonitorUpdateTool(watcher).parameters["properties"]
+    properties = WatcherTaskManageTool(watcher, monitor=True).parameters["properties"]
     assert "collection" not in properties
     assert "collection_id" not in properties
-    assert "collection" not in update_properties
-    assert "collection_id" not in update_properties
 
     task = watcher.create_monitor_task({
         "title": "Legacy binding migration",
@@ -707,7 +703,7 @@ def test_report_prepare_run_uses_scheduled_timezone_and_save_requires_period(tmp
 
 def test_empty_report_period_persists_hidden_success_and_rejects_false_skip(tmp_path: Path):
     watcher = WatcherWorkspace(tmp_path, default_timezone="UTC")
-    skipped = watcher.skip_report({
+    skipped = watcher.complete_report({
         "report_type": "daily",
         "period_start": "2026-08-22",
         "period_end": "2026-08-22",
@@ -731,7 +727,7 @@ def test_empty_report_period_persists_hidden_success_and_rejects_false_skip(tmp_
         "date": "2026-08-23",
     })
     try:
-        watcher.skip_report({
+        watcher.complete_report({
             "report_type": "daily",
             "period_start": "2026-08-23",
             "period_end": "2026-08-23",
@@ -740,7 +736,7 @@ def test_empty_report_period_persists_hidden_success_and_rejects_false_skip(tmp_
     except ValueError as exc:
         assert "period contains activity" in str(exc)
     else:
-        raise AssertionError("skip_report should reject a period that contains activity")
+        raise AssertionError("complete_report should reject a period that contains activity")
 
 
 def test_report_save_tool_falls_back_to_hidden_skip_for_empty_period(tmp_path: Path):
@@ -779,7 +775,7 @@ def test_report_prompt_uses_distinct_research_review_templates(tmp_path: Path):
     assert "重要发现与阅读队列" in weekly
     assert "月报可以更完整，偏战略" in monthly
     assert "重要发现与决策记录" in monthly
-    assert "watcher_report_skip" in daily
+    assert "watcher_report_save 时省略 content" in daily
     assert EMPTY_REPORT_MESSAGE in daily
     assert "不显示报告卡片" in daily
     assert "不要建议“配置自动日报/周报/月报”" in daily

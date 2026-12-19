@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ggbot.research.workflows.grounding import evidence_is_grounded, normalize_text
+
 
 class VerificationIssue(BaseModel):
     """A deterministic verification issue for one claim."""
@@ -62,6 +64,7 @@ class VerificationResult(BaseModel):
     risk_score: int = 0
     red_team_issues: list[RedTeamIssue] = Field(default_factory=list)
     blue_repair_decisions: list[BlueRepairDecision] = Field(default_factory=list)
+    verification_method: str = "rules"
 
     def as_record(self) -> dict[str, Any]:
         data = self.model_dump(mode="json", exclude_none=True)
@@ -115,6 +118,23 @@ class ClaimEvidenceVerifier:
         issues = self._rule_check(claim, linked_evidence)
         risk_score = self._risk_score(claim, linked_evidence, issues)
         status = self._status_for(claim, linked_evidence, issues)
+        method = "rules"
+        if status == "supported":
+            statement = normalize_text(claim.get("statement"))
+            if statement and any(
+                statement == normalize_text(item.get("evidence_span"))
+                and item.get("source_validation", {}).get("complete_sentence") is True
+                for item in linked_evidence if evidence_is_grounded(item)
+            ):
+                method = "extractive"
+            else:
+                status = "partially_supported"
+                issues.append(VerificationIssue(
+                    issue_type="needs_semantic_review",
+                    description="Source spans are grounded, but support for this interpretation needs independent review.",
+                    severity="medium",
+                    repair_query=_repair_query(str(claim.get("statement", ""))),
+                ))
         accepted = [
             str(item.get("evidence_id", ""))
             for item in linked_evidence
@@ -143,6 +163,7 @@ class ClaimEvidenceVerifier:
             risk_score=risk_score,
             red_team_issues=red_issues,
             blue_repair_decisions=blue_decisions,
+            verification_method=method,
         )
 
     def _rule_check(
@@ -176,7 +197,7 @@ class ClaimEvidenceVerifier:
             if not _evidence_traceable(evidence):
                 issues.append(VerificationIssue(
                     issue_type="untraceable_citation",
-                    description="Evidence lacks a source id or URL and cannot be traced.",
+                    description="Evidence span has not been matched to stored source text.",
                     severity="high",
                     evidence_ids=[evidence_id],
                     repair_query=_repair_query(statement),
@@ -475,7 +496,7 @@ def _linked_evidence(
 
 
 def _evidence_traceable(evidence: dict[str, Any]) -> bool:
-    return bool(str(evidence.get("source_id") or evidence.get("url") or "").strip())
+    return evidence_is_grounded(evidence)
 
 
 def _looks_like_link_only(value: Any) -> bool:

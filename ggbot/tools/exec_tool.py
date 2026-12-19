@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import signal
 import subprocess
 import threading
@@ -54,8 +55,20 @@ def _contains_token(command: str, token: str) -> bool:
     Splits command on whitespace and common shell metacharacters
     so that ``r m`` does not match ``rm``.
     """
-    parts = re.split(r"[\s;|&<>()`$]+", command)
-    return token in parts
+    def tokens(value: str) -> list[str]:
+        try:
+            lexer = shlex.shlex(value, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            return list(lexer)
+        except ValueError:
+            return re.split(r"[\s;|&<>()`$]+", value)
+
+    parts = tokens(command)
+    wanted = tokens(token.strip())
+    return bool(token.strip()) and any(
+        parts[index:index + len(wanted)] == wanted
+        for index in range(len(parts))
+    )
 
 
 def _shell_spec() -> _ShellSpec:
@@ -143,7 +156,7 @@ def _terminate_windows_process_tree(proc: subprocess.Popen[bytes]) -> str:
 
 
 def _start_command(
-    command: str,
+    command: str | list[str],
     *,
     workspace: Path,
     spec: _ShellSpec,
@@ -163,7 +176,8 @@ def _start_command(
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         popen_kwargs["start_new_session"] = True
-    return subprocess.Popen([*spec.argv_prefix, command], **popen_kwargs)
+    argv = command if isinstance(command, list) else [*spec.argv_prefix, command]
+    return subprocess.Popen(argv, **popen_kwargs)
 
 
 def _drain_pipe(
@@ -261,32 +275,19 @@ class ExecTool(Tool):
     def name(self) -> str:
         return "exec"
 
-    @property
-    def description(self) -> str:
-        return (
-            "Execute a shell command inside the workspace directory. "
-            "The shell is explicit: Windows uses cmd.exe; Linux/macOS use /bin/sh. "
-            f"Current runtime: {shell_environment()}. "
-            "Prefer simple, read-only commands. Do NOT use interactive commands."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "The shell command to execute",
-                },
-                "timeout": {
-                    "type": "integer",
-                    "description": "Timeout in seconds (default 30, max 120)",
-                    "default": 30,
-                },
-            },
-            "required": ["command"],
-        }
+    description = (
+        "Run non-interactive commands from the workspace. Prefer read-only commands. "
+        "Windows uses cmd.exe. Linux/macOS use /bin/sh."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "timeout": {"type": "integer", "description": "Seconds, max 120", "default": 30},
+        },
+        "required": ["command"],
+        "additionalProperties": False,
+    }
 
     @property
     def exclusive(self) -> bool:
@@ -302,13 +303,6 @@ class ExecTool(Tool):
         except (TypeError, ValueError) as exc:
             return _error(f"Invalid timeout: {_exception_text(exc)}", self.name)
 
-        for pattern in self.config.shell_blocklist:
-            if _contains_token(command, pattern):
-                return _error(
-                    f"Command blocked by safety policy: contains '{pattern}'",
-                    self.name,
-                )
-
         for pattern in _DANGEROUS_PATTERNS:
             if pattern.search(command):
                 return _error(
@@ -316,10 +310,32 @@ class ExecTool(Tool):
                     self.name,
                 )
 
+        for pattern in self.config.shell_blocklist:
+            if _contains_token(command, pattern):
+                return _error(
+                    f"Command blocked by safety policy: contains '{pattern}'",
+                    self.name,
+                )
+
+        execution_command: str | list[str] = command
+        if self.config.shell_allowlist:
+            # A prefix allowlist must never authorize a second shell command,
+            # substitution, or redirect. Execute parsed argv without a shell.
+            if any(char in command for char in "|&;<>\n\r`$"):
+                return _error("Shell composition is disabled by shellAllowlist.", self.name)
+            try:
+                argv = shlex.split(command)
+                prefixes = [shlex.split(item) for item in self.config.shell_allowlist]
+            except ValueError as exc:
+                return _error(f"Invalid command or shellAllowlist: {exc}", self.name)
+            if not any(prefix and argv[:len(prefix)] == prefix for prefix in prefixes):
+                return _error("Command blocked: it is not in shellAllowlist.", self.name)
+            execution_command = argv
+
         spec = _shell_spec()
         proc: subprocess.Popen[bytes] | None = None
         try:
-            proc = _start_command(command, workspace=ctx.workspace, spec=spec)
+            proc = _start_command(execution_command, workspace=ctx.workspace, spec=spec)
             outcome = await _collect_command(
                 proc,
                 timeout=timeout,

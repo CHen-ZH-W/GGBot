@@ -56,7 +56,7 @@ class TestGoalManager:
         session = Session(session_key="test")
         GoalManager.set_goal(session, "Write a novel")
         block = GoalManager.format_goal_block(session)
-        assert "<active_goal>" in block
+        assert "## Active goal" in block
         assert "Write a novel" in block
 
     def test_format_goal_block_with_checklist(self):

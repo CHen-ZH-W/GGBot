@@ -6,10 +6,13 @@ relevance tier.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
+from ggbot.research.storage import StoreLock, atomic_write
+from ggbot.research.watcher.scorer import RelevanceScorer
 from ggbot.research.watcher.sources import WatchItem
+from ggbot.research.watcher.store import WatcherStore
 
 
 class DigestGenerator:
@@ -18,6 +21,18 @@ class DigestGenerator:
     def __init__(self, workspace: Path) -> None:
         self._dir = workspace / "research" / "watcher" / "digests"
         self._dir.mkdir(parents=True, exist_ok=True)
+        self._lock = StoreLock(self._dir / ".digest.lock", lambda: None)
+
+    def update(self, store: WatcherStore, scorer: RelevanceScorer, day: str):
+        day = date.fromisoformat(day).isoformat()
+        path = self._dir / f"{day}.md"
+        with self._lock:
+            previous = path.read_text(encoding="utf-8") if path.exists() else ""
+            items = store.digest_items(day, previous)
+            scored = scorer.score_many(items)
+            if scored or not previous:
+                self.save(scored, day)
+            return path, scored
 
     # ------------------------------------------------------------------
     # Public API
@@ -83,10 +98,10 @@ class DigestGenerator:
 
         Returns the path to the saved digest file.
         """
-        date_str = date_str or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        date_str = date.fromisoformat(date_str).isoformat() if date_str else datetime.now(timezone.utc).date().isoformat()
         content = self.generate(items, date_str)
         path = self._dir / f"{date_str}.md"
-        path.write_text(content, encoding="utf-8")
+        atomic_write(path, content)
         return path
 
     # ------------------------------------------------------------------

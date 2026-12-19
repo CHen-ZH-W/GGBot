@@ -7,11 +7,12 @@ services:
   ggbot:
     build: .
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       # Mount config and workspace for persistence
       - ~/.ggbot:/home/ggbot/.ggbot
     environment:
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
     command: ["ggbot", "--host", "0.0.0.0", "--port", "8080"]

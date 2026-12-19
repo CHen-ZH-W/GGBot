@@ -1,0 +1,27 @@
+[Unit]
+# Install as ggbot-gateway@.service and start ggbot-gateway@USERNAME.service.
+Description=ggbot WebUI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+Environment="HOME=/home/%i"
+# Set your LLM API key here or use EnvironmentFile
+# Environment="DEEPSEEK_API_KEY=sk-..."
+ExecStart=/home/%i/.local/bin/ggbot --host 127.0.0.1 --port 8080
+Restart=always
+RestartSec=10
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/%i/.ggbot
+ReadOnlyPaths=-/home/%i/.ggbot/config.json
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

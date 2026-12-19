@@ -15,181 +15,121 @@ def _result(name: str, value: Any, *, error: bool = False) -> ToolResult:
     return ToolResult(tool_call_id="", name=name, output=output, is_error=error)
 
 
-class ResearchMemoryRecordTool(Tool):
+class _ResearchRecordTool(Tool):
+    evidence = False
+
     def __init__(self, store: ResearchMemoryStore) -> None:
         self.store = store
 
     @property
-    def name(self) -> str:
-        return "research_memory_record"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Persist long-term research memory such as confirmed research directions, read papers, "
-            "experiment plans, decisions, open questions, and stage conclusions. Do not use this "
-            "for session-only context, default templates, raw paper chunks, or unverified guesses."
-        )
-
-    @property
     def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "kind": {
-                    "type": "string",
-                    "enum": sorted(ResearchMemoryStore.MEMORY_KINDS),
-                },
-                "content": {"type": "string"},
-                "tags": {"type": "array", "items": {"type": "string"}},
-                "source_refs": {"type": "array", "items": {"type": "string"}},
-                "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-            },
-            "required": ["kind", "content"],
+        fields = {
+            "content": {"type": "string", "minLength": 1},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+            "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
         }
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            return _result(self.name, self.store.record_memory(arguments))
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class ResearchMemoryListTool(Tool):
-    def __init__(self, store: ResearchMemoryStore) -> None:
-        self.store = store
-
-    @property
-    def name(self) -> str:
-        return "research_memory_list"
-
-    @property
-    def description(self) -> str:
-        return "Search or list long-term research memory, optionally filtered by kind or tag."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string", "enum": sorted(ResearchMemoryStore.MEMORY_KINDS)},
-                "tag": {"type": "string"},
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 20},
-            },
-        }
-
-    @property
-    def read_only(self) -> bool:
-        return True
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        kind = str(arguments.get("kind", "")).strip() or None
-        tag = str(arguments.get("tag", "")).strip() or None
-        query = str(arguments.get("query", "")).strip()
-        limit = int(arguments.get("limit", 20))
-        if query and tag is None:
-            return _result(
-                self.name,
-                self.store.search_memory(
-                    query,
-                    kinds={kind} if kind else None,
-                    limit=limit,
-                ),
-            )
-        return _result(
-            self.name,
-            self.store.list_memory(kind=kind, tag=tag, limit=limit),
-        )
-
-
-class ResearchEvidenceRecordTool(Tool):
-    def __init__(self, store: ResearchMemoryStore) -> None:
-        self.store = store
-
-    @property
-    def name(self) -> str:
-        return "research_evidence_record"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Record shared evidence for multi-agent or long research tasks: citation snippets, "
-            "intermediate findings, conflicting claims, or observations that need cross-task reuse."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "kind": {
-                    "type": "string",
-                    "enum": sorted(ResearchMemoryStore.EVIDENCE_KINDS),
-                },
-                "content": {"type": "string"},
-                "source_refs": {"type": "array", "items": {"type": "string"}},
+        schema = {"type": "object", "properties": fields, "additionalProperties": False}
+        if self.evidence:
+            fields.update({
+                "kind": {"type": "string", "enum": sorted(self.store.EVIDENCE_KINDS - {"paper_metadata"})},
                 "agent_id": {"type": "string"},
                 "task_id": {"type": "string"},
-                "status": {"type": "string"},
-                "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-            },
-            "required": ["kind", "content"],
-        }
+                "status": {"type": "string", "not": {"enum": ["verified", "library"]}},
+            })
+            schema["required"] = ["kind", "content"]
+        else:
+            fields.update({
+                "kind": {"type": "string", "enum": sorted(
+                    self.store.MEMORY_KINDS - {"verified_knowledge", "research_profile"},
+                )},
+                "retire_id": {"type": "string", "minLength": 1},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            })
+            schema["oneOf"] = [
+                {"required": ["kind", "content"], "not": {"required": ["retire_id"]}},
+                {"required": ["retire_id"], "maxProperties": 1},
+            ]
+        return schema
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
-            return _result(self.name, self.store.record_evidence(arguments))
+            if "retire_id" in arguments:
+                if self.evidence or len(arguments) != 1:
+                    raise ValueError("Only a memory can be retired, separate from a correction")
+                self.store.retire_memory(arguments["retire_id"])
+                return _result(self.name, {"retired": arguments["retire_id"]})
+            properties = self.parameters["properties"]
+            fields = {key: arguments[key] for key in properties if key in arguments}
+            if fields.get("kind") not in properties["kind"]["enum"]:
+                raise ValueError("A valid unverified kind and content are required")
+            fields.update(origin="agent_tool", session_key=ctx.session_key)
+            if ctx.session_key:
+                fields["source_refs"] = list(dict.fromkeys([
+                    *fields.get("source_refs", []), f"session:{ctx.session_key}",
+                ]))
+            record = self.store.record_evidence if self.evidence else self.store.record_memory
+            return _result(self.name, record(fields))
         except (TypeError, ValueError) as exc:
             return _result(self.name, str(exc), error=True)
 
 
-class ResearchEvidenceListTool(Tool):
+class ResearchMemoryRecordTool(_ResearchRecordTool):
+    name = "research_memory_record"
+    description = (
+        "Save durable research decisions, plans, open questions or conclusions. Exclude raw chunks, "
+        "session-only context and unverified guesses. To withdraw a note on user request, supply "
+        "only retire_id from research_memory_list. It leaves recall and retains its audit history."
+    )
+
+
+class ResearchEvidenceRecordTool(_ResearchRecordTool):
+    name = "research_evidence_record"
+    evidence = True
+    description = (
+        "Share a citation, observation, conflict or intermediate finding across tasks. "
+        "Only grounded workflow verification can promote a record to verified."
+    )
+
+
+class _ResearchListTool(Tool):
+    read_only = True
+    evidence = False
+
     def __init__(self, store: ResearchMemoryStore) -> None:
         self.store = store
 
     @property
-    def name(self) -> str:
-        return "research_evidence_list"
-
-    @property
-    def description(self) -> str:
-        return "Search or list shared research evidence, optionally filtered by kind or task_id."
-
-    @property
     def parameters(self) -> dict[str, Any]:
+        kinds = self.store.EVIDENCE_KINDS if self.evidence else self.store.MEMORY_KINDS
         return {
-            "type": "object",
+            "type": "object", "additionalProperties": False,
             "properties": {
-                "kind": {"type": "string", "enum": sorted(ResearchMemoryStore.EVIDENCE_KINDS)},
-                "task_id": {"type": "string"},
+                "kind": {"type": "string", "enum": sorted(kinds)},
+                "task_id" if self.evidence else "tag": {"type": "string"},
                 "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 20},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
             },
         }
 
-    @property
-    def read_only(self) -> bool:
-        return True
-
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        kind = str(arguments.get("kind", "")).strip() or None
-        task_id = str(arguments.get("task_id", "")).strip() or None
-        query = str(arguments.get("query", "")).strip()
-        limit = int(arguments.get("limit", 20))
-        if query and task_id is None:
-            return _result(
-                self.name,
-                self.store.search_evidence(
-                    query,
-                    kinds={kind} if kind else None,
-                    limit=limit,
-                ),
-            )
-        return _result(
-            self.name,
-            self.store.list_evidence(kind=kind, task_id=task_id, limit=limit),
+        kind = arguments.get("kind")
+        items = self.store.lookup(
+            evidence=self.evidence, query=str(arguments.get("query", "")).strip() or None,
+            kinds={kind} if kind else None, tag=arguments.get("tag"),
+            task_id=arguments.get("task_id"), limit=int(arguments.get("limit", 20)),
         )
+        return _result(self.name, items)
+
+
+class ResearchMemoryListTool(_ResearchListTool):
+    name = "research_memory_list"
+    description = "Search or list long-term research memory, optionally filtered by kind or tag."
+
+
+class ResearchEvidenceListTool(_ResearchListTool):
+    name = "research_evidence_list"
+    evidence = True
+    description = "Search or list shared evidence, optionally filtered by kind or task_id."
 
 
 def create_research_memory_tools(store: ResearchMemoryStore) -> list[Tool]:

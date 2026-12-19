@@ -6,6 +6,8 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from .workspace import ToolBudgetExhausted
+
 
 @dataclass
 class TaskResult:
@@ -77,7 +79,7 @@ class TaskResult:
         }
 
 
-@dataclass(frozen=True)
+@dataclass
 class SchedulerContext:
     """Context passed to a Deep Research worker."""
 
@@ -85,6 +87,11 @@ class SchedulerContext:
     budget: dict[str, Any]
     budget_used: dict[str, Any]
     workspace: Any
+    charged_calls: int = 0
+
+    def charge_tools(self, count: int) -> None:
+        self.workspace.charge_tool_calls(self.run_id, count)
+        self.charged_calls += count
 
 
 class ResearchWorker(Protocol):
@@ -117,7 +124,7 @@ class DAGScheduler:
 
     async def run_ready_tasks(self, run_id: str) -> list[TaskResult]:
         """Run the currently ready task frontier once."""
-        ready = self.workspace.ready_tasks(run_id, limit=self.max_concurrency)
+        ready = self.workspace.claim_ready_tasks(run_id, self.max_concurrency)
         if not ready:
             return []
 
@@ -145,7 +152,7 @@ class DAGScheduler:
         return all_results
 
     async def _run_one(self, run_id: str, task: dict[str, Any]) -> TaskResult:
-        live_task = self.workspace.mark_task_running(run_id, task["task_id"])
+        live_task = task
         run = self.workspace.get_run(run_id)
         context = SchedulerContext(
             run_id=run_id,
@@ -159,6 +166,8 @@ class DAGScheduler:
                 timeout=self.node_timeout_seconds,
             )
             result = TaskResult.from_value(value, task_id=live_task["task_id"])
+        except ToolBudgetExhausted as exc:
+            result = TaskResult(task_id=task["task_id"], status="blocked", error=str(exc))
         except TimeoutError:
             result = TaskResult(
                 task_id=live_task["task_id"],
@@ -190,5 +199,9 @@ class DAGScheduler:
                 error=result.error,
             )
 
-        self.workspace.apply_task_result(run_id, result.to_dict())
+        try:
+            self.workspace.apply_task_result(run_id, result.to_dict(), charged_calls=context.charged_calls)
+        except ToolBudgetExhausted as exc:
+            result = TaskResult(task_id=task["task_id"], status="blocked", error=str(exc))
+            self.workspace.apply_task_result(run_id, result.to_dict())
         return result

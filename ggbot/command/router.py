@@ -15,7 +15,6 @@ Three priority classes:
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -197,8 +196,8 @@ async def _cmd_stop(ctx: CommandContext) -> OutboundMessage:
 async def _cmd_restart(ctx: CommandContext) -> OutboundMessage:
     return OutboundMessage.from_inbound(
         ctx.inbound,
-        "Restart not yet implemented.",
-        message_type=OutboundMessageType.SYSTEM,
+        "Process restarts are managed outside chat. Use /new to reset this session.",
+        message_type=OutboundMessageType.ERROR,
     )
 
 
@@ -276,25 +275,25 @@ async def _cmd_pairing(ctx: CommandContext) -> OutboundMessage:
 
 
 async def _cmd_new(ctx: CommandContext) -> OutboundMessage:
-    channel = ctx.channel or ctx.inbound.channel
-    ts = int(time.time())
-    new_key = f"{channel}:{ts}"
-
-    # Archive old session if it exists
+    key = ctx.session_key or ctx.inbound.derive_session_key()
     session = ctx.session
-    if session is not None and session.messages:
-        loop = ctx.agent_loop
-        if loop is not None:
-            store = loop.session_manager.store
-            store.archive_raw(session, suffix="before_new")
-            # Clear messages but keep metadata
-            session.messages.clear()
-            loop.session_manager.save(session)
+    loop = ctx.agent_loop
+    if session is not None and loop is not None:
+        if session.messages:
+            loop.session_manager.store.archive_raw(session, suffix="before_new")
+        loop.reflections.cancel(key)
+        session.messages.clear()
+        for key_name in ("history_checkpoint", "session_summary", "research_memory_last_turn_ref",
+                      "pending_reflections", "active_goal", "completed_goals", "goal_checklist",
+                      "long_term_memory", "skills_summary", "model_override"):
+            session.metadata.pop(key_name, None)
+        loop.session_manager.save(session)
 
     return OutboundMessage.from_inbound(
         ctx.inbound,
-        f"New session started: {new_key}\nUse /status to check current session.",
+        f"New session started in {key}. Use /status to check the current session.",
         message_type=OutboundMessageType.SYSTEM,
+        metadata={"model_override": "default"},
     )
 
 
@@ -306,7 +305,7 @@ async def _cmd_status(ctx: CommandContext) -> OutboundMessage:
     lines: list[str] = [f"Session: {session_key}"]
     if session:
         lines.append(f"  Messages: {len(session.messages)}")
-        lines.append(f"  Goal: {session.metadata.get('goal', '(none)')}")
+        lines.append(f"  Goal: {session.metadata.get('active_goal', '(none)')}")
     if loop is not None:
         status = loop.get_session_status(session_key)
         lines.append(f"  Status: {status.get('status', 'unknown')}")
@@ -316,7 +315,7 @@ async def _cmd_status(ctx: CommandContext) -> OutboundMessage:
     # Version / model info
     lines.append("  Version: ggbot 0.1.0")
     if loop is not None and loop.provider:
-        lines.append(f"  Model: {loop.provider.name}")
+        lines.append(f"  Model: {_session_model(ctx)}")
 
     return OutboundMessage.from_inbound(
         ctx.inbound,
@@ -325,20 +324,37 @@ async def _cmd_status(ctx: CommandContext) -> OutboundMessage:
     )
 
 
+def _session_model(ctx: CommandContext) -> str:
+    if ctx.session and (override := ctx.session.metadata.get("model_override")):
+        return override
+    config = getattr(ctx.agent_loop, "config", None)
+    if config is not None and config.providers:
+        return config.default_provider.model
+    return getattr(getattr(ctx.agent_loop, "provider", None), "name", "unknown")
+
+
 async def _cmd_model(ctx: CommandContext) -> OutboundMessage:
-    loop = ctx.agent_loop
-    if not ctx.args:
-        current = loop.provider.name if loop and loop.provider else "unknown"
-        return OutboundMessage.from_inbound(
-            ctx.inbound,
-            f"Current model: {current}\nUsage: /model <preset>",
-            message_type=OutboundMessageType.SYSTEM,
-        )
-    preset = ctx.args[0]
+    config = getattr(ctx.agent_loop, "config", None)
+    provider = config.default_provider if config else None
+    if ctx.args:
+        if len(ctx.args) != 1 or ctx.session is None:
+            return OutboundMessage.from_inbound(
+                ctx.inbound, "Use /model followed by a model ID or default.",
+                message_type=OutboundMessageType.ERROR,
+            )
+        if ctx.args[0] == "default":
+            ctx.session.metadata.pop("model_override", None)
+        else:
+            ctx.session.metadata["model_override"] = (
+                provider.model_id(ctx.args[0]) if provider else ctx.args[0]
+            )
+    choices = f"\nAvailable: {', '.join(provider.model_ids)}" if provider else ""
     return OutboundMessage.from_inbound(
         ctx.inbound,
-        f"Model preset '{preset}' not yet implemented.",
+        f"Current model: {_session_model(ctx)}{choices}\nUse /model default to restore the configured model.",
         message_type=OutboundMessageType.SYSTEM,
+        metadata={"model_override": ctx.session.metadata.get("model_override", "default")
+                  if ctx.session else "default"},
     )
 
 
@@ -458,9 +474,8 @@ async def _cmd_help(ctx: CommandContext) -> OutboundMessage:
         "Available commands:",
         "  /new           — start a new session (archive old)",
         "  /stop          — cancel the current run",
-        "  /restart       — restart the process",
         "  /status        — show session & system status",
-        "  /model [preset]— view or switch model",
+        "  /model [id]    — show or set this session’s model, use default to reset",
         "  /history [n]   — show last n messages",
         "  /goal <text>   — set long-term goal",
         "  /goal complete — mark goal as done",

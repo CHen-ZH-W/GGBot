@@ -15,122 +15,123 @@ def _result(name: str, value: Any, *, error: bool = False) -> ToolResult:
     return ToolResult(tool_call_id="", name=name, output=output, is_error=error)
 
 
-class WatcherMonitorCreateTool(Tool):
-    def __init__(self, workspace: WatcherWorkspace) -> None:
+class WatcherTaskManageTool(Tool):
+    """Share action validation, keeping monitors and checklists separate."""
+
+    def __init__(self, workspace: WatcherWorkspace, *, monitor: bool) -> None:
         self.store = workspace
+        self.monitor = monitor
 
     @property
     def name(self) -> str:
-        return "watcher_monitor_create"
+        return "watcher_monitor_manage" if self.monitor else "watcher_daily_task_manage"
 
     @property
     def description(self) -> str:
+        if self.monitor:
+            return (
+                "Create (title, prompt), update (task_id and changed fields) or delete "
+                "(task_id only) a scheduled research monitor and its Cron job. "
+                "Auto-ingest classifies each match against existing collections at run time."
+            )
         return (
-            "Create a scheduled research monitor through the shared Cron/Agent runtime. "
-            "When auto-ingest is enabled, each matched paper is classified independently "
-            "against the collections that exist when the monitor runs."
+            "Create (title), update (task_id and changed fields) or delete (task_id only) "
+            "a research checklist item. Set status to completed to mark it done."
         )
 
     @property
     def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string"},
-                "target_urls": {"type": "array", "items": {"type": "string"}},
-                "prompt": {"type": "string", "description": "Exact qualification criteria."},
-                "lookback_hours": {"type": "integer", "default": 24},
-                "start_at": {
-                    "type": "string",
-                    "description": (
-                        "ISO date-time for the first coverage boundary. If omitted, defaults to "
-                        "lookback_hours before creation. Naive values use the task timezone."
-                    ),
-                },
-                "schedule_kind": {"type": "string", "enum": ["daily", "weekly"], "default": "daily"},
-                "schedule_time": {"type": "string", "description": "HH:MM local time."},
-                "timezone": {"type": "string", "default": self.store.default_timezone},
-                "weekday": {"type": "integer", "minimum": 0, "maximum": 6},
-                "auto_ingest": {"type": "boolean", "default": False},
-                "enabled": {"type": "boolean", "default": True},
-            },
-            "required": ["title", "prompt"],
+        fields = {
+            "action": {"type": "string", "enum": ["create", "update", "delete"]},
+            "task_id": {"type": "string", "minLength": 1},
+            "title": {"type": "string", "minLength": 1},
         }
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            return _result(self.name, self.store.create_monitor_task(arguments))
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class WatcherMonitorUpdateTool(Tool):
-    def __init__(self, workspace: WatcherWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "watcher_monitor_update"
-
-    @property
-    def description(self) -> str:
-        return "Update, enable, or disable a Research Watcher monitor and its Cron binding."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string"},
-                "title": {"type": "string"},
+        required = ["title"]
+        if self.monitor:
+            required.append("prompt")
+            fields.update({
                 "target_urls": {"type": "array", "items": {"type": "string"}},
-                "prompt": {"type": "string"},
-                "lookback_hours": {"type": "integer"},
-                "start_at": {"type": "string", "description": "ISO date-time coverage boundary."},
+                "prompt": {"type": "string", "minLength": 1, "description": "Qualification criteria."},
+                "lookback_hours": {"type": "integer", "minimum": 1},
+                "start_at": {"type": "string", "description": "First coverage boundary, ISO date-time."},
                 "schedule_kind": {"type": "string", "enum": ["daily", "weekly"]},
-                "schedule_time": {"type": "string"},
+                "schedule_time": {"type": "string", "description": "HH:MM local time."},
                 "timezone": {"type": "string"},
-                "weekday": {"type": "integer"},
+                "weekday": {"type": "integer", "minimum": 0, "maximum": 6},
                 "auto_ingest": {"type": "boolean"},
                 "enabled": {"type": "boolean"},
-            },
-            "required": ["task_id"],
+            })
+        else:
+            fields.update({
+                "date": {"type": "string", "description": "YYYY-MM-DD, defaults to today on create."},
+                "notes": {"type": "string"},
+                "status": {"type": "string", "enum": ["pending", "completed"]},
+            })
+        return {
+            "type": "object", "properties": fields, "required": ["action"],
+            "additionalProperties": False,
+            "oneOf": [
+                {"properties": {"action": {"const": "create"}}, "required": required,
+                 "not": {"required": ["task_id"]}},
+                {"properties": {"action": {"const": "update"}}, "required": ["task_id"],
+                 "minProperties": 3},
+                {"properties": {"action": {"const": "delete"}}, "required": ["task_id"],
+                 "maxProperties": 2},
+            ],
         }
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        data = dict(arguments)
+        action = data.pop("action", None)
+        task_id = data.pop("task_id", None)
         try:
-            data = dict(arguments)
-            task_id = str(data.pop("task_id"))
-            return _result(self.name, self.store.update_monitor_task(task_id, data))
+            if action == "create" and task_id is None:
+                create = self.store.create_monitor_task if self.monitor else self.store.create_daily_task
+                return _result(self.name, create(data))
+            if action == "update" and task_id and data:
+                update = self.store.update_monitor_task if self.monitor else self.store.update_daily_task
+                return _result(self.name, update(task_id, data))
+            if action == "delete" and task_id and not data:
+                delete = self.store.delete_monitor_task if self.monitor else self.store.delete_daily_task
+                deleted = delete(task_id)
+                return _result(self.name, {"task_id": task_id, "deleted": deleted}, error=not deleted)
+            return _result(self.name, "Invalid action, task_id or fields for this operation.", error=True)
         except (TypeError, ValueError) as exc:
             return _result(self.name, str(exc), error=True)
 
 
-class WatcherMonitorListTool(Tool):
+class WatcherTaskListTool(Tool):
+    """One read-only listing for the two task types in the monitors group."""
+
+    name = "watcher_task_list"
+    read_only = True
+    description = "List scheduled monitors and latest run state, or a daily checklist (defaults to today)."
+    parameters = {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "scope": {"type": "string", "enum": ["monitors", "daily"]},
+            "date": {"type": "string", "description": "YYYY-MM-DD, for daily only."},
+        },
+        "required": ["scope"],
+        "if": {"required": ["date"]},
+        "then": {"properties": {"scope": {"const": "daily"}}},
+    }
+
     def __init__(self, workspace: WatcherWorkspace) -> None:
         self.store = workspace
 
-    @property
-    def name(self) -> str:
-        return "watcher_monitor_list"
-
-    @property
-    def description(self) -> str:
-        return "List configured monitor tasks and their latest run state."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {"type": "object", "properties": {}}
-
-    @property
-    def read_only(self) -> bool:
-        return True
-
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return _result(self.name, self.store.list_monitor_tasks())
+        if arguments == {"scope": "monitors"}:
+            return _result(self.name, self.store.list_monitor_tasks())
+        if arguments.get("scope") == "daily":
+            date = str(arguments.get("date", "")).strip() or self.store.today()
+            return _result(self.name, self.store.list_daily_tasks(date))
+        return _result(self.name, "Use scope=monitors without date or scope=daily.", error=True)
 
 
 class WatcherMonitorPrepareRunTool(Tool):
+    background_only = True
+
     def __init__(self, workspace: WatcherWorkspace) -> None:
         self.store = workspace
 
@@ -164,33 +165,9 @@ class WatcherMonitorPrepareRunTool(Tool):
         return _result(self.name, self.store.monitor_prompt(task))
 
 
-class WatcherMonitorDeleteTool(Tool):
-    def __init__(self, workspace: WatcherWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "watcher_monitor_delete"
-
-    @property
-    def description(self) -> str:
-        return "Delete a monitor task and remove its Cron job."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {"task_id": {"type": "string"}},
-            "required": ["task_id"],
-        }
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        task_id = str(arguments.get("task_id", ""))
-        deleted = self.store.delete_monitor_task(task_id)
-        return _result(self.name, {"task_id": task_id, "deleted": deleted}, error=not deleted)
-
-
 class WatcherMonitorRecordRunTool(Tool):
+    background_only = True
+
     def __init__(self, workspace: WatcherWorkspace) -> None:
         self.store = workspace
 
@@ -243,108 +220,6 @@ class WatcherMonitorRecordRunTool(Tool):
             return _result(self.name, str(exc), error=True)
 
 
-class WatcherDailyTaskTool(Tool):
-    def __init__(self, workspace: WatcherWorkspace, action: str) -> None:
-        self.store = workspace
-        self.action = action
-
-    @property
-    def name(self) -> str:
-        return f"watcher_daily_task_{self.action}"
-
-    @property
-    def description(self) -> str:
-        descriptions = {
-            "create": "Create a research checklist item for the current day.",
-            "update": "Edit a daily task or mark it pending/completed.",
-            "list": "List one day's research tasks and completion state; defaults to today.",
-            "delete": "Delete a daily research task.",
-        }
-        return descriptions[self.action]
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        props: dict[str, Any] = {
-            "task_id": {"type": "string"},
-            "title": {"type": "string"},
-            "date": {"type": "string", "description": "YYYY-MM-DD"},
-            "notes": {"type": "string"},
-            "status": {"type": "string", "enum": ["pending", "completed"]},
-        }
-        required = {
-            "create": ["title"],
-            "update": ["task_id"],
-            "list": [],
-            "delete": ["task_id"],
-        }[self.action]
-        return {"type": "object", "properties": props, "required": required}
-
-    @property
-    def read_only(self) -> bool:
-        return self.action == "list"
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            if self.action == "create":
-                value = self.store.create_daily_task(arguments)
-            elif self.action == "update":
-                data = dict(arguments)
-                value = self.store.update_daily_task(str(data.pop("task_id")), data)
-            elif self.action == "delete":
-                task_id = str(arguments["task_id"])
-                deleted = self.store.delete_daily_task(task_id)
-                return _result(self.name, {"task_id": task_id, "deleted": deleted}, error=not deleted)
-            else:
-                date = str(arguments.get("date", "")).strip() or self.store.today()
-                value = self.store.list_daily_tasks(date)
-            return _result(self.name, value)
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class WatcherReportContextTool(Tool):
-    def __init__(self, workspace: WatcherWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "watcher_report_context"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Collect grounded monitor runs, conversation summaries, and daily task outcomes "
-            "for a daily, weekly, or monthly research report."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "report_type": {"type": "string", "enum": ["daily", "weekly", "monthly"]},
-                "period_end": {"type": "string", "description": "Optional YYYY-MM-DD"},
-                "timezone": {"type": "string", "default": self.store.default_timezone},
-            },
-            "required": ["report_type"],
-        }
-
-    @property
-    def read_only(self) -> bool:
-        return True
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            value = self.store.report_context(
-                str(arguments["report_type"]),
-                str(arguments.get("period_end", "")) or None,
-                timezone=str(arguments.get("timezone", "")) or None,
-            )
-            return _result(self.name, value)
-        except ValueError as exc:
-            return _result(self.name, str(exc), error=True)
-
-
 class WatcherReportPrepareRunTool(Tool):
     def __init__(self, workspace: WatcherWorkspace) -> None:
         self.store = workspace
@@ -356,8 +231,8 @@ class WatcherReportPrepareRunTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Prepare the exact backend-owned date window and grounded context "
-            "for a scheduled or manual Watcher report."
+            "Get the date window, monitor runs, daily tasks and conversation summaries "
+            "for a manual or scheduled report. Use the returned dates and timezone when saving."
         )
 
     @property
@@ -435,80 +310,39 @@ class WatcherReportListTool(Tool):
 
 
 class WatcherReportSaveTool(Tool):
+    name = "watcher_report_save"
+    description = (
+        "Save one grounded report with the prepared window and timezone. Only a scheduled "
+        "job may omit content for an empty window. The server rechecks activity before saving."
+    )
+
     def __init__(self, workspace: WatcherWorkspace) -> None:
         self.store = workspace
 
     @property
-    def name(self) -> str:
-        return "watcher_report_save"
-
-    @property
-    def description(self) -> str:
-        return "Save a grounded daily, weekly, or monthly report for display in Watcher."
-
-    @property
     def parameters(self) -> dict[str, Any]:
+        return self.parameters_for(managed=False)
+
+    def parameters_for(self, *, managed: bool) -> dict[str, Any]:
+        required = ["report_type", "period_end"]
+        required.extend(["period_start", "timezone"] if managed else ["content"])
         return {
-            "type": "object",
+            "type": "object", "additionalProperties": False,
             "properties": {
                 "report_type": {"type": "string", "enum": ["daily", "weekly", "monthly"]},
-                "title": {"type": "string"},
-                "period_start": {"type": "string"},
-                "period_end": {"type": "string"},
-                "timezone": {"type": "string", "default": self.store.default_timezone},
-                "content": {"type": "string", "description": "Complete Markdown report."},
+                "period_start": {"type": "string", "minLength": 1},
+                "period_end": {"type": "string", "minLength": 1},
+                "timezone": {"type": "string", "minLength": 1, "default": self.store.default_timezone},
+                "content": {"type": "string", "minLength": 1, "description": "Complete Markdown report."},
             },
-            "required": ["report_type", "period_end", "content"],
+            "required": required,
         }
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
-            context = self.store.report_context(
-                str(arguments.get("report_type", "daily")),
-                str(arguments.get("period_end", "")) or None,
-                timezone=str(arguments.get("timezone", "")) or None,
-            )
-            if not any(
-                context[name]
-                for name in ("monitor_runs", "daily_tasks", "conversations")
-            ):
-                return _result(self.name, self.store.skip_report(arguments))
-            return _result(self.name, self.store.save_report(arguments))
-        except ValueError as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class WatcherReportSkipTool(Tool):
-    def __init__(self, workspace: WatcherWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "watcher_report_skip"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Record successful report completion without a visible report when the prepared "
-            "period has no monitor runs, daily tasks, or conversations."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "report_type": {"type": "string", "enum": ["daily", "weekly", "monthly"]},
-                "period_start": {"type": "string"},
-                "period_end": {"type": "string"},
-                "timezone": {"type": "string", "default": self.store.default_timezone},
-            },
-            "required": ["report_type", "period_start", "period_end", "timezone"],
-        }
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            return _result(self.name, self.store.skip_report(arguments))
+            if not ctx.managed_run and not str(arguments.get("content", "")).strip():
+                raise ValueError("Manual reports require content")
+            return _result(self.name, self.store.complete_report(arguments))
         except ValueError as exc:
             return _result(self.name, str(exc), error=True)
 
@@ -549,20 +383,13 @@ class WatcherReportScheduleTool(Tool):
 
 def create_management_tools(workspace: WatcherWorkspace) -> list[Tool]:
     return [
-        WatcherMonitorCreateTool(workspace),
-        WatcherMonitorUpdateTool(workspace),
-        WatcherMonitorListTool(workspace),
+        WatcherTaskManageTool(workspace, monitor=True),
+        WatcherTaskListTool(workspace),
         WatcherMonitorPrepareRunTool(workspace),
-        WatcherMonitorDeleteTool(workspace),
         WatcherMonitorRecordRunTool(workspace),
-        WatcherDailyTaskTool(workspace, "create"),
-        WatcherDailyTaskTool(workspace, "update"),
-        WatcherDailyTaskTool(workspace, "list"),
-        WatcherDailyTaskTool(workspace, "delete"),
+        WatcherTaskManageTool(workspace, monitor=False),
         WatcherReportPrepareRunTool(workspace),
-        WatcherReportContextTool(workspace),
         WatcherReportListTool(workspace),
         WatcherReportSaveTool(workspace),
-        WatcherReportSkipTool(workspace),
         WatcherReportScheduleTool(workspace),
     ]

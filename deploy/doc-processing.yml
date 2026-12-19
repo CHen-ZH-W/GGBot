@@ -1,0 +1,37 @@
+# Linux x86-64 worker for MinerU parsing and ColPali page indexing.
+# Install GGBot itself in the gateway environment.
+name: doc-processing
+channels:
+  - pytorch
+  - nvidia
+  - defaults
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pytorch=2.4.0
+  - torchvision=0.19.0
+  - pytorch-cuda=12.1
+  - mkl=2023.1
+  - numpy=1.26.4
+  - pillow=11.1.0
+  - pip:
+      # Preserve the CUDA and image packages supplied by Conda during pip resolution.
+      - torch==2.4.0
+      - torchvision==0.19.0
+      - numpy==1.26.4
+      - pillow==11.1.0
+      - mineru==4.2.3
+      - mineru-vl-utils==2.0.9
+      - docvortex==0.6.26
+      - mineru-llama-cpp==0.2.3
+      - onnxruntime==1.32.0
+      - onnxruntime-ep-webgpu==0.6.0
+      - pypdfium2==5.15.2
+      - pypdf==7.1.1
+      - markdown-it-py==4.3.0
+      - sentence-transformers[image]==6.0.0
+      - transformers==5.12.1
+      - huggingface-hub==1.21.0
+      - tokenizers==0.22.2
+      - sentencepiece==0.2.1

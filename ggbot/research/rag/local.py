@@ -14,63 +14,30 @@ import hashlib
 import json
 import math
 import re
-import threading
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
 from ggbot.research.pdf import extract_pdf
+from ggbot.research.rag.chunks import DocumentChunker, LocalChunk, LocalDocument
+from ggbot.research.storage import AtomicFileSet, StoreLock
+
+__all__ = [
+    "LocalChunk",
+    "LocalDocument",
+    "LocalRAGStore",
+    "LocalSearchHit",
+]
 
 
-@dataclass
-class LocalDocument:
-    doc_id: str
-    title: str
-    source_path: str = ""
-    collection: str = "default"
-    content_hash: str = ""
-    source_hash: str = ""
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "LocalDocument":
-        return cls(
-            doc_id=str(data.get("doc_id", "")),
-            title=str(data.get("title", "")),
-            source_path=str(data.get("source_path", "")),
-            collection=str(data.get("collection", "default")),
-            content_hash=str(data.get("content_hash", "")),
-            source_hash=str(data.get("source_hash", "")),
-            metadata=data.get("metadata", {}) or {},
-        )
-
-
-@dataclass
-class LocalChunk:
-    chunk_id: str
-    document_id: str
-    text: str
-    collection: str = "default"
-    metadata: dict[str, Any] = field(default_factory=dict)
-    embedding: list[float] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "LocalChunk":
-        return cls(
-            chunk_id=str(data.get("chunk_id", "")),
-            document_id=str(data.get("document_id", "")),
-            text=str(data.get("text", "")),
-            collection=str(data.get("collection", "default")),
-            metadata=data.get("metadata", {}) or {},
-            embedding=data.get("embedding", []) or [],
-        )
+def _synchronized(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapped
 
 
 @dataclass
@@ -85,18 +52,10 @@ class LocalSearchHit:
     rrf_score: float = 0.0
 
 
-@dataclass
-class _SectionFragment:
-    text: str
-    section: str = ""
-    section_path: list[str] = field(default_factory=list)
-
-
 class LocalRAGStore:
     """JSONL-backed local RAG store with hybrid retrieval."""
 
     _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
-    _MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
     _TEXT_EXTENSIONS = {
         ".txt",
         ".md",
@@ -144,9 +103,22 @@ class LocalRAGStore:
         self._chunks_path = self._dir / "chunks.jsonl"
         self._documents: dict[str, LocalDocument] = {}
         self._chunks: dict[str, LocalChunk] = {}
-        self._lock = threading.RLock()
+        self._files = AtomicFileSet(self._dir, ("documents.jsonl", "chunks.jsonl"))
+        self._signature = None
+        self._lock = StoreLock(self._dir / ".store.lock", self._refresh_locked)
+        with self._lock:
+            self._load()
+
+    def transaction(self) -> StoreLock:
+        """Serialize publication of a document and its derived indexes with store readers."""
+        return self._lock
+
+    @_synchronized
+    def reload(self) -> None:
+        self._files.recover()
         self._load()
 
+    @_synchronized
     def ingest_path(
         self,
         path: str | Path,
@@ -157,6 +129,17 @@ class LocalRAGStore:
         metadata: dict[str, Any] | None = None,
         appended_text: str = "",
     ) -> LocalDocument:
+        doc, chunks = self.prepare_path(
+            path, collection=collection, document_id=document_id, title=title,
+            metadata=metadata, appended_text=appended_text,
+        )
+        self.replace_document_chunks(doc, chunks)
+        return doc
+
+    def prepare_path(
+        self, path: str | Path, *, collection: str, document_id: str | None,
+        title: str | None, metadata: dict[str, Any] | None, appended_text: str = "",
+    ) -> tuple[LocalDocument, list[LocalChunk]]:
         source = Path(path).expanduser()
         if not source.is_absolute():
             source = (self.workspace / source).resolve()
@@ -176,16 +159,16 @@ class LocalRAGStore:
             "doc_type": source.suffix.lower().lstrip(".") or "text",
             **extracted_metadata,
         })
-        return self.ingest_text(
-            text,
+        doc = LocalDocument(
+            doc_id=doc_id,
             collection=collection,
-            document_id=doc_id,
             title=doc_title,
             source_path=str(source),
             content_hash=content_hash,
             source_hash=source_hash,
             metadata=doc_metadata,
         )
+        return doc, self._chunk_document(doc, text)
 
     def ingest_text(
         self,
@@ -200,31 +183,61 @@ class LocalRAGStore:
         metadata: dict[str, Any] | None = None,
     ) -> LocalDocument:
         with self._lock:
-            if not text.strip():
-                raise ValueError("Cannot ingest empty text into RAG")
-            actual_hash = content_hash or hashlib.sha256(text.encode("utf-8")).hexdigest()
-            doc_id = document_id or self._document_id(source_path or title or "document", actual_hash)
-            doc = LocalDocument(
-                doc_id=doc_id,
-                title=title or doc_id,
-                source_path=source_path,
-                collection=collection,
-                content_hash=actual_hash,
-                source_hash=source_hash or "",
-                metadata=dict(metadata or {}),
+            doc, chunks = self.prepare_text(
+                text, collection=collection, document_id=document_id, title=title,
+                source_path=source_path, content_hash=content_hash, source_hash=source_hash,
+                metadata=metadata,
             )
-            chunks = self._chunk_document(doc, text)
-            self._documents[doc.doc_id] = doc
-            self._chunks = {
-                chunk_id: chunk
-                for chunk_id, chunk in self._chunks.items()
-                if chunk.document_id != doc.doc_id
-            }
-            for chunk in chunks:
-                self._chunks[chunk.chunk_id] = chunk
-            self._save()
+            self.replace_document_chunks(doc, chunks)
             return doc
 
+    def prepare_text(
+        self, text: str, *, collection: str, document_id: str | None, title: str,
+        source_path: str, metadata: dict[str, Any] | None,
+        content_hash: str | None = None, source_hash: str | None = None,
+    ) -> tuple[LocalDocument, list[LocalChunk]]:
+        if not text.strip():
+            raise ValueError("Cannot ingest empty text into RAG")
+        actual_hash = content_hash or hashlib.sha256(text.encode("utf-8")).hexdigest()
+        doc_id = document_id or self._document_id(source_path or title or "document", actual_hash)
+        doc = LocalDocument(
+            doc_id=doc_id, title=title or doc_id, source_path=source_path, collection=collection,
+            content_hash=actual_hash, source_hash=source_hash or "", metadata=dict(metadata or {}),
+        )
+        return doc, self._chunk_document(doc, text)
+
+    @_synchronized
+    def validate_document_chunks(self, doc: LocalDocument, chunks: list[LocalChunk]) -> None:
+        ids = {c.chunk_id for c in chunks}
+        if (len(ids) != len(chunks)
+                or any(c.document_id != doc.doc_id or c.collection != doc.collection for c in chunks)
+                or any(k in self._chunks and self._chunks[k].document_id != doc.doc_id for k in ids)):
+            raise ValueError("Chunk IDs, document or collection do not match the document")
+
+    @staticmethod
+    def validate_snapshot(documents: list[LocalDocument], chunks: list[LocalChunk]) -> None:
+        owners = {doc.doc_id: doc.collection for doc in documents}
+        if (len(owners) != len(documents) or len({c.chunk_id for c in chunks}) != len(chunks)
+                or any(owners.get(c.document_id) != c.collection for c in chunks)):
+            raise ValueError("Duplicate or unowned records in index snapshot")
+
+    @_synchronized
+    def replace_snapshot(self, documents: list[LocalDocument], chunks: list[LocalChunk]) -> None:
+        """Commit recovered documents and refreshed embeddings in a single journal."""
+        self.validate_snapshot(documents, chunks)
+        self._documents = {doc.doc_id: doc for doc in documents}
+        self._chunks = {chunk.chunk_id: chunk for chunk in chunks}
+        self._save()
+
+    @_synchronized
+    def replace_document_chunks(self, doc: LocalDocument, chunks: list[LocalChunk]) -> None:
+        self.validate_document_chunks(doc, chunks)
+        self._documents[doc.doc_id] = doc
+        self._chunks = {k: c for k, c in self._chunks.items() if c.document_id != doc.doc_id}
+        self._chunks.update((c.chunk_id, c) for c in chunks)
+        self._save()
+
+    @_synchronized
     def search(
         self,
         query: str,
@@ -262,6 +275,7 @@ class LocalRAGStore:
             rrf_k=rrf_k,
         )
 
+    @_synchronized
     def bm25_search(
         self,
         query: str,
@@ -314,6 +328,7 @@ class LocalRAGStore:
             for chunk_id, score in ranked
         ]
 
+    @_synchronized
     def dense_search(
         self,
         query: str,
@@ -347,6 +362,7 @@ class LocalRAGStore:
             for chunk_id, score in ranked
         ]
 
+    @_synchronized
     def hybrid_search(
         self,
         query: str,
@@ -396,11 +412,14 @@ class LocalRAGStore:
 
     def update_chunk_embeddings(self, embeddings: dict[str, list[float]]) -> None:
         with self._lock:
-            for chunk_id, embedding in embeddings.items():
-                chunk = self._chunks.get(chunk_id)
-                if chunk is not None:
-                    chunk.embedding = embedding
-            self._save()
+            try:
+                for key, vector in embeddings.items():
+                    if key in self._chunks:
+                        self._chunks[key].embedding = vector
+                self._save()
+            except BaseException:
+                self.reload()
+                raise
 
     def update_chunks(
         self,
@@ -425,6 +444,7 @@ class LocalRAGStore:
                     chunk.metadata.update(metadata)
             self._save()
 
+    @_synchronized
     def list_collections(self, include_stats: bool = False) -> list[dict[str, Any]]:
         collections: dict[str, dict[str, Any]] = {}
         for doc in self._documents.values():
@@ -444,6 +464,7 @@ class LocalRAGStore:
             return values
         return [{"name": item["name"]} for item in values]
 
+    @_synchronized
     def list_documents(self, collection: str | None = None) -> list[LocalDocument]:
         """List indexed documents, optionally restricted to one collection."""
         docs = [
@@ -453,6 +474,7 @@ class LocalRAGStore:
         ]
         return sorted(docs, key=lambda item: (item.collection, item.title, item.doc_id))
 
+    @_synchronized
     def stats(self, collection: str | None = None) -> dict[str, Any]:
         """Return index health and coverage statistics."""
         docs = self.list_documents(collection=collection)
@@ -468,8 +490,12 @@ class LocalRAGStore:
                 missing_sources.append({"doc_id": doc.doc_id, "source_path": str(source)})
                 continue
             try:
-                current_text, current_metadata = self._extract_source(source)
-                current_hash = self._source_hash(current_text, current_metadata)
+                if doc.metadata.get("multimodal_artifact"):
+                    with source.open("rb") as stream:
+                        current_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+                else:
+                    current_text, current_metadata = self._extract_source(source)
+                    current_hash = self._source_hash(current_text, current_metadata)
             except Exception:
                 continue
             expected_hash = self._expected_source_hash(doc)
@@ -491,6 +517,7 @@ class LocalRAGStore:
             },
         }
 
+    @_synchronized
     def get_document_summary(
         self,
         doc_id: str,
@@ -504,6 +531,7 @@ class LocalRAGStore:
             return None
         return doc
 
+    @_synchronized
     def get_document_chunks(
         self,
         doc_id: str,
@@ -517,8 +545,13 @@ class LocalRAGStore:
         ]
         return sorted(chunks, key=lambda c: int(c.metadata.get("chunk_index", 0)))
 
+    @_synchronized
     def get_chunk(self, chunk_id: str) -> LocalChunk | None:
         return self._chunks.get(chunk_id)
+
+    @_synchronized
+    def get_chunks_by_id(self, chunk_ids: list[str]) -> dict[str, LocalChunk]:
+        return {key: self._chunks[key] for key in chunk_ids if key in self._chunks}
 
     def remove_document(self, doc_id: str, *, collection: str | None = None) -> bool:
         with self._lock:
@@ -532,7 +565,6 @@ class LocalRAGStore:
                 for chunk in self._chunks.values()
                 if chunk.document_id == doc_id and (collection is None or chunk.collection == collection)
             ]
-            self._delete_owned_image_files(doc, chunks)
             del self._documents[doc_id]
             self._chunks = {
                 chunk_id: chunk
@@ -540,6 +572,7 @@ class LocalRAGStore:
                 if not (chunk.document_id == doc_id and (collection is None or chunk.collection == collection))
             }
             self._save()
+            self._delete_owned_image_files(doc, chunks)
             return True
 
     def _delete_owned_image_files(self, doc: LocalDocument, chunks: list[LocalChunk]) -> None:
@@ -605,9 +638,11 @@ class LocalRAGStore:
             self._save()
             return True
 
+    @_synchronized
     def count_chunks(self, collection: str | None = None) -> int:
         return sum(1 for chunk in self._chunks.values() if collection is None or chunk.collection == collection)
 
+    @_synchronized
     def list_chunks(self, collection: str | None = None) -> list[LocalChunk]:
         """Return persisted chunks for health checks and derived-index rebuilds."""
         return sorted(
@@ -616,194 +651,11 @@ class LocalRAGStore:
         )
 
     def _chunk_document(self, document: LocalDocument, text: str) -> list[LocalChunk]:
-        fragments = self._split_text_with_sections(text)
-        chunks: list[LocalChunk] = []
-        cursor = 0
-        for index, fragment in enumerate(fragments):
-            start = text.find(fragment.text[:80], cursor)
-            if start < 0:
-                start = cursor
-            end = min(len(text), start + len(fragment.text))
-            cursor = max(end - self.chunk_overlap, end)
-            content_hash = hashlib.sha256(fragment.text.encode("utf-8")).hexdigest()[:8]
-            chunk_id = f"{document.doc_id}_{index:04d}_{content_hash}"
-            metadata = self._chunk_metadata(document, fragment, index, start, end)
-            chunks.append(
-                LocalChunk(
-                    chunk_id=chunk_id,
-                    document_id=document.doc_id,
-                    text=fragment.text,
-                    collection=document.collection,
-                    metadata=metadata,
-                    embedding=self.local_embedding(fragment.text, dimensions=self.embedding_dimensions),
-                )
-            )
-        return chunks
+        chunker = DocumentChunker(
+            self.chunk_size, self.chunk_overlap, self.embedding_dimensions, self.local_embedding,
+        )
+        return chunker.split(document, text)
 
-    def _chunk_metadata(
-        self,
-        document: LocalDocument,
-        fragment: _SectionFragment,
-        index: int,
-        start: int,
-        end: int,
-    ) -> dict[str, Any]:
-        metadata = dict(document.metadata)
-        doc_images = metadata.pop("images", []) or []
-        image_refs = self._image_refs(fragment.text)
-        chunk_images = []
-        if image_refs and isinstance(doc_images, list):
-            by_id = {
-                str(image.get("id")): image
-                for image in doc_images
-                if isinstance(image, dict) and image.get("id")
-            }
-            chunk_images = [by_id[image_id] for image_id in image_refs if image_id in by_id]
-        metadata.update({
-            "source_path": document.source_path,
-            "source_ref": document.doc_id,
-            "title": document.title,
-            "collection": document.collection,
-            "chunk_index": index,
-            "start_offset": start,
-            "end_offset": end,
-            "section": fragment.section,
-            "section_path": fragment.section_path,
-            "citation": self._format_chunk_citation(document, fragment, index),
-            "image_refs": image_refs,
-        })
-        if chunk_images:
-            metadata["images"] = chunk_images
-            metadata["page"] = chunk_images[0].get("page")
-        return metadata
-
-    def _split_text_with_sections(self, text: str) -> list[_SectionFragment]:
-        sections = self._split_sections(text)
-        if len(sections) == 1 and not sections[0].section:
-            return [_SectionFragment(text=fragment) for fragment in self._split_text(text)]
-
-        fragments: list[_SectionFragment] = []
-        for section in sections:
-            for fragment in self._split_text(section.text):
-                fragments.append(_SectionFragment(
-                    text=fragment,
-                    section=section.section,
-                    section_path=section.section_path,
-                ))
-        return fragments
-
-    def _split_sections(self, text: str) -> list[_SectionFragment]:
-        normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-        if not normalized:
-            return []
-        sections: list[_SectionFragment] = []
-        heading_stack: list[str] = []
-        current_lines: list[str] = []
-        current_path: list[str] = []
-
-        def flush() -> None:
-            body = "\n".join(current_lines).strip()
-            if not body:
-                return
-            sections.append(_SectionFragment(
-                text=body,
-                section=current_path[-1] if current_path else "",
-                section_path=list(current_path),
-            ))
-
-        for line in normalized.splitlines():
-            match = self._MARKDOWN_HEADING_RE.match(line.strip())
-            if match:
-                flush()
-                level = len(match.group(1))
-                title = self._clean_section_title(match.group(2))
-                heading_stack = heading_stack[:level - 1]
-                heading_stack.append(title)
-                current_path = list(heading_stack)
-                current_lines = [line]
-                continue
-            current_lines.append(line)
-        flush()
-        return sections or [_SectionFragment(text=normalized)]
-
-    def _format_chunk_citation(
-        self,
-        document: LocalDocument,
-        fragment: _SectionFragment,
-        index: int,
-    ) -> str:
-        citation = document.title or document.doc_id
-        if fragment.section_path:
-            section_path = list(fragment.section_path)
-            if section_path and section_path[0].casefold() == citation.casefold():
-                section_path = section_path[1:]
-            if section_path:
-                citation += " § " + " > ".join(section_path)
-        return f"{citation} [chunk {index + 1}]"
-
-    @staticmethod
-    def _clean_section_title(title: str) -> str:
-        return re.sub(r"\s+", " ", title.strip().strip("#")).strip()
-
-    def _split_text(self, text: str) -> list[str]:
-        text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-        if len(text) <= self.chunk_size:
-            return [text]
-
-        fragments: list[str] = []
-        current = ""
-        for part in self._split_by_separators(text, ["\n\n", "\n", ". ", " ", ""]):
-            if not part:
-                continue
-            candidate = part if not current else current + "\n" + part
-            if len(candidate) <= self.chunk_size:
-                current = candidate
-                continue
-            if current:
-                fragments.append(current.strip())
-            if len(part) <= self.chunk_size:
-                current = part
-            else:
-                fragments.extend(self._window_split(part))
-                current = ""
-        if current.strip():
-            fragments.append(current.strip())
-        return self._add_overlap(fragments)
-
-    def _split_by_separators(self, text: str, separators: list[str]) -> list[str]:
-        if len(text) <= self.chunk_size or not separators:
-            return [text]
-        sep = separators[0]
-        if sep == "":
-            return self._window_split(text)
-        parts = [part.strip() for part in text.split(sep) if part.strip()]
-        if len(parts) == 1:
-            return self._split_by_separators(text, separators[1:])
-        output: list[str] = []
-        for part in parts:
-            output.extend(self._split_by_separators(part, separators[1:]))
-        return output
-
-    def _window_split(self, text: str) -> list[str]:
-        chunks: list[str] = []
-        step = self.chunk_size - self.chunk_overlap
-        start = 0
-        while start < len(text):
-            chunk = text[start:start + self.chunk_size].strip()
-            if chunk:
-                chunks.append(chunk)
-            start += step
-        return chunks
-
-    def _add_overlap(self, chunks: list[str]) -> list[str]:
-        if self.chunk_overlap == 0 or len(chunks) < 2:
-            return chunks
-        overlapped = [chunks[0]]
-        for previous, current in zip(chunks, chunks[1:]):
-            prefix = previous[-self.chunk_overlap:].strip()
-            combined = (prefix + "\n" + current).strip() if prefix else current
-            overlapped.append(combined[-self.chunk_size:])
-        return overlapped
 
     def _extract_source(self, path: Path) -> tuple[str, dict[str, Any]]:
         suffix = path.suffix.lower()
@@ -848,9 +700,22 @@ class LocalRAGStore:
         # Legacy text records used the normalized indexed text as content_hash.
         return doc.content_hash
 
-    @staticmethod
-    def _image_refs(text: str) -> list[str]:
-        return [match.strip() for match in re.findall(r"\[IMAGE:\s*([^\]]+)\]", text)]
+
+    def snapshot_revision(self) -> tuple:
+        """Change token for rechecking a snapshot after an asynchronous computation."""
+        with self._lock:
+            return self._file_signature()
+
+    def _file_signature(self):
+        return tuple(
+            (path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
+            for path in (self._documents_path, self._chunks_path)
+        )
+
+    def _refresh_locked(self) -> None:
+        self._files.recover()
+        if self._signature != self._file_signature():
+            self._load()
 
     def _load(self) -> None:
         self._documents = {}
@@ -865,15 +730,27 @@ class LocalRAGStore:
                 chunk = LocalChunk.from_dict(data)
                 if chunk.chunk_id:
                     self._chunks[chunk.chunk_id] = chunk
+        self._signature = self._file_signature()
 
     def _save(self) -> None:
         with self._lock:
-            with open(self._documents_path, "w", encoding="utf-8") as f:
-                for doc in sorted(self._documents.values(), key=lambda item: item.doc_id):
-                    f.write(json.dumps(doc.to_dict(), ensure_ascii=False) + "\n")
-            with open(self._chunks_path, "w", encoding="utf-8") as f:
-                for chunk in sorted(self._chunks.values(), key=lambda item: item.chunk_id):
-                    f.write(json.dumps(chunk.to_dict(), ensure_ascii=False) + "\n")
+            try:
+                self._files.write({
+                    "documents.jsonl": "".join(
+                        json.dumps(doc.to_dict(), ensure_ascii=False) + "\n"
+                        for doc in sorted(self._documents.values(), key=lambda item: item.doc_id)
+                    ),
+                    "chunks.jsonl": "".join(
+                        json.dumps(chunk.to_dict(), ensure_ascii=False) + "\n"
+                        for chunk in sorted(self._chunks.values(), key=lambda item: item.chunk_id)
+                    ),
+                })
+                self._signature = self._file_signature()
+            except BaseException:
+                self._signature = None
+                self._documents = {}
+                self._chunks = {}
+                raise
 
     @staticmethod
     def _read_jsonl(path: Path) -> list[dict[str, Any]]:

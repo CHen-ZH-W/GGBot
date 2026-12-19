@@ -106,7 +106,7 @@ class ArxivSource(WatchSource):
                 resp.raise_for_status()
         except Exception:
             logger.exception("ArxivSource fetch failed for %s", self.name)
-            return []
+            raise
 
         return self._parse(resp.text)
 
@@ -117,9 +117,8 @@ class ArxivSource(WatchSource):
         }
         try:
             root = ET.fromstring(xml_text)
-        except ET.ParseError:
-            logger.warning("Failed to parse arXiv XML for %s", self.name)
-            return []
+        except ET.ParseError as exc:
+            raise ValueError(f"Invalid arXiv feed for {self.name}") from exc
 
         items: list[WatchItem] = []
         for entry in root.findall("atom:entry", ns):
@@ -138,7 +137,8 @@ class ArxivSource(WatchSource):
             published = published_el.text.strip() if published_el is not None and published_el.text else ""
 
             link_el = entry.find("atom:link[@title='pdf']", ns)
-            url = link_el.get("href", raw_id) if link_el is not None else raw_id
+            url = link_el.get("href") if link_el is not None else ""
+            url = url or raw_id.replace("/abs/", "/pdf/", 1)
 
             authors: list[str] = []
             for author_el in entry.findall("atom:author", ns):
@@ -188,9 +188,8 @@ class RSSSource(WatchSource):
     async def fetch(self) -> list[WatchItem]:
         try:
             import feedparser  # type: ignore[import-untyped]
-        except ImportError:
-            logger.warning("feedparser not installed; RSSSource %s disabled", self.name)
-            return []
+        except ImportError as exc:
+            raise RuntimeError("feedparser is required for RSS watcher sources") from exc
 
         import httpx
 
@@ -200,9 +199,11 @@ class RSSSource(WatchSource):
                 resp.raise_for_status()
         except Exception:
             logger.exception("RSSSource %s fetch failed", self.name)
-            return []
+            raise
 
         feed = feedparser.parse(resp.text)
+        if feed.get("bozo") and not feed.entries:
+            raise ValueError(f"Invalid RSS feed for {self.name}")
         items: list[WatchItem] = []
         for entry in feed.entries[: self.max_items]:
             item_id = entry.get("id", entry.get("link", ""))
@@ -254,7 +255,7 @@ class GitHubSource(WatchSource):
                 data = resp.json()
         except Exception:
             logger.exception("GitHubSource %s fetch failed", self.name)
-            return []
+            raise
 
         items: list[WatchItem] = []
         for release in data:

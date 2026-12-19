@@ -9,6 +9,7 @@ from typing import Any
 from ggbot.bus.events import InboundMessage
 from ggbot.research.memory import ResearchMemoryStore
 from ggbot.research.workflows import DeepResearchService, DeepResearchWorkspace
+from tests.research_helpers import seed_source
 
 
 def _populated_workspace(
@@ -16,6 +17,7 @@ def _populated_workspace(
 ) -> tuple[DeepResearchWorkspace, ResearchMemoryStore, str]:
     memory = ResearchMemoryStore(tmp_path)
     workspace = DeepResearchWorkspace(tmp_path, memory_store=memory)
+    seed_source(workspace, "paper-service", "A structured service can orchestrate verified claim writing.")
     run = workspace.create_run({"objective": "Verify a Deep Research service chain."})
     workspace.save_plan(run["run_id"], {
         "tasks": [{
@@ -107,3 +109,16 @@ def test_deepresearch_service_runs_deterministic_chain_and_memory_writeback(tmp_
         "unsupported service claim" not in item["content"].lower()
         for item in memories
     )
+
+
+def test_evidence_only_run_requests_synthesis_before_completion(tmp_path):
+    space = DeepResearchWorkspace(tmp_path, memory_store=ResearchMemoryStore(tmp_path))
+    seed_source(space, "one", "Observations from a lemon orchard.")
+    run_id = space.create_run({"objective": "Study the orchard."})["run_id"]
+    space.save_plan(run_id, {"tasks": [{"task_id": "T1", "question": "lemon orchard"}]})
+    result = asyncio.run(DeepResearchService(space).run_deterministic(run_id))
+    assert result["run"]["evidence"] and not result["run"]["claims"]
+    assert result["run"]["status"] == "needs_repair" and result["memory"] is None
+    assert result["run"]["unresolved_questions"]
+    assert not result["run"]["final_report"] and not result["run"]["completed_at"]
+    assert not any(a["kind"] == "report" for a in result["run"]["artifacts"])

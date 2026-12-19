@@ -113,11 +113,11 @@ def test_scheduler_run_ready_tool_uses_paper_rag_worker(tmp_path: Path):
     workspace, run_id = _planned_workspace(tmp_path, rag)
     tool = next(
         item for item in create_deepresearch_tools(workspace)
-        if item.name == "deepresearch_scheduler_run_ready"
+        if item.name == "deepresearch_run_ready"
     )
 
     result = asyncio.run(tool.execute(
-        {"run_id": run_id},
+        {"run_id": run_id, "mode": "local_rag"},
         ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test"),
     ))
     payload = json.loads(result.output)

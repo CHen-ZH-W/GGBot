@@ -180,6 +180,8 @@ async def _notify_paper_batch_completion(gateway: Any, job: dict[str, Any]) -> b
     from ggbot.research.papers.batch import format_batch_completion_message
 
     origin = job.get("origin", {})
+    if origin.get("notify_on_completion") is False:
+        return False
     session_key = str(origin.get("session_key", "") or "")
     notify_session = getattr(gateway, "notify_session", None)
     if not session_key or not callable(notify_session):
@@ -269,6 +271,10 @@ def _register_paper_tools(gateway: Any, workspace: Path, config: Any) -> None:
         # Create embedded local RAG client.
         rag_client = RAGClient(gateway)
         gateway._rag_client = rag_client  # type: ignore[attr-defined]
+        memory = getattr(gateway, "_research_memory_store", None)
+        if memory is not None:
+            memory.papers = paper_store
+            memory.rag_store = rag_client.store
 
         metadata_enricher = None
         research = getattr(config, "research", None)
@@ -330,7 +336,12 @@ def _register_watcher(gateway: Any, workspace: Path, profile: Any, config: Any) 
         dedup = WatcherDedup(workspace)
         scorer = RelevanceScorer(profile)
         digest_gen = DigestGenerator(workspace)
-        watcher_store = WatcherStore(workspace, paper_store=getattr(gateway, "_paper_store", None))
+        watcher_store = WatcherStore(
+            workspace, paper_store=getattr(gateway, "_paper_store", None),
+            rag_client=getattr(gateway, "_rag_client", None),
+            metadata_enricher=getattr(gateway, "_paper_metadata_enricher", None),
+            memory_store=getattr(gateway, "_research_memory_store", None),
+        )
         research = getattr(config, "research", None)
         watcher_workspace = WatcherWorkspace(
             workspace,
@@ -374,6 +385,7 @@ def _register_workflows(gateway: Any, workspace: Path) -> None:
             workspace,
             memory_store=getattr(gateway, "_research_memory_store", None),
             rag_client=getattr(gateway, "_rag_client", None),
+            verification_provider=getattr(getattr(gateway, "agent_loop", None), "provider", None),
         )
         agent_team = None
         agent_loop = getattr(gateway, "agent_loop", None)
@@ -395,7 +407,7 @@ def _register_workflows(gateway: Any, workspace: Path) -> None:
         gateway._workflow_workspace = workflow_workspace  # type: ignore[attr-defined]
         gateway._deepresearch_agent_team = agent_team  # type: ignore[attr-defined]
         gateway._deepresearch_service = workflow_service  # type: ignore[attr-defined]
-        tools = create_deepresearch_tools(workflow_workspace, agent_team=agent_team)
+        tools = create_deepresearch_tools(workflow_workspace, service=workflow_service)
         gateway.agent_loop.tool_registry.register_many(tools)
         logger.info("Registered %d workflow tool(s)", len(tools))
     except Exception:

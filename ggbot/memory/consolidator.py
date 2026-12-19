@@ -4,7 +4,7 @@ When a session exceeds the context budget (with buffer) the consolidator:
 
 1. Archives the current full history (raw).
 2. Uses an LLM to summarise the oldest messages.
-3. Replaces the summarised block with a single summary message.
+3. Stores a summary checkpoint for projection without rewriting the transcript.
 4. Keeps the most recent ~N tokens of messages intact for context continuity.
 
 Compression is triggered when estimated tokens exceed
@@ -23,9 +23,7 @@ import logging
 from ggbot.bus.events import AgentMessage, MessageRole
 from ggbot.memory.context_budget import (
     context_groups,
-    estimate_message_tokens,
     estimate_messages_tokens,
-    sanitize_tool_protocol,
 )
 from ggbot.providers.base import LLMProvider
 from ggbot.session.session import Session
@@ -78,7 +76,7 @@ class Consolidator:
         Returns ``True`` if consolidation happened.
         """
         estimated_tokens = self._estimate_tokens(
-            projected_messages if projected_messages is not None else session.messages
+            projected_messages if projected_messages is not None else session.context_messages()
         ) + max(0, projected_extra_tokens)
         threshold = int(self.context_budget * self.buffer_ratio)
         if not force and estimated_tokens <= threshold:
@@ -100,11 +98,10 @@ class Consolidator:
     # ------------------------------------------------------------------
 
     async def _consolidate(self, session: Session, *, force: bool = False) -> bool:
-        """Archive raw history, summarise old part, replace in session."""
-        # 1. Always archive the raw history first (data safety)
-        self.store.archive_raw(session, suffix="pre_consolidation")
-
-        messages = sanitize_tool_protocol(list(session.messages))
+        """Archive raw history, summarise the old part and store its coverage."""
+        messages = session.context_messages()
+        if not messages or (len(messages) == 1 and messages[0].metadata.get("history_checkpoint")):
+            return False
 
         # 2. Partition by token count: keep recent ~keep_recent_tokens tokens,
         #    summarise everything before that.
@@ -128,6 +125,15 @@ class Consolidator:
             )
             return False
 
+        # The boundary must point to a real message, never a synthesized result.
+        raw_positions = {id(message): i for i, message in enumerate(session.messages)}
+        covered = next((raw_positions[id(m)] for m in to_keep if id(m) in raw_positions),
+                       len(session.messages))
+        previous = session.metadata.get("history_checkpoint")
+        if (isinstance(previous, dict) and messages[0].metadata.get("history_checkpoint")
+                and covered <= previous["covered"]):
+            return False
+        self.store.archive_raw(session, suffix="pre_consolidation")
         # 3. Generate summary via LLM
         summary_text = await self._generate_summary(to_summarise, session.session_key)
 
@@ -140,13 +146,17 @@ class Consolidator:
             )
             return False
 
-        # 4. Build summary message and replace history
-        summary_msg = AgentMessage(
-            role=MessageRole.SYSTEM,
-            content=f"<conversation_summary>\n{summary_text}\n</conversation_summary>",
-        )
-        session.messages = [summary_msg] + to_keep
-        self.store.save(session)
+        # A checkpoint is only a model view. Keep raw messages available to
+        # history, citations, and future re-summarisation.
+        session.metadata["history_checkpoint"] = {"covered": covered, "summary": summary_text}
+        try:
+            self.store.save(session)
+        except Exception:
+            if previous is None:
+                session.metadata.pop("history_checkpoint", None)
+            else:
+                session.metadata["history_checkpoint"] = previous
+            raise
         logger.info(
             "Consolidated session %s: %d messages → summary + %d messages",
             session.session_key,
@@ -162,10 +172,6 @@ class Consolidator:
     def _estimate_tokens(self, messages: list[AgentMessage]) -> int:
         """Estimate serialized tokens using the shared request estimator."""
         return estimate_messages_tokens(messages)
-
-    def _estimate_msg_tokens(self, msg: AgentMessage) -> int:
-        """Estimate serialized tokens for a single message."""
-        return estimate_message_tokens(msg)
 
     def _find_keep_index(self, messages: list[AgentMessage]) -> int:
         """Return the index where we start keeping messages intact.
@@ -199,8 +205,6 @@ class Consolidator:
         )
         for m in messages:
             payload_parts = [m.content or ""]
-            if m.reasoning:
-                payload_parts.append(f"[reasoning] {m.reasoning}")
             if m.tool_calls:
                 calls = [
                     {

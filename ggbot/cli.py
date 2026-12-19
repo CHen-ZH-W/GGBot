@@ -11,12 +11,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import logging
 import signal
 import sys
 from pathlib import Path
 from typing import Any
 
+from ggbot import deepseek
 from ggbot.agent.context import ContextBuilder
 from ggbot.agent.loop import AgentLoop
 from ggbot.bus.queue import MessageBus
@@ -27,26 +27,21 @@ from ggbot.config import (
 )
 from ggbot.gateway import Gateway
 from ggbot.memory.consolidator import Consolidator
-from ggbot.research import register_research_runtime
 from ggbot.providers.factory import create_providers_from_configs
+from ggbot.research import register_research_runtime
 from ggbot.session.manager import SessionManager
 from ggbot.session.store import MemoryStore
-from ggbot.skills.loader import SkillLoader
-from ggbot.skills.create_tool import SkillCreateTool
-from ggbot.skills.tool import SkillLoadTool
 from ggbot.tools.loader import build_mcp_client, load_builtin_tools
 from ggbot.tools.registry import ToolRegistry
 
-logger = logging.getLogger(__name__)
-
 
 def _resolve_title_model(config: Any) -> str | None:
+    provider = config.default_provider
     explicit = getattr(config.agents, "title_model", None)
     if explicit:
-        return str(explicit)
-    default_model = str(getattr(config.default_provider, "model", "") or "")
-    if default_model.casefold() == "deepseek-reasoner":
-        return "deepseek-chat"
+        return provider.model_id(str(explicit))
+    if deepseek.official(provider.base_url):
+        return deepseek.FLASH
     return None
 
 
@@ -64,9 +59,9 @@ def _build_gateway(config_path: str | None = None):
     # Provider
     try:
         provider = create_providers_from_configs(config.providers)
-    except ValueError:
+    except ValueError as exc:
         print(
-            "ERROR: No LLM provider configured. Add a provider in ~/.ggbot/config.json.",
+            f"ERROR: Invalid LLM provider configuration: {exc}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -74,24 +69,11 @@ def _build_gateway(config_path: str | None = None):
     # Storage
     store = MemoryStore(config.workspace_path)
 
-    # Skills (loaded before SessionManager so default metadata can be set)
-    skills_dir = config.workspace_path.parent / "skills"
-    skill_loader = SkillLoader(skills_dir)
-    skill_loader.scan()
-    skills_summary = skill_loader.summary
-    if skills_summary:
-        logger.info("Loaded %d skill(s)", len(skill_loader.list_skills()))
-    else:
-        skills_summary = ""
-
-    session_manager = SessionManager(store, default_metadata={"skills_summary": skills_summary})
+    session_manager = SessionManager(store)
 
     # Tools
     tool_registry = ToolRegistry(config.tools)
-    tool_registry.register_many(load_builtin_tools())
-    # Always register skill tools so agents can create/load skills
-    tool_registry.register(SkillCreateTool(skill_loader, skills_dir))
-    tool_registry.register(SkillLoadTool(skill_loader, read_only=True))
+    tool_registry.register_many(load_builtin_tools(config.tools, research=config.research))
 
     # Context + consolidator
     context_builder = ContextBuilder(config)
@@ -145,6 +127,8 @@ def cmd_webui(args: argparse.Namespace) -> int:
     from ggbot.channels.http_channel import HTTPChannel
 
     http_config = {
+        "workspace": str(config.workspace_path),
+        "allowed_hosts": getattr(config.api, "allowed_hosts", []),
         "host": args.host or getattr(config.api, "host", "127.0.0.1"),
         "port": int(args.port or getattr(config.api, "port", 8080)),
         "websocket_send_timeout_seconds": getattr(
@@ -187,63 +171,44 @@ def cmd_webui(args: argparse.Namespace) -> int:
 
     gateway.agent_loop.register_callbacks(on_progress=_on_progress)
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    async def _signal_handler() -> None:
-        # Wait for a signal, then trigger shutdown
-        try:
-            while True:
-                await asyncio.sleep(1)
-        except asyncio.CancelledError:
-            pass
-
-    def _on_signal(signum: int, frame: object) -> None:
-        logger.info("Received signal %d, shutting down...", signum)
-        # Cancel the waiter so _run can proceed to stop
-        for task in asyncio.all_tasks(loop):
-            if task is not main_task:
-                task.cancel()
-
-    # Register signal handlers on the running loop
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _on_signal, sig, None)
-        except NotImplementedError:
-            # Windows doesn't support add_signal_handler
-            pass
-
     async def _run() -> None:
-        await gateway.start()
-        bind = http_config.get("host", "127.0.0.1")
-        port = http_config.get("port", 8080)
-        print(f"ggbot WebUI started: http://{bind}:{port}")
-        print("Press Ctrl+C to stop.")
+        loop = asyncio.get_running_loop()
+        owner = asyncio.current_task()
+        assert owner is not None
+        stopping = False
 
-        # Block until cancelled by signal
+        def _on_signal() -> None:
+            # Wake the gateway owner, even during startup. Repeated signals
+            # must not cancel checkpointing or the server's shutdown handshake.
+            if not stopping and not owner.cancelling():
+                owner.cancel()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, _on_signal)
+            except NotImplementedError:
+                # asyncio.run handles Ctrl+C on loops without POSIX signal support.
+                pass
+
         try:
-            while True:
-                await asyncio.sleep(1)
+            await gateway.start()
+            bind = http_config.get("host", "127.0.0.1")
+            port = http_config.get("port", 8080)
+            print(f"ggbot WebUI started: http://{bind}:{port}")
+            print("Press Ctrl+C to stop.")
+
+            await http_channel.wait_closed()
         except asyncio.CancelledError:
-            pass
+            if not owner.cancelling():
+                raise
         finally:
+            stopping = True
             print("\nShutting down...")
+            http_channel.request_shutdown()
             await gateway.stop()
 
-    try:
-        main_task = loop.create_task(_run())
-        loop.run_until_complete(main_task)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        # Cancel remaining tasks
-        pending = asyncio.all_tasks(loop)
-        for task in pending:
-            task.cancel()
-        if pending:
-            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        loop.close()
-
+    asyncio.run(_run())
+    print("GGBot stopped.")
     return 0
 
 
@@ -253,17 +218,23 @@ def cmd_version(_args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_init_config(args: argparse.Namespace) -> int:
-    """Create a starter config file."""
+def cmd_init_config(args: argparse.Namespace, *, first_launch: bool = False) -> int:
+    """Initialize once. An explicit reset requires --init-config --force."""
     target = Path(args.config).expanduser()
-    if target.exists() and not args.force:
+    try:
+        written = write_default_config(target, overwrite=args.force)
+    except FileExistsError:
+        if first_launch and target.is_file():
+            return 0
         print(
             f"Config already exists: {target}\n"
             "Use --force to overwrite it.",
             file=sys.stderr,
         )
         return 1
-    written = write_default_config(target)
+    except OSError as exc:
+        print(f"Cannot create config at {target}: {exc}", file=sys.stderr)
+        return 1
     print(f"Wrote config: {written}")
     return 0
 
@@ -273,6 +244,15 @@ def cmd_print_config(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     data = config.model_dump(by_alias=True, exclude_none=False)
     print(json.dumps(_redact_config(data), indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_list_models(args: argparse.Namespace) -> int:
+    """Show the same local catalog as the WebUI without starting the gateway."""
+    provider = load_config(args.config).default_provider
+    for i, entry in enumerate(provider.model_catalog()):
+        details = " / ".join(entry.get("input_modalities", []))
+        print(f"{entry['id']}{' (default)' if i == 0 else ''}  {details}".rstrip())
     return 0
 
 
@@ -298,7 +278,7 @@ def _redact_config(value):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ggbot",
-        description="ggbot: local WebUI for research-oriented personal AI workflows",
+        description="GGBot: create the default research config on first launch and start the WebUI.",
     )
     parser.add_argument(
         "--config",
@@ -333,7 +313,12 @@ def build_parser() -> argparse.ArgumentParser:
     action_group.add_argument(
         "--init-config",
         action="store_true",
-        help="Write a starter config file to --config path and exit",
+        help="Create the DeepSeek and scientific retrieval config, then exit",
+    )
+    action_group.add_argument(
+        "--list-models",
+        action="store_true",
+        help="List chat models for the configured provider and exit",
     )
     action_group.add_argument(
         "--print-config",
@@ -366,7 +351,13 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_init_config(args)
     if args.print_config:
         return cmd_print_config(args)
+    if args.list_models:
+        return cmd_list_models(args)
 
+    target = Path(args.config).expanduser()
+    if target == DEFAULT_CONFIG_PATH and not target.exists():
+        if cmd_init_config(args, first_launch=True):
+            return 1
     return cmd_webui(args)
 
 

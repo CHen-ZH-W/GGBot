@@ -1,0 +1,27 @@
+/* ---- Placeholder ---- */
+.placeholder-card {
+  max-width: 500px; margin: 40px auto; padding: 32px;
+  background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 12px;
+  text-align: center; color: #6b7280; font-size: 15px;
+}
+.placeholder-card h2 { margin-bottom: 8px; color: #374151; }
+.placeholder-card p { margin-bottom: 4px; font-size: 13px; }
+
+/* ---- Responsive ---- */
+.mobile-menu { display: none; border: 0; background: transparent; color: #374151; padding: 8px; font-size: 22px; cursor: pointer; }
+.sidebar-close { align-self: flex-end; }
+.pending-attachments { display: flex; flex-wrap: wrap; gap: 6px; max-width: 960px; margin: 0 auto 6px; }
+.pending-attachments button { border: 1px solid #d1d5db; background: #f9fafb; border-radius: 6px; padding: 4px 8px; cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
+.auth-gate { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 20px; background: #f7f7f8; }
+.auth-gate.hidden { display: none; }
+.auth-form { width: min(100%, 360px); display: grid; gap: 14px; padding: 28px; border: 1px solid #e5e7eb; border-radius: 12px; background: white; }
+.auth-form h1 { font-size: 21px; }
+.auth-form input { width: 100%; padding: 10px; border: 1px solid #d1d5db; border-radius: 6px; }
+.auth-form button { padding: 10px; border: 0; border-radius: 6px; color: white; background: #2563eb; cursor: pointer; }
+#authError { color: #b91c1c; font-size: 13px; }
+@media (max-width: 768px) {
+  .mobile-menu { display: block; }
+  .sidebar { width: 100%; min-width: 0; position: fixed; inset: 0; z-index: 200; display: none; }
+  .sidebar.mobile-open { display: flex; }
+  .drawer { width: 100%; }
+}

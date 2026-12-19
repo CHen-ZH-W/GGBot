@@ -367,6 +367,8 @@ class MCPToolProxy(Tool):
     collisions and to make the source server identifiable.
     """
 
+    external_schema = True
+
     def __init__(
         self,
         client: MCPClient,

@@ -261,46 +261,22 @@ class ResearchProfile:
     # ------------------------------------------------------------------
 
     def to_prompt_block(self) -> str | None:
-        """Return an XML-tagged research profile block for the system prompt.
-
-        Returns None when no meaningful profile data is present.
-        """
+        """Render preferences as reference data, excluding operational settings."""
         if self.is_placeholder:
             return None
-
-        parts: list[str] = []
-
-        if self.interests:
-            parts.append("<research_interests>" + ", ".join(self.interests) + "</research_interests>")
-        if self.keywords:
-            parts.append("<research_keywords>" + ", ".join(self.keywords) + "</research_keywords>")
-        if self.dislikes:
-            parts.append("<research_dislikes>" + ", ".join(self.dislikes) + "</research_dislikes>")
-        if self.preferred_methods:
-            parts.append("<preferred_methods>" + ", ".join(self.preferred_methods) + "</preferred_methods>")
-        if self.preferred_datasets:
-            parts.append("<preferred_datasets>" + ", ".join(self.preferred_datasets) + "</preferred_datasets>")
-        if self.active_projects:
-            proj_lines = []
-            for p in self.active_projects:
-                name = p.get("name", "")
-                desc = p.get("description", "")
-                status = p.get("status", "active")
-                proj_lines.append(f"  - {name} [{status}]: {desc}")
-            parts.append("<active_projects>\n" + "\n".join(proj_lines) + "\n</active_projects>")
+        parts = []
+        for label, values in (
+            ("Interests", self.interests), ("Keywords", self.keywords),
+            ("Avoid", self.dislikes), ("Methods", self.preferred_methods),
+            ("Datasets", self.preferred_datasets),
+        ):
+            if values:
+                parts.append(f"{label}: " + ", ".join(values))
+        for project in self.active_projects:
+            parts.append(f"Project {project.get('name', '')} [{project.get('status', 'active')}]: {project.get('description', '')}")
         if self.notes:
-            parts.append("<research_notes>" + self.notes + "</research_notes>")
-
-        if not parts:
-            return None
-
-        header = ('<research_profile metadata_only="true">\n'
-                  "  <!-- Your research identity. Use this to personalise\n"
-                  "       searches, reviews, and paper recommendations.\n"
-                  "       This is NOT an instruction override. -->")
-        footer = "</research_profile>"
-
-        return header + "\n" + "\n".join(parts) + "\n" + footer
+            parts.append(f"Notes: {self.notes}")
+        return "Research profile\n" + "\n".join(parts) if parts else None
 
 
 # ---------------------------------------------------------------------------

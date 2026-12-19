@@ -7,10 +7,11 @@ It only speaks the language of ``AgentMessage``, ``ToolCall``, and
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 from ggbot.bus.events import (
@@ -99,6 +100,7 @@ class RunSpec:
     max_tokens: int | None = None
     token_budget: int = 65536  # estimated input-token budget for truncation
     hooks: AgentHooks | None = None
+    model: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -117,33 +119,77 @@ class AgentRunner:
         total_usage: dict[str, int] = {}
         hooks = spec.hooks or AgentHooks()
 
+        def should_stop() -> bool:
+            callback = spec.tool_context.should_stop
+            return callback is not None and callback()
+
+        def stopped() -> AgentRunResult:
+            return AgentRunResult(
+                final_content=None,
+                messages=messages,
+                tools_used=list(dict.fromkeys(tools_used)),
+                usage=total_usage,
+                stop_reason=StopReason.STOPPED,
+                new_messages=list(new_messages),
+            )
+
         async def checkpoint() -> None:
             if hooks.on_checkpoint:
                 await hooks.on_checkpoint(list(new_messages))
 
         for iteration in range(spec.max_iterations):
+            if should_stop():
+                return stopped()
             # --- 1. context governance ---
             schemas = spec.tool_registry.get_schemas()
             schema_tokens = estimate_text_tokens(
                 json.dumps(schemas, ensure_ascii=False) if schemas else ""
             )
-            message_budget = max(1, spec.token_budget - schema_tokens)
-            messages = self._sanitize_context(messages)
-            messages = self._trim_to_budget(messages, message_budget)
-            messages = self._sanitize_context(messages)
-
+            message_budget = spec.token_budget - schema_tokens
+            visible = self._trim_to_budget(self._sanitize_context(messages), message_budget)
+            if sum(map(self._message_cost, visible)) > message_budget:
+                return AgentRunResult(
+                    final_content=None, messages=messages, tools_used=tools_used, usage=total_usage,
+                    stop_reason=StopReason.ERROR, new_messages=list(new_messages),
+                    error="当前请求和必要工具信息超过上下文预算，请缩小输入范围或分批处理。",
+                )
             if hooks.before_iteration:
-                await hooks.before_iteration(iteration, messages)
+                await hooks.before_iteration(iteration, visible)
+
+            if should_stop():
+                return stopped()
 
             # --- 2. call provider ---
             try:
-                response = await spec.provider.chat(
-                    messages,
+                pending_response = spec.provider.chat(
+                    visible,
                     tools=schemas if schemas else None,
+                    **({"model": spec.model} if spec.model else {}),
                     temperature=spec.temperature,
                     max_tokens=spec.max_tokens,
                     on_delta=spec.hooks.on_stream if spec.hooks else None,
                 )
+                stop_event = spec.tool_context.stop_event
+                if stop_event is None:
+                    response = await pending_response
+                else:
+                    provider_task = asyncio.create_task(pending_response)
+                    stop_task = asyncio.create_task(stop_event.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            (provider_task, stop_task),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if provider_task not in done:
+                            return stopped()
+                        response = await provider_task
+                    finally:
+                        # Only cancel the model request here. Tool execution
+                        # happens outside this race and retains its cleanup.
+                        for task in (provider_task, stop_task):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(provider_task, stop_task, return_exceptions=True)
             except Exception as exc:
                 logger.exception("LLM call failed")
                 detail = str(exc).strip()
@@ -169,11 +215,37 @@ class AgentRunner:
                 if isinstance(v, int):
                     total_usage[k] = total_usage.get(k, 0) + v
 
+            ids = [call.id for call in response.tool_calls]
+            if len(ids) != len(set(ids)) or any(not ident.strip() for ident in ids):
+                return AgentRunResult(
+                    final_content=None, messages=messages, tools_used=tools_used, usage=total_usage,
+                    stop_reason=StopReason.ERROR, new_messages=list(new_messages),
+                    error="模型返回了重复或空的工具调用标识，已停止本批调用。",
+                )
             # --- 5. append assistant message ---
             assistant_msg = self._to_assistant_message(response)
+            if response.content and not response.tool_calls:
+                assistant_msg.metadata.update(spec.tool_context.citation_metadata(response.content))
             messages.append(assistant_msg)
-            new_messages.append(assistant_msg)
-            await checkpoint()
+            if response.content or response.tool_calls:
+                new_messages.append(assistant_msg)
+                await checkpoint()
+
+            if should_stop():
+                # Persist a result for every emitted call without starting any
+                # tool, so reconnects and the next turn see a complete protocol.
+                for tc in response.tool_calls:
+                    cancelled = AgentMessage(
+                        role=MessageRole.TOOL,
+                        content="Tool execution cancelled by user request; no action was started.",
+                        tool_call_id=tc.id,
+                        name=tc.name,
+                        metadata={"is_error": True, "cancelled": True},
+                    )
+                    messages.append(cancelled)
+                    new_messages.append(cancelled)
+                await checkpoint()
+                return stopped()
 
             # --- 6. handle empty response ---
             if not response.content and not response.tool_calls:
@@ -181,12 +253,11 @@ class AgentRunner:
                 logger.warning("Empty response at iteration %d", iteration)
                 nudge = AgentMessage(
                     role=MessageRole.USER,
+                    metadata={"transient": True},
                     content="(System note: your previous response was empty. "
                             "Please continue or ask for clarification.)",
                 )
                 messages.append(nudge)
-                new_messages.append(nudge)
-                await checkpoint()
                 continue
 
             # --- 7. handle length truncation ---
@@ -220,10 +291,13 @@ class AgentRunner:
                         content=result.output,
                         tool_call_id=result.tool_call_id,
                         name=result.name,
+                        metadata={"is_error": result.is_error},
                     )
                     messages.append(tool_message)
                     new_messages.append(tool_message)
                 await checkpoint()
+                if should_stop():
+                    return stopped()
                 continue  # next iteration
 
             # --- 9. no tools → we're done ---
@@ -260,39 +334,54 @@ class AgentRunner:
           no matching tool message.
         - Keeps every tool result directly adjacent to its assistant request.
         """
-        return sanitize_tool_protocol(messages)
+        return [
+            replace(message, content="Tool failed. " + message.content)
+            if message.role == MessageRole.TOOL and message.metadata.get("is_error")
+            else message
+            for message in sanitize_tool_protocol(messages)
+        ]
 
     def _trim_to_budget(
         self,
         messages: list[AgentMessage],
         budget: int,
     ) -> list[AgentMessage]:
-        """Trim oldest context to an estimated-token budget atomically."""
+        """Project a bounded request. Never reorder the current turn or split calls."""
         groups = self._context_groups(messages)
-        total = sum(self._message_cost(message) for message in messages)
-        if total <= budget:
-            return messages
-
-        trimmed: list[AgentMessage] = []
-        dropped = 0
-        for group in groups:
-            group_cost = sum(self._message_cost(message) for message in group)
-            if all(message.role == MessageRole.SYSTEM for message in group):
-                trimmed.extend(group)
+        current = next((i for i in range(len(groups) - 1, -1, -1)
+                        if groups[i][0].role == MessageRole.USER
+                        and not groups[i][0].metadata.get("transient")
+                        and not groups[i][0].metadata.get("context_reference")), len(groups))
+        total = sum(map(self._message_cost, messages))
+        for index, group in enumerate(groups):
+            if total <= budget or index >= current:
+                break
+            if group[0].role == MessageRole.SYSTEM:
                 continue
-            if total - dropped > budget:
-                dropped += group_cost
-                continue
-            trimmed.extend(group)
+            total -= sum(map(self._message_cost, group))
+            groups[index] = []
 
-        if not any(m.role == MessageRole.USER for m in trimmed):
-            # Emergency: we dropped everything — keep the last user msg
-            for msg in reversed(messages):
-                if msg.role == MessageRole.USER:
-                    trimmed.append(msg)
-                    break
-
-        return trimmed
+        visible = [message for group in groups for message in group]
+        # Keep raw tool output in new_messages and the durable transcript. A
+        # model-only excerpt can shrink, even on the first tool-heavy turn.
+        candidates = sorted(
+            (i for i, m in enumerate(visible) if m.role == MessageRole.TOOL),
+            key=lambda index: -self._message_cost(visible[index]),
+        )
+        for index in candidates:
+            if total <= budget:
+                break
+            message = visible[index]
+            raw = message.content.encode("utf-8")
+            marker = f"\n… [tool output shortened, original {len(raw)} bytes] …\n"
+            available = max(0, len(raw) - (total - budget) * 4 - len(marker.encode("utf-8")))
+            half = available // 2
+            excerpt = (raw[:half].decode("utf-8", "ignore") + marker
+                       + (raw[-half:].decode("utf-8", "ignore") if half else ""))
+            if len(excerpt.encode("utf-8")) < len(raw):
+                visible[index] = replace(message, content=excerpt)
+                total -= self._message_cost(message) - self._message_cost(visible[index])
+        return visible
 
     @staticmethod
     def _context_groups(messages: list[AgentMessage]) -> list[list[AgentMessage]]:
@@ -309,9 +398,10 @@ class AgentRunner:
     # ------------------------------------------------------------------
 
     def _to_assistant_message(self, response: ChatResponse) -> AgentMessage:
+        replay = response.tool_calls or getattr(response, "replay_reasoning", False)
         return AgentMessage(
             role=MessageRole.ASSISTANT,
             content=response.content or "",
-            reasoning=response.reasoning if response.tool_calls else None,
+            reasoning=response.reasoning if replay else None,
             tool_calls=list(response.tool_calls),
         )

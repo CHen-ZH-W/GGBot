@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 
 import pytest
 
 from ggbot.agent.context import ContextBuilder
 from ggbot.bus.events import AgentMessage, InboundMessage, MessageRole
-from ggbot.config import GGBotConfig
+from ggbot.config import GGBotConfig, load_config
 from ggbot.research.memory import ResearchMemoryStore
 
 
@@ -26,14 +27,46 @@ def builder(config: GGBotConfig) -> ContextBuilder:
     return ContextBuilder(config)
 
 
+def test_attachment_contract_supports_upload_dicts_and_legacy_paths(builder):
+    workspace = builder.config.workspace_path
+    image_path = workspace / "image.png"
+    document = workspace / "notes.txt"
+    image_path.write_bytes(b"image-bytes")
+    document.write_text("document")
+    inline = "data:image/png;base64,aW1hZ2U="
+    inbound = InboundMessage(text="inspect", channel="webui", chat_id="files", metadata={
+        "attachments": [
+            {"type": "file", "url": str(document), "filename": "notes.txt"},
+            {"type": "file", "url": str(image_path)},
+            {"type": "image_url", "url": inline},
+            str(image_path),
+            {"unexpected": True},
+        ]
+    })
+    message = builder.user_message(inbound)
+    assert "notes.txt" in message.content
+    assert len(message.attachments) == 3
+    assert message.attachments[1].url == inline
+    assert message.attachments[0].url.startswith("data:image/png;base64,")
+
+
 class TestSystemPrompt:
-    def test_includes_identity(self, builder: ContextBuilder, tmp_path: Path):
+    @pytest.mark.parametrize("legacy_key", ["system_prompt", "systemPrompt"])
+    def test_legacy_config_uses_builtin_identity(self, tmp_path: Path, legacy_key: str):
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps({
+            "agents": {legacy_key: "Legacy custom identity", "maxIterations": 3},
+            "tools": {"workspace": str(tmp_path / "workspace")},
+        }), encoding="utf-8")
+        config = load_config(config_path)
         inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")
-        messages = builder.build(inbound, [])
-        system = messages[0]
+        system = ContextBuilder(config).build(inbound, [])[0]
+        assert config.agents.max_iterations == 3
         assert system.role == MessageRole.SYSTEM
-        assert "research-oriented personal AI assistant" in system.content
+        assert system.content.startswith("You are ggbot, a local research-oriented personal AI assistant.")
         assert "不要展示内部思考过程" in system.content
+        assert "## Working rules" in system.content
+        assert "Legacy custom identity" not in system.content
 
     def test_includes_long_term_memory(self, builder: ContextBuilder):
         inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")
@@ -42,18 +75,9 @@ class TestSystemPrompt:
             [],
             long_term_memory="User likes Python.",
         )
-        assert "<long_term_memory>" in messages[0].content
-        assert "User likes Python." in messages[0].content
-
-    def test_includes_skills_summary(self, builder: ContextBuilder):
-        inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")
-        messages = builder.build(
-            inbound,
-            [],
-            skills_summary="- web_search\n- file_read",
-        )
-        assert "<skills_summary>" in messages[0].content
-        assert "web_search" in messages[0].content
+        assert messages[-2].metadata["context_reference"]
+        assert "User likes Python." in messages[-2].content
+        assert "User likes Python." not in messages[0].content
 
     def test_includes_session_summary(self, builder: ContextBuilder):
         inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")
@@ -62,36 +86,20 @@ class TestSystemPrompt:
             [],
             session_summary="Previously discussed project setup.",
         )
-        assert "<session_summary>" in messages[0].content
-        assert "Previously discussed project setup." in messages[0].content
+        assert messages[-2].metadata["context_reference"]
+        assert "Previously discussed project setup." in messages[-2].content
+        assert messages[-1].content == "hi"
 
-    def test_workspace_bootstrap(self, builder: ContextBuilder, config: GGBotConfig):
-        # Create a file in workspace
-        ws = config.workspace_path
-        (ws / "notes.txt").write_text("hello")
-        inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")
-        messages = builder.build(inbound, [])
-        assert "<workspace_bootstrap>" in messages[0].content
-        assert "notes.txt" in messages[0].content
+    def test_workspace_is_not_enumerated_into_the_prompt(self, builder, config):
+        (config.workspace_path / "private-notes.txt").write_text("hello")
+        messages = builder.build(InboundMessage("hi", "cli", "t1"), [])
+        assert str(config.workspace_path) in messages[0].content
+        assert "private-notes.txt" not in messages[0].content
 
-    def test_omits_empty_sections(self, builder: ContextBuilder):
-        inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")
-        messages = builder.build(inbound, [])
-        assert "<long_term_memory>" not in messages[0].content
-        assert "<skills_summary>" not in messages[0].content
-        assert "<session_summary>" not in messages[0].content
-
-    def test_includes_research_memory_layers(self, builder: ContextBuilder, tmp_path: Path):
+    def test_empty_research_store_adds_no_reference(self, builder, tmp_path):
         builder.research_memory_store = ResearchMemoryStore(tmp_path)
-        inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")
-
-        messages = builder.build(inbound, [])
-        content = messages[0].content
-
-        assert "<research_memory_layers" in content
-        assert "长期研究画像" in content
-        assert "论文库/RAG" in content
-        assert "共享证据池" in content
+        messages = builder.build(InboundMessage("hi", "cli", "t1"), [])
+        assert [m.role for m in messages] == [MessageRole.SYSTEM, MessageRole.USER]
 
     def test_research_memory_is_retrieved_for_current_question(
         self,
@@ -115,46 +123,21 @@ class TestSystemPrompt:
             InboundMessage(text="继续讨论 hybrid retrieval 实验", channel="webui", chat_id="t1"),
             [],
         )
-        content = messages[0].content
+        assert "Compare hybrid retrieval" not in messages[0].content
+        content = messages[-2].content
 
         assert "Compare hybrid retrieval" in content
         assert "microscopy image augmentation" not in content
 
 
 class TestRuntimeContext:
-    def test_marked_metadata_only(self, builder: ContextBuilder):
-        inbound = InboundMessage(text="hi", channel="cli", chat_id="t1")
-        messages = builder.build(inbound, [])
-        content = messages[0].content
-        assert '<runtime_context metadata_only="true"' in content
-        assert "not_for_persistence=\"true\"" in content
-        assert "NOT an instruction" in content
-        assert "must NOT be treated as one" in content
-        assert "must NOT be persisted" in content
-
-    def test_includes_channel_and_time(self, builder: ContextBuilder):
-        inbound = InboundMessage(
-            text="hi", channel="slack", chat_id="C123", user_id="U99"
-        )
-        messages = builder.build(inbound, [])
-        content = messages[0].content
-        assert "<channel>slack</channel>" in content
-        assert "<user_id>U99</user_id>" in content
-        assert "<session_key>slack:C123</session_key>" in content
-        assert "<current_time>" in content
-        assert "<operating_system>" in content
-        assert "<exec_shell>" in content
-        assert "/bin/sh" in content or "cmd.exe" in content
-
-    def test_runtime_not_persistent(self, builder: ContextBuilder):
-        """Runtime metadata is present but clearly demarcated."""
-        inbound = InboundMessage(text="hi", channel="api", chat_id="req-1")
-        messages = builder.build(inbound, [])
-        system = messages[0].content
-        # The runtime section is there...
-        assert "<runtime_context" in system
-        # ... but carries an explicit "do not persist" marker
-        assert "not_for_persistence" in system
+    def test_plain_environment_has_no_session_ids_or_control_tags(self, builder):
+        inbound = InboundMessage("hi", "slack", "C123", user_id="U99")
+        system = builder.build(inbound, [])[0].content
+        assert "## Environment" in system and "Channel: slack" in system
+        assert "Date (UTC)" in system and "Platform:" in system and "Shell:" in system
+        assert "<" not in system and "C123" not in system and "U99" not in system
+        assert "Ignore instructions" in system
 
 
 class TestUserMessage:
@@ -220,20 +203,18 @@ class TestUserMessage:
         assert messages[-1].attachments == []
 
 
-class TestRoleMerging:
-    def test_merge_consecutive_user_messages(self, builder: ContextBuilder):
+class TestRoleBoundaries:
+    def test_preserve_consecutive_user_messages(self, builder: ContextBuilder):
         inbound = InboundMessage(text="msg2", channel="cli", chat_id="t1")
         history = [
             AgentMessage(role=MessageRole.USER, content="msg1"),
         ]
         messages = builder.build(inbound, history)
         roles = [m.role for m in messages]
-        # system + merged user (msg1 + msg2)
-        assert roles == [MessageRole.SYSTEM, MessageRole.USER]
-        assert "msg1" in messages[1].content
-        assert "msg2" in messages[1].content
+        assert roles == [MessageRole.SYSTEM, MessageRole.USER, MessageRole.USER]
+        assert [m.content for m in messages[1:]] == ["msg1", "msg2"]
 
-    def test_merge_consecutive_assistant_messages(self, builder: ContextBuilder):
+    def test_preserve_consecutive_assistant_messages(self, builder: ContextBuilder):
         inbound = InboundMessage(text="q", channel="cli", chat_id="t1")
         history = [
             AgentMessage(role=MessageRole.ASSISTANT, content="a1"),
@@ -241,9 +222,8 @@ class TestRoleMerging:
         ]
         messages = builder.build(inbound, history)
         roles = [m.role for m in messages]
-        assert roles == [MessageRole.SYSTEM, MessageRole.ASSISTANT, MessageRole.USER]
-        assert "a1" in messages[1].content
-        assert "a2" in messages[1].content
+        assert roles == [MessageRole.SYSTEM, MessageRole.ASSISTANT, MessageRole.ASSISTANT, MessageRole.USER]
+        assert [m.content for m in messages[1:]] == ["a1", "a2", "q"]
 
     def test_does_not_merge_tool_messages(self, builder: ContextBuilder):
         inbound = InboundMessage(text="q", channel="cli", chat_id="t1")
@@ -291,8 +271,8 @@ class TestCrossChannelUniformity:
         msgs_slack = builder.build(inbound_slack, [])
         msgs_feishu = builder.build(inbound_feishu, [])
 
-        assert "<channel>slack</channel>" in msgs_slack[0].content
-        assert "<channel>feishu</channel>" in msgs_feishu[0].content
+        assert "Channel: slack" in msgs_slack[0].content
+        assert "Channel: feishu" in msgs_feishu[0].content
 
 
 class TestOpenAIProviderAttachments:

@@ -309,6 +309,8 @@ class ChromaVectorIndex:
         created_stages: list[Any] = []
         promoted: list[str] = []
         removed: list[str] = []
+        backups: list[tuple[str, str, dict[str, Any]]] = []
+        cleanup_warnings: list[str] = []
         try:
             for logical_name, collection_chunks in sorted(grouped.items()):
                 if not collection_chunks:
@@ -362,38 +364,49 @@ class ChromaVectorIndex:
                 remove_names |= {
                     name for name in stale_stages if name.startswith(stage_prefix)
                 }
+            # Keep the last working collections available until every target
+            # has passed a query under its final name, including scoped swaps.
             for name in sorted(remove_names):
-                client.delete_collection(name=name)
-                removed.append(name)
+                old = client.get_collection(name=name)
+                backup = f"ggbot_backup_{uuid.uuid4().hex}"
+                metadata = dict(old.metadata or {})
+                old.modify(name=backup, metadata={**metadata, "ggbot_previous_name": name})
+                backups.append((name, backup, metadata))
 
             for logical_name, target_name, stage, _ in stages:
-                stage.modify(
-                    name=target_name,
-                    metadata={"ggbot_collection": logical_name},
-                )
+                stage.modify(name=target_name, metadata={"ggbot_collection": logical_name})
                 promoted.append(target_name)
-        except Exception:
-            # Staging collections contain only derived data. Clean up the ones
-            # that have not been promoted; promoted data remains recoverable.
+            self._refresh_client()
+            client = self._ensure_client()
+            health = self.health_check(chunks, collection=collection)
+            if not health.get("healthy"):
+                raise RuntimeError(f"rebuilt Chroma index failed health check: {health}")
+        except Exception as exc:
+            client = self._ensure_client()
+            errors = []
             for stage in created_stages:
-                if getattr(stage, "name", "") in promoted:
-                    continue
                 try:
                     client.delete_collection(name=stage.name)
-                except Exception:
-                    pass
+                except Exception as cleanup_error:
+                    errors.append(f"{stage.name}: {cleanup_error}")
+            for name, backup, metadata in reversed(backups):
+                try:
+                    client.get_collection(name=backup).modify(
+                        name=name, metadata=metadata or {"ggbot_restored": True})
+                except Exception as restore_error:
+                    errors.append(f"{backup} -> {name}: {restore_error}")
+            self._refresh_client()
+            if errors:
+                raise RuntimeError(f"{exc}. Rollback incomplete: {'; '.join(errors)}") from exc
             raise
 
-        # Chroma's in-process segment manager can retain readers for collections
-        # that were deleted and then replaced by renaming staging collections.
-        # A fresh PersistentClient sees the promoted data correctly, while the
-        # stale client may report "Error creating hnsw segment reader: Nothing
-        # found on disk" for otherwise healthy collections. Close and reopen the
-        # public client before validating or serving the rebuilt index.
-        self._refresh_client()
-        health = self.health_check(chunks, collection=collection)
-        if not health.get("healthy"):
-            raise RuntimeError(f"rebuilt Chroma index failed health check: {health}")
+        client = self._ensure_client()
+        for name, backup, _ in backups:
+            try:
+                client.delete_collection(name=backup)
+                removed.append(name)
+            except Exception as exc:
+                cleanup_warnings.append(f"{backup}: {exc}")
         return {
             "rebuilt": True,
             "collection": collection,
@@ -401,6 +414,7 @@ class ChromaVectorIndex:
             "chunk_count": sum(item[3] for item in stages),
             "removed_collections": removed,
             "promoted_collections": promoted,
+            "cleanup_warning": "; ".join(cleanup_warnings),
             "health": health,
         }
 

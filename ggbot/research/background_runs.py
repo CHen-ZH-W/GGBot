@@ -19,7 +19,6 @@ logger = logging.getLogger(__name__)
 _WATCHER_REPORT_TOOLS = frozenset({
     "watcher_report_prepare_run",
     "watcher_report_save",
-    "watcher_report_skip",
 })
 _WATCHER_MONITOR_TOOLS = frozenset({
     "watcher_monitor_prepare_run",
@@ -29,7 +28,7 @@ _WATCHER_MONITOR_TOOLS = frozenset({
 })
 _WATCHER_MONITOR_SOURCE_TOOLS = frozenset({"watcher_fetch"})
 _WATCHER_MONITOR_INGEST_TOOLS = frozenset({
-    "paper_collection_list",
+    "paper_list",
     "paper_ingest",
 })
 _DEEPRESEARCH_TOOLS = frozenset({
@@ -37,16 +36,14 @@ _DEEPRESEARCH_TOOLS = frozenset({
     "deepresearch_plan_save",
     "deepresearch_task_update",
     "deepresearch_scheduler_status",
-    "deepresearch_scheduler_run_ready",
-    "deepresearch_agent_team_run_ready",
+    "deepresearch_run_ready",
     "deepresearch_evidence_record",
     "deepresearch_claim_record",
     "deepresearch_verification_record",
     "deepresearch_verify_claims",
     "deepresearch_verified_claim_pool",
-    "deepresearch_draft_report",
+    "deepresearch_report",
     "deepresearch_memory_writeback",
-    "deepresearch_finish_run",
     "paper_search",
     "paper_read",
     "web_search",
@@ -184,6 +181,15 @@ class DurableBackgroundRunManager:
             self._save()
         return inbound
 
+    def delivery_rejected(self, inbound: InboundMessage, error: str) -> None:
+        """A queue refusal did not start an attempt. Leave a durable retry."""
+        with self._lock:
+            record = self._find(str(inbound.metadata.get("background_execution_id", "")))
+            if record is not None and record.get("status") == "queued":
+                self._schedule_retry(record, error)
+                self._sync_owner(record)
+                self._save()
+
     async def on_run_started(self, inbound: InboundMessage) -> None:
         execution_id = str(
             inbound.metadata.get("background_execution_id", "")
@@ -286,8 +292,8 @@ class DurableBackgroundRunManager:
                 self._sync_owner(record)
                 self._save()
             try:
-                await gateway.publish(inbound)
-                published += 1
+                if await gateway.publish(inbound) is not False:
+                    published += 1
             except Exception as exc:
                 logger.exception("Failed to republish background run %s", execution_id)
                 with self._lock:
@@ -318,13 +324,7 @@ class DurableBackgroundRunManager:
             return json.loads(json.dumps(record, ensure_ascii=False))
 
     def execution_policy(self, inbound: InboundMessage) -> dict[str, Any] | None:
-        """Return least-privilege tools for a verified managed execution.
-
-        User-facing text classification is deliberately not consulted here.
-        Watcher and Deep Research prompts are internal execution contracts and
-        routinely contain words such as ``status`` or ``should`` that look like
-        diagnostics/questions to the ordinary chat authorization parser.
-        """
+        """Return the tools allowed by the verified Watcher or Deep Research record."""
         execution_id = str(
             inbound.metadata.get("background_execution_id", "")
         ).strip()
@@ -348,8 +348,10 @@ class DurableBackgroundRunManager:
                 if target_id not in {"daily", "weekly", "monthly"}:
                     return None
                 tools = set(_WATCHER_REPORT_TOOLS)
+                bindings = {"report_type": target_id}
             elif kind == "watcher_monitor":
                 tools = set(_WATCHER_MONITOR_TOOLS)
+                bindings = {"task_id": target_id}
                 task = None
                 if self.watcher_workspace is not None:
                     get_task = getattr(self.watcher_workspace, "get_monitor_task", None)
@@ -362,6 +364,7 @@ class DurableBackgroundRunManager:
                         tools.update(_WATCHER_MONITOR_INGEST_TOOLS)
             elif kind == "deepresearch":
                 tools = set(_DEEPRESEARCH_TOOLS)
+                bindings = {"run_id": target_id}
             else:
                 return None
 
@@ -369,6 +372,7 @@ class DurableBackgroundRunManager:
             "kind": kind,
             "mutation_scope": "write",
             "tool_names": sorted(tools),
+            "tool_bindings": bindings,
         }
 
     # ------------------------------------------------------------------
@@ -552,6 +556,18 @@ class DurableBackgroundRunManager:
             )
         else:
             text = str(record.get("text", ""))
+            # Rebuild saved instructions on retry using the current tool contract.
+            target = str(record.get("target_id", ""))
+            watcher = self.watcher_workspace
+            if watcher is not None and kind == "watcher_monitor":
+                task = watcher.get_monitor_task(target)
+                if task is not None:
+                    text = watcher.monitor_cron_prompt(task)
+            elif watcher is not None and kind == "watcher_report":
+                schedule = watcher.get_report_schedule(target) or {"report_type": target}
+                slot = metadata.get("cron_scheduled_run_at") or metadata.get("scheduled_run_at")
+                if slot:
+                    text = watcher.report_prompt(schedule).replace("{{cron_scheduled_run_at}}", str(slot))
             text += (
                 "\n\n[Durable recovery]\n"
                 "This is a retry of an unfinished background execution. Reuse durable outputs, "

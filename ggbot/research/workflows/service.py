@@ -14,9 +14,9 @@ from ggbot.research.workflows.verifier import ClaimEvidenceVerifier, Verificatio
 from ggbot.research.workflows.worker import PaperRAGResearchWorker
 from ggbot.research.workflows.workspace import (
     DeepResearchWorkspace,
+    IncompleteResearchError,
     deepresearch_background_metadata,
 )
-
 
 Publisher = Callable[[InboundMessage], Awaitable[None]]
 
@@ -40,7 +40,6 @@ class DeepResearchService:
         self.workspace = workspace
         self.publisher = publisher
         self.agent_team = agent_team
-        self.verifier = ClaimEvidenceVerifier()
         self.report_writer = ReportWriter()
 
     async def create_run(
@@ -94,9 +93,11 @@ class DeepResearchService:
         run = self._require_run(run_id)
         scheduler_state = dict(run.get("scheduler", {}))
         budget = dict(run.get("budget", {}))
+        if use_agent_team and self.agent_team is None:
+            raise ValueError("deep research agent team is not configured")
         worker = (
             AgentTeamResearchWorker(self.agent_team)
-            if use_agent_team and self.agent_team is not None
+            if use_agent_team
             else PaperRAGResearchWorker(self.workspace.rag_client)
         )
         scheduler = DAGScheduler(
@@ -108,7 +109,7 @@ class DeepResearchService:
         )
         return await scheduler.run_until_blocked(run_id, max_waves=max_waves)
 
-    def verify_claims(
+    async def verify_claims(
         self,
         run_id: str,
         *,
@@ -116,16 +117,16 @@ class DeepResearchService:
         include_red_blue: bool = True,
         create_repair_tasks: bool = False,
     ) -> dict[str, Any]:
+        """Apply the same grounded verification and repair policy to tool and workflow calls."""
         run = self._require_run(run_id)
-        results = self.verifier.verify_run(
-            run,
-            claim_ids=claim_ids,
-            include_red_blue=include_red_blue,
-        )
+        selected = {item["claim_id"] for item in run.get("claims", [])}
+        if claim_ids and not set(claim_ids) <= selected:
+            raise ValueError("verification references unknown claim")
         records = [
-            self.workspace.record_verification(run_id, result.as_record())
-            for result in results
+            await self.workspace.verify_claim(run_id, claim["claim_id"], include_red_blue=include_red_blue)
+            for claim in run.get("claims", []) if not claim_ids or claim["claim_id"] in claim_ids
         ]
+        results = [VerificationResult.model_validate(record) for record in records]
         inserted_repair_tasks = []
         repair_insert_error = ""
         if create_repair_tasks:
@@ -159,11 +160,7 @@ class DeepResearchService:
             rounds = int(run.get("budget", {}).get("max_verification_rounds", 2))
         all_rounds = []
         for _ in range(max(1, min(3, int(rounds)))):
-            verified = self.verify_claims(
-                run_id,
-                include_red_blue=True,
-                create_repair_tasks=True,
-            )
+            verified = await self.verify_claims(run_id, create_repair_tasks=True)
             all_rounds.append(verified)
             if use_agent_team and self.agent_team is not None:
                 agent_reviews = await self.run_red_blue_agents(
@@ -215,18 +212,17 @@ class DeepResearchService:
         *,
         finish: bool = False,
         status: str = "completed",
+        final_report: str = "",
+        unresolved_questions: list[str] | None = None,
+        next_actions: list[str] | None = None,
     ) -> dict[str, Any]:
-        run = self._require_run(run_id)
-        draft = self.report_writer.draft(run)
         if finish:
-            draft["finished_run"] = self.workspace.finish_run(run_id, {
-                "status": status,
-                "summary": draft["summary"],
-                "final_report": draft["final_report"],
-                "unresolved_questions": draft["unresolved_questions"],
-                "next_actions": draft["next_actions"],
+            return self.workspace.finalize_report(run_id, {
+                "status": status, "final_report": final_report,
+                "unresolved_questions": unresolved_questions or [],
+                "next_actions": next_actions or [],
             })
-        return draft
+        return self.report_writer.draft(self._require_run(run_id))
 
     def write_memory(
         self,
@@ -266,9 +262,16 @@ class DeepResearchService:
             max_rounds=max_verification_rounds,
             use_agent_team=use_agent_team,
         )
-        draft = self.draft_report(run_id, finish=finish_report)
+        try:
+            draft = self.draft_report(run_id, finish=finish_report)
+        except IncompleteResearchError as exc:
+            draft = self.workspace.finalize_report(run_id, {
+                "status": "needs_repair", "completion_blocker": str(exc),
+            })
         memory_result = None
-        if write_memory and self.workspace.memory_store is not None:
+        if write_memory and self.workspace.memory_store is not None and (
+            not finish_report or draft["finished_run"]["status"] == "completed"
+        ):
             memory_result = self.write_memory(run_id)
         return {
             "run_id": run_id,

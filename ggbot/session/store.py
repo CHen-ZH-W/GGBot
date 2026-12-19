@@ -6,7 +6,8 @@ Format::
     {"role":"user", "content":"hi", ...}
     {"role":"assistant", "content":"hello", ...}
 
-Each session is stored in ``workspace/sessions/{safe_key}.jsonl``.
+Each session is stored in ``workspace/sessions/v2/{safe_key}.jsonl``.
+Legacy files are read only after their metadata proves the requested identity.
 """
 
 from __future__ import annotations
@@ -24,8 +25,8 @@ from ggbot.session.session import Session
 logger = logging.getLogger(__name__)
 
 
-def _safe_key(session_key: str) -> str:
-    """Make a session key safe for use as a file name."""
+def _legacy_safe_key(session_key: str) -> str:
+    """Previous lossy encoding, used only for identity-checked migration."""
     # Replace filesystem-dangerous characters
     safe = re.sub(r'[\\/:*?"<>|]', "_", session_key)
     # Limit length
@@ -34,6 +35,13 @@ def _safe_key(session_key: str) -> str:
 
         safe = safe[:150] + "_" + hashlib.sha256(safe.encode()).hexdigest()[:16]
     return safe
+
+
+def _safe_key(session_key: str) -> str:
+    """Stable bounded filename derived from the complete original identity."""
+    import hashlib
+
+    return "v2_" + hashlib.sha256(session_key.encode("utf-8")).hexdigest()
 
 
 def _message_to_dict(msg: AgentMessage) -> dict[str, Any]:
@@ -108,8 +116,10 @@ class MemoryStore:
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = Path(base_dir)
         self.sessions_dir = self.base_dir / "sessions"
+        self.versioned_sessions_dir = self.sessions_dir / "v2"
         self.archive_dir = self.base_dir / "archive"
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.versioned_sessions_dir.mkdir(parents=True, exist_ok=True)
         self.archive_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
@@ -117,7 +127,25 @@ class MemoryStore:
     # ------------------------------------------------------------------
 
     def _session_path(self, session_key: str) -> Path:
-        return self.sessions_dir / f"{_safe_key(session_key)}.jsonl"
+        return self.versioned_sessions_dir / f"{_safe_key(session_key)}.jsonl"
+
+    def _archive_session_dir(self, session_key: str) -> Path:
+        return self.archive_dir / "v2" / _safe_key(session_key)
+
+    def _legacy_session_path(self, session_key: str) -> Path:
+        return self.sessions_dir / f"{_legacy_safe_key(session_key)}.jsonl"
+
+    @staticmethod
+    def _stored_key(path: Path) -> str | None:
+        try:
+            with path.open(encoding="utf-8") as stream:
+                metadata = json.loads(stream.readline())
+            if isinstance(metadata, dict) and metadata.get("_type") == "metadata":
+                key = metadata.get("session_key")
+                return key if isinstance(key, str) else None
+        except (OSError, ValueError):
+            pass
+        return None
 
     # ------------------------------------------------------------------
     # Save / load
@@ -146,6 +174,12 @@ class MemoryStore:
         if fsync:
             _fsync_path(path)
 
+        # Migrate only a legacy file whose metadata proves it belongs to this
+        # key. A colliding legacy file must remain untouched for its owner.
+        legacy_path = self._legacy_session_path(session.session_key)
+        if legacy_path != path and self._stored_key(legacy_path) == session.session_key:
+            legacy_path.unlink(missing_ok=True)
+
         logger.debug("Saved session %s (%d messages)", session.session_key, len(session.messages))
         return path
 
@@ -156,7 +190,9 @@ class MemoryStore:
         """
         path = self._session_path(session_key)
         if not path.exists():
-            return None
+            path = self._legacy_session_path(session_key)
+            if self._stored_key(path) != session_key:
+                return None
         return self._load_from_path(path, session_key)
 
     def _load_from_path(self, path: Path, session_key: str) -> Session | None:
@@ -179,6 +215,9 @@ class MemoryStore:
                 logger.warning("Session file missing metadata header: %s", path)
                 session = Session(session_key=session_key)
             else:
+                if meta.get("session_key") != session_key:
+                    logger.error("Session identity mismatch in %s; refusing to load", path)
+                    return None
                 session = Session.from_metadata_dict(meta)
         except json.JSONDecodeError as exc:
             logger.warning("Corrupt metadata in %s: %s", path, exc)
@@ -209,11 +248,7 @@ class MemoryStore:
 
         Reads the existing file, drops unparseable lines, and rewrites it.
         """
-        path = self._session_path(session_key)
-        if not path.exists():
-            return None
-
-        session = self._load_from_path(path, session_key)
+        session = self.load(session_key)
         if session is None:
             return None
 
@@ -228,7 +263,7 @@ class MemoryStore:
 
     def archive_raw(self, session: Session, suffix: str = "raw") -> Path:
         """Write the full session as a raw archive (no summarisation)."""
-        dir_path = self.archive_dir / _safe_key(session.session_key)
+        dir_path = self._archive_session_dir(session.session_key)
         dir_path.mkdir(parents=True, exist_ok=True)
         import time
 
@@ -252,25 +287,21 @@ class MemoryStore:
 
     def list_sessions(self) -> list[str]:
         """Return all session keys found on disk."""
-        keys: list[str] = []
-        for p in self.sessions_dir.glob("*.jsonl"):
-            # Best-effort: read first line to get real session_key
-            try:
-                with open(p, encoding="utf-8") as f:
-                    first = f.readline()
-                meta = json.loads(first)
-                keys.append(meta.get("session_key", p.stem))
-            except Exception:
-                keys.append(p.stem)
-        return keys
+        keys: set[str] = set()
+        for p in (*self.sessions_dir.glob("*.jsonl"), *self.versioned_sessions_dir.glob("*.jsonl")):
+            key = self._stored_key(p)
+            if key is not None and p in (self._session_path(key), self._legacy_session_path(key)):
+                keys.add(key)
+        return sorted(keys)
 
     def delete(self, session_key: str) -> bool:
         """Delete a session file. Returns True if it existed."""
-        path = self._session_path(session_key)
-        if path.exists():
-            path.unlink()
-            return True
-        return False
+        deleted = False
+        for path in (self._session_path(session_key), self._legacy_session_path(session_key)):
+            if self._stored_key(path) == session_key:
+                path.unlink(missing_ok=True)
+                deleted = True
+        return deleted
 
 
 # ---------------------------------------------------------------------------

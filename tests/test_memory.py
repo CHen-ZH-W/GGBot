@@ -42,6 +42,69 @@ class TestSession:
 # ---------------------------------------------------------------------------
 
 class TestMemoryStore:
+    def test_colliding_legacy_names_have_separate_storage(self, store: MemoryStore):
+        for key in ("webui:a/b", "webui:a_b", "webui:a:b", "webui:a?b"):
+            session = Session(session_key=key)
+            session.messages = [AgentMessage(role=MessageRole.USER, content=key)]
+            store.save(session)
+        assert len(store.list_sessions()) == 4
+        for key in store.list_sessions():
+            assert store.load(key).messages[0].content == key
+
+    def test_legacy_collision_cannot_read_delete_or_overwrite_owner(self, store: MemoryStore):
+        owner = "webui:a/b"
+        other = "webui:a_b"
+        old = store._legacy_session_path(owner)
+        old.write_text('{"_type":"metadata","session_key":"webui:a/b"}\n')
+        assert store.load(other) is None
+        assert not store.delete(other)
+        store.save(Session(session_key=other))
+        assert old.exists()
+        assert store.load(owner).session_key == owner
+        assert store.load(other).session_key == other
+
+    def test_verified_legacy_session_migrates_on_save(self, store: MemoryStore):
+        key = "webui:legacy"
+        old = store._legacy_session_path(key)
+        old.write_text(
+            '{"_type":"metadata","session_key":"webui:legacy"}\n'
+            '{"role":"user","content":"preserved"}\n'
+        )
+        session = store.load(key)
+        assert session.messages[0].content == "preserved"
+        assert old.exists()  # Reads alone never rewrite user data.
+        store.save(session)
+        assert not old.exists()
+        assert store.load(key).messages[0].content == "preserved"
+        assert store.list_sessions() == [key]
+
+    def test_unverifiable_legacy_identity_is_preserved(self, store: MemoryStore):
+        old = store._legacy_session_path("webui:unknown")
+        old.write_text('broken metadata\n{"role":"user","content":"private"}\n')
+        assert store.load("webui:unknown") is None
+        assert store.repair("webui:unknown") is None
+        assert not store.delete("webui:unknown")
+        assert old.exists()
+
+    def test_new_file_with_wrong_identity_is_refused(self, store: MemoryStore):
+        path = store._session_path("webui:requested")
+        path.write_text('{"_type":"metadata","session_key":"webui:different"}\n')
+        assert store.load("webui:requested") is None
+        assert not store.delete("webui:requested")
+
+    def test_new_filename_cannot_collide_with_a_legacy_key(self, store: MemoryStore):
+        from ggbot.session.store import _safe_key
+
+        key = "webui:new"
+        legacy_key = _safe_key(key)
+        old = store._legacy_session_path(legacy_key)
+        import json
+        old.write_text(json.dumps(Session(session_key=legacy_key).to_metadata_dict()) + "\n")
+        store.save(Session(session_key=key))
+        assert store.load(legacy_key).session_key == legacy_key
+        assert store.load(key).session_key == key
+        assert old.exists()
+
     def test_save_and_load(self, store: MemoryStore):
         session = Session(session_key="cli:t1", channel="cli")
         session.messages = [

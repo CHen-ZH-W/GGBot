@@ -173,3 +173,35 @@ def test_task_update_cannot_complete_before_dependencies(tmp_path: Path):
 
     with pytest.raises(ValueError, match="dependencies are not completed"):
         workspace.update_task(run_id, {"task_id": "T3", "status": "completed"})
+
+
+@pytest.mark.parametrize("yield_during_search", [False, True])
+def test_parallel_schedulers_stop_before_sixth_search(tmp_path, yield_during_search):
+    from ggbot.research.rag.client import RAGClient
+    from ggbot.research.workflows.worker import PaperRAGResearchWorker
+
+    class CountingRAG(RAGClient):
+        calls = 0
+
+        async def search(self, *args, **kwargs):
+            self.calls += 1
+            if yield_during_search:
+                await asyncio.sleep(0)
+            return await super().search(*args, **kwargs)
+
+    rag = CountingRAG(workspace=tmp_path)
+    space = DeepResearchWorkspace(tmp_path, rag_client=rag)
+    run_id = space.create_run({"objective": "Review sources", "budget": {"max_tool_calls": 5}})["run_id"]
+    space.save_plan(run_id, {"tasks": [{"task_id": f"T{i}", "question": "Which findings have evidence?"}
+                                      for i in range(8)]})
+    other = DeepResearchWorkspace(tmp_path, rag_client=rag)
+
+    async def run():
+        await asyncio.gather(*(DAGScheduler(store, PaperRAGResearchWorker(rag)).run_until_blocked(run_id)
+                               for store in (space, other)))
+
+    asyncio.run(run())
+    snapshot = space.scheduler_snapshot(run_id)
+    assert rag.calls == snapshot["budget_used"]["tool_calls"] == 5
+    assert "budget" in snapshot["deadlock_reason"]
+    assert sum(t["attempts"] for t in space.get_run(run_id)["tasks"]) == 5

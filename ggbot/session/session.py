@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from ggbot.bus.events import AgentMessage
+from ggbot.bus.events import AgentMessage, MessageRole
 
 
 @dataclass
@@ -51,6 +51,26 @@ class Session:
             metadata=data.get("metadata", {}),
             messages=[],
         )
+
+    def context_messages(self) -> list[AgentMessage]:
+        """Project an optional summary over the original, append-only history."""
+        from ggbot.memory.context_budget import sanitize_tool_protocol
+
+        checkpoint = self.metadata.get("history_checkpoint")
+        offset = 0
+        messages = []
+        if isinstance(checkpoint, dict):
+            covered = checkpoint.get("covered")
+            summary = checkpoint.get("summary")
+            if (type(covered) is int and 0 < covered <= len(self.messages)
+                    and isinstance(summary, str) and summary.strip()):
+                offset = covered
+                messages.append(AgentMessage(
+                    role=MessageRole.SYSTEM, content="## Earlier conversation\n" + summary,
+                    metadata={"history_checkpoint": True},
+                ))
+        messages.extend(m for m in self.messages[offset:] if not m.metadata.get("_is_command"))
+        return sanitize_tool_protocol(messages)
 
     def touch(self) -> None:
         """Bump ``updated_at`` to the current time."""

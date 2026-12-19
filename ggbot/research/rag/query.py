@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-_FILTER_RE = re.compile(r"(\w+):([^\s]+)")
+_FILTER_RE = re.compile(r"(?<!\S)(\w+):([^\s]+)")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 
 _STOPWORDS = {
@@ -75,7 +75,9 @@ class QueryProcessor:
 
     def _extract_filters(self, query: str) -> tuple[dict[str, Any], str]:
         filters: dict[str, Any] = {}
-        for key, value in _FILTER_RE.findall(query):
+
+        def extract(match: re.Match[str]) -> str:
+            key, value = match.groups()
             key = key.lower()
             if key in {"collection", "col", "c"}:
                 filters["collection"] = value
@@ -108,8 +110,10 @@ class QueryProcessor:
             elif key == "version":
                 filters["version"] = value
             else:
-                filters[key] = value
-        stripped = _FILTER_RE.sub("", query)
+                return match.group(0)
+            return ""
+
+        stripped = _FILTER_RE.sub(extract, query)
         return filters, " ".join(stripped.split())
 
     def _keywords(self, query: str) -> list[str]:

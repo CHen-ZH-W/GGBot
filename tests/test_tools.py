@@ -14,15 +14,7 @@ from ggbot.bus.events import ToolCall, ToolResult
 from ggbot.config import ToolConfig
 from ggbot.tools.base import Tool, ToolContext
 from ggbot.tools.exec_tool import ExecTool
-from ggbot.tools.file_tool import (
-    ApplyPatchTool,
-    EditFileTool,
-    FindFilesTool,
-    GrepTool,
-    ListDirTool,
-    ReadFileTool,
-    WriteFileTool,
-)
+from ggbot.tools.file_tool import ApplyPatchTool, GrepTool, ListFilesTool, ReadFileTool
 from ggbot.tools.loader import load_builtin_tools
 from ggbot.tools.registry import ToolRegistry, _coerce_argument
 from ggbot.tools.web_tool import WebFetchTool, WebSearchTool
@@ -38,6 +30,72 @@ def registry(tmp_path: Path) -> ToolRegistry:
 @pytest.fixture
 def ctx(tmp_path: Path) -> ToolContext:
     return ToolContext(workspace=tmp_path, channel="cli", session_key="cli:t1")
+
+
+@pytest.mark.asyncio
+async def test_mutation_gate_is_shared_across_sessions_and_scoped_views(tmp_path):
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    class Probe(Tool):
+        name = "probe"
+        description = "mutation probe"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self, arguments, ctx):
+            calls.append(ctx.session_key)
+            entered.set()
+            await release.wait()
+            return ToolResult(tool_call_id="", name=self.name, output="ok")
+
+    registry = ToolRegistry()
+    registry.register(Probe())
+    first = asyncio.create_task(registry.execute(ToolCall("a", "probe", {}), ToolContext(tmp_path, session_key="a")))
+    await entered.wait()
+    cancelled = False
+    second = asyncio.create_task(registry.scoped({"probe"}).execute(
+        ToolCall("b", "probe", {}),
+        ToolContext(tmp_path, session_key="b", should_stop=lambda: cancelled),
+    ))
+    await asyncio.sleep(0)
+    assert calls == ["a"]
+    cancelled = True
+    release.set()
+    _, result = await asyncio.wait_for(asyncio.gather(first, second), 1)
+    assert calls == ["a"]
+    assert result.is_error and "cancelled" in result.output
+    assert result.tool_call_id == "b"
+
+
+@pytest.mark.asyncio
+async def test_read_only_tools_remain_parallel(tmp_path):
+    both_entered, release = asyncio.Event(), asyncio.Event()
+    count = 0
+
+    class Reader(Tool):
+        name = "reader"
+        description = "reader probe"
+        parameters = {"type": "object", "properties": {}}
+        read_only = True
+
+        async def execute(self, arguments, ctx):
+            nonlocal count
+            count += 1
+            if count == 2:
+                both_entered.set()
+            await release.wait()
+            return ToolResult(tool_call_id="", name=self.name, output="ok")
+
+    registry = ToolRegistry()
+    registry.register(Reader())
+    tasks = [asyncio.create_task(registry.execute(
+        ToolCall(str(index), "reader", {}), ToolContext(tmp_path, session_key=str(index))
+    )) for index in range(2)]
+    try:
+        await asyncio.wait_for(both_entered.wait(), 1)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
 
 
 # ---------------------------------------------------------------------------
@@ -79,10 +137,10 @@ class TestRegistryValidation:
         assert err is None
 
     def test_missing_required(self, registry: ToolRegistry):
-        tc = ToolCall(id="c1", name="write_file", arguments={"path": "x.txt"})
+        tc = ToolCall(id="c1", name="read_file", arguments={})
         ok, err = registry.validate(tc)
         assert ok is False
-        assert "required" in err.lower() or "content" in err.lower()
+        assert "validation" in err.lower()
 
     def test_type_coercion(self, registry: ToolRegistry):
         tc = ToolCall(id="c1", name="read_file", arguments={"path": "x.txt", "offset": "10", "limit": "50"})
@@ -155,19 +213,19 @@ class TestReadFileTool:
         assert "line1" not in result.output
 
 
-class TestWriteFileTool:
+class TestCreateFile:
     @pytest.mark.asyncio
     async def test_write_file(self, ctx: ToolContext):
-        tool = WriteFileTool()
+        tool = ApplyPatchTool()
         result = await tool.execute({"path": "new.txt", "content": "data"}, ctx)
         assert not result.is_error
         assert (ctx.workspace / "new.txt").read_text() == "data"
 
 
-class TestEditFileTool:
+class TestExactEdit:
     @pytest.mark.asyncio
     async def test_edit_file(self, ctx: ToolContext):
-        tool = EditFileTool()
+        tool = ApplyPatchTool()
         (ctx.workspace / "edit.txt").write_text("hello world")
         result = await tool.execute(
             {"path": "edit.txt", "old_text": "world", "new_text": "universe"}, ctx
@@ -177,7 +235,7 @@ class TestEditFileTool:
 
     @pytest.mark.asyncio
     async def test_edit_file_old_text_not_found(self, ctx: ToolContext):
-        tool = EditFileTool()
+        tool = ApplyPatchTool()
         (ctx.workspace / "edit.txt").write_text("hello")
         result = await tool.execute(
             {"path": "edit.txt", "old_text": "missing", "new_text": "x"}, ctx
@@ -186,10 +244,10 @@ class TestEditFileTool:
         assert "not found" in result.output.lower()
 
 
-class TestListDirTool:
+class TestListFilesTool:
     @pytest.mark.asyncio
     async def test_list_dir(self, ctx: ToolContext):
-        tool = ListDirTool()
+        tool = ListFilesTool()
         (ctx.workspace / "file.txt").touch()
         (ctx.workspace / "subdir").mkdir()
         result = await tool.execute({"path": "."}, ctx)
@@ -197,11 +255,9 @@ class TestListDirTool:
         assert "[D] subdir" in result.output
         assert "[F] file.txt" in result.output
 
-
-class TestFindFilesTool:
     @pytest.mark.asyncio
     async def test_find_files(self, ctx: ToolContext):
-        tool = FindFilesTool()
+        tool = ListFilesTool()
         (ctx.workspace / "a.py").touch()
         (ctx.workspace / "b.txt").touch()
         (ctx.workspace / "sub" / "c.py").mkdir(parents=True)
@@ -209,7 +265,7 @@ class TestFindFilesTool:
         result = await tool.execute({"pattern": "*.py"}, ctx)
         assert not result.is_error
         assert "a.py" in result.output
-        # rglob results may vary by order, just check no error
+        assert str(Path("sub/c.py/__init__.py")) in result.output
 
 
 class TestGrepTool:
@@ -248,7 +304,7 @@ class TestApplyPatchTool:
         (ctx.workspace / "patch.txt").write_text(
             "line1\nline2\nline3\nline4\nline5"
         )
-        # Patch with enough context lines (need >=2 matching context lines)
+        # A headerless patch must match one complete block, including deletions.
         patch = (
             " line1\n"
             " line2\n"
@@ -268,6 +324,32 @@ class TestApplyPatchTool:
 # ---------------------------------------------------------------------------
 
 class TestExecTool:
+    @pytest.mark.asyncio
+    async def test_configured_loader_enforces_shell_blocklist(self, ctx):
+        config = ToolConfig(enabled=["shell"], shell_blocklist=["echo"])
+        tools = load_builtin_tools(config)
+        assert [tool.name for tool in tools] == ["exec"]
+        for command in ("echo blocked", "'echo' blocked", 'e"ch"o blocked'):
+            result = await tools[0].execute({"command": command}, ctx)
+            assert result.is_error and "blocked" in result.output
+
+    @pytest.mark.asyncio
+    async def test_shell_allowlist_executes_argv_and_rejects_composition(self, ctx, monkeypatch):
+        from ggbot.tools import exec_tool
+
+        started = []
+        monkeypatch.setattr(exec_tool, "_start_command", lambda command, **kw: started.append(command))
+        async def collect(proc, **kwargs):
+            return exec_tool._CommandOutcome(returncode=0, stdout=b"ok", stderr=b"")
+        monkeypatch.setattr(exec_tool, "_collect_command", collect)
+        tool = ExecTool(ToolConfig(shell_allowlist=["git status"]))
+        assert not (await tool.execute({"command": "git status --short"}, ctx)).is_error
+        assert started == [["git", "status", "--short"]]
+        for command in ("git reset --hard", "git status; echo bad", "git status $(echo bad)",
+                        "git status >output", "git status\necho bad", "git status && echo bad"):
+            assert (await tool.execute({"command": command}, ctx)).is_error
+        assert len(started) == 1
+
     def test_exec_echo(self, ctx: ToolContext):
         tool = ExecTool()
         result = asyncio.run(tool.execute({"command": "echo hello"}, ctx))
@@ -345,6 +427,22 @@ class TestExecTool:
 # ---------------------------------------------------------------------------
 
 class TestWebTools:
+    @pytest.mark.asyncio
+    async def test_web_search_citation_uses_the_original_source(self, ctx, monkeypatch):
+        import httpx
+
+        body = ('<tr><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fstudy">A study</a>'
+                '<td class="result-snippet">Quoted finding.</td></tr>')
+
+        async def get(client, url, **kwargs):
+            return httpx.Response(200, request=httpx.Request("GET", url), text=body)
+
+        monkeypatch.setattr(httpx.AsyncClient, "get", get)
+        result = await WebSearchTool().execute({"query": "study"}, ctx)
+        assert not result.is_error and "Source [1]" in result.output
+        source = ctx.citation_metadata("A result [1].")["citations"]["1"]
+        assert source["url"] == "https://example.org/study" and source["excerpt"] == "Quoted finding."
+
     @pytest.mark.asyncio
     async def test_web_fetch_blocked_internal(self, ctx: ToolContext):
         tool = WebFetchTool()
@@ -448,73 +546,83 @@ class TestToolErrorRecovery:
 
     @pytest.mark.asyncio
     async def test_validation_error_readable(self, registry: ToolRegistry, ctx: ToolContext):
-        tc = ToolCall(id="c1", name="write_file", arguments={"path": "x.txt"})
+        tc = ToolCall(id="c1", name="apply_patch", arguments={"path": "x.txt"})
         result = await registry.execute(tc, ctx)
         assert result.is_error
         assert "validation" in result.output.lower() or "required" in result.output.lower()
 
 
 # ---------------------------------------------------------------------------
-# Plugin discovery (mocked)
+# Built-in tool loading
 # ---------------------------------------------------------------------------
 
-class TestPluginDiscovery:
+class TestBuiltinToolLoading:
+    def test_enabled_groups_and_exact_names(self):
+        assert load_builtin_tools(ToolConfig(enabled=[])) == []
+        assert {tool.name for tool in load_builtin_tools(ToolConfig(enabled=["web"]))} == {
+            "web_search", "web_fetch", "web_download",
+        }
+        assert [tool.name for tool in load_builtin_tools(ToolConfig(enabled=["read_file"]))] == ["read_file"]
+
     def test_load_builtin_tools(self):
         tools = load_builtin_tools()
         names = {t.name for t in tools}
         assert "read_file" in names
-        assert "write_file" in names
+        assert "apply_patch" in names
+        assert not names.intersection({"write_file", "edit_file", "list_dir", "find_files"})
         assert "exec" in names
         assert "web_search" in names
         assert "web_fetch" in names
 
-    @patch("ggbot.tools.loader.entry_points")
-    def test_load_plugin_tools(self, mock_entry_points):
-        mock_ep = MagicMock()
-        mock_ep.name = "demo_plugin"
 
-        class DemoTool(Tool):
-            @property
-            def name(self):
-                return "demo"
-            @property
-            def description(self):
-                return "demo"
-            @property
-            def parameters(self):
-                return {"type": "object", "properties": {}}
-            async def execute(self, args, ctx):
-                return ToolResult(tool_call_id="", name="", output="", is_error=False)
+async def test_native_schema_is_strict_and_execution_receives_validated_values(tmp_path):
+    class Capture(Tool):
+        name = "capture"
+        description = "Capture validated fields."
+        parameters = {"type": "object", "properties": {
+            "rows": {"type": "array", "items": {"type": "object", "properties": {
+                "count": {"type": "integer"}, "metadata": {"type": "object"},
+            }}},
+        }}
 
-        mock_ep.load.return_value = lambda: DemoTool()
-        mock_entry_points.return_value = [mock_ep]
+        async def execute(self, arguments, ctx):
+            self.captured = arguments
+            return ToolResult("", self.name, "saved")
 
-        from ggbot.tools.loader import load_plugin_tools
-        plugins = load_plugin_tools()
-        assert len(plugins) == 1
-        assert plugins[0].name == "demo"
+    registry = ToolRegistry()
+    capture = Capture()
+    registry.register(capture)
+    schema = registry.get_schemas()[0]["parameters"]
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["rows"]["items"]["additionalProperties"] is False
+    assert "additionalProperties" not in capture.parameters
+    for payload in ({"typo": 1}, {"rows": [{"typo": True}]}):
+        result = await registry.execute(ToolCall("id", capture.name, payload), ToolContext(tmp_path))
+        assert result.is_error and result.tool_call_id == "id"
+    assert not hasattr(capture, "captured")
+    raw = {"rows": [{"count": "3", "metadata": {"notes": 1}}]}
+    result = await registry.execute(ToolCall("ok", capture.name, raw), ToolContext(tmp_path))
+    assert not result.is_error
+    assert raw["rows"][0]["count"] == "3"
+    assert capture.captured == {"rows": [{"count": 3, "metadata": {"notes": 1}}]}
 
-    @patch("ggbot.tools.loader.entry_points")
-    def test_load_plugin_list(self, mock_entry_points):
-        mock_ep = MagicMock()
-        mock_ep.name = "multi_plugin"
 
-        class A(Tool):
-            @property
-            def name(self):
-                return "a"
-            @property
-            def description(self):
-                return ""
-            @property
-            def parameters(self):
-                return {"type": "object", "properties": {}}
-            async def execute(self, args, ctx):
-                return ToolResult(tool_call_id="", name="", output="", is_error=False)
+def test_remote_mcp_tool_preserves_open_schema():
+    from ggbot.tools.mcp_client import MCPToolProxy
 
-        mock_ep.load.return_value = lambda: [A(), A()]
-        mock_entry_points.return_value = [mock_ep]
+    schema = {"type": "object", "properties": {"id": {"type": "string"}}}
+    proxy = MCPToolProxy(MagicMock(), "mcp_demo_lookup", "demo", {"inputSchema": schema})
+    registry = ToolRegistry()
+    registry.register(proxy)
+    assert registry.get_schemas()[0]["parameters"] == schema
+    assert registry.validate(ToolCall("invoke", proxy.name, {"extra": "permitted"}))[0]
 
-        from ggbot.tools.loader import load_plugin_tools
-        plugins = load_plugin_tools()
-        assert len(plugins) == 2
+
+async def test_execution_rechecks_scope_and_cancellation(registry, tmp_path):
+    write = ToolCall("id", "apply_patch", {"path": "new.txt", "content": "test"})
+    stop = asyncio.Event()
+    stop.set()
+    for context in (ToolContext(tmp_path, stop_event=stop), ToolContext(tmp_path, mutation_scope="invalid"),
+                    ToolContext(tmp_path, managed_run=True)):
+        assert (await registry.execute(write, context)).is_error
+    assert not (tmp_path / "new.txt").exists()

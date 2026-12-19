@@ -1,1 +1,1 @@
-"""Agent layer: loop orchestrator, runner engine, context builder, and subagent manager."""
+"""Agent layer: loop orchestrator, runner engine, and context builder."""

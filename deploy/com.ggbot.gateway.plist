@@ -18,7 +18,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <!-- Set your LLM API key here -->
-        <!-- <key>OPENROUTER_API_KEY</key> -->
+        <!-- <key>DEEPSEEK_API_KEY</key> -->
         <!-- <string>sk-...</string> -->
     </dict>
 

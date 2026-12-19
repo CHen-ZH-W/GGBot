@@ -87,10 +87,11 @@ class TestConsolidation:
 
         result = await consolidator.consolidate_if_needed(session)
         assert result is True
-        # Should have summary + recent messages (fewer than before)
-        assert len(session.messages) < 40
-        assert session.messages[0].role == MessageRole.SYSTEM
-        assert "conversation_summary" in session.messages[0].content
+        # Projection shrinks, raw transcripts remain available.
+        assert len(session.messages) == 40
+        assert len(session.context_messages()) < 40
+        assert session.context_messages()[0].role == MessageRole.SYSTEM
+        assert session.context_messages()[0].metadata["history_checkpoint"]
 
     @pytest.mark.asyncio
     async def test_no_consolidation_when_under_budget(
@@ -144,7 +145,7 @@ class TestConsolidation:
 
         await consolidator.consolidate_if_needed(session)
         # Archive should exist
-        archive_dir = store.archive_dir / "archive_test"
+        archive_dir = store._archive_session_dir("archive_test")
         assert archive_dir.exists()
         archives = list(archive_dir.glob("*_pre_consolidation.jsonl"))
         assert len(archives) == 1
@@ -170,7 +171,7 @@ class TestConsolidation:
         result = await consolidator.consolidate_if_needed(session)
         assert result is False
         # Raw archive should exist
-        archive_dir = store.archive_dir / "fail_test"
+        archive_dir = store._archive_session_dir("fail_test")
         assert archive_dir.exists()
         # Session should still have original messages (summary failed)
         assert len(session.messages) == 2
@@ -211,6 +212,15 @@ class TestConsolidation:
         message = AgentMessage(role=MessageRole.USER, content="研究" * 100)
 
         assert consolidator._estimate_tokens([message]) == 154
+
+    @pytest.mark.asyncio
+    async def test_summary_excludes_private_provider_fields(self, consolidator, provider):
+        message = AgentMessage(
+            role=MessageRole.ASSISTANT, content="The result", reasoning="private-test-field",
+        )
+        await consolidator._generate_summary([message], "test")
+        prompt = provider.calls[0][-1].content
+        assert "The result" in prompt and "private-test-field" not in prompt
 
     def test_estimate_tokens_includes_reasoning_and_tool_arguments(
         self,
@@ -297,7 +307,7 @@ class TestConsolidation:
 
         assert result is True
         assert provider.calls
-        assert "conversation_summary" in session.messages[0].content
+        assert session.context_messages()[0].metadata["history_checkpoint"]
 
     def test_force_consolidates_even_below_threshold(
         self,
@@ -318,9 +328,9 @@ class TestConsolidation:
 
         assert result is True
         assert provider.calls
-        assert "conversation_summary" in session.messages[0].content
+        assert session.context_messages()[0].metadata["history_checkpoint"]
 
-    def test_compaction_does_not_persist_orphan_tool_results(
+    def test_compaction_excludes_orphan_tool_results_from_projection(
         self,
         consolidator: Consolidator,
     ):
@@ -343,7 +353,8 @@ class TestConsolidation:
         )
 
         assert result is True
-        assert all(message.role != MessageRole.TOOL for message in session.messages)
+        assert all(message.role != MessageRole.TOOL for message in session.context_messages())
+        assert session.messages[-1].content == "orphan evidence"
 
     def test_summary_excerpt_preserves_tail_evidence(self, consolidator: Consolidator):
         text = "head-fact " + ("x" * 1000) + " tail-fact"
@@ -352,3 +363,22 @@ class TestConsolidation:
 
         assert excerpt.startswith("head-fact")
         assert excerpt.endswith("tail-fact")
+
+
+@pytest.mark.asyncio
+async def test_repeated_checkpoint_reloads_preserve_raw_history_and_command_gaps(consolidator, store):
+    session = Session(session_key="persisted")
+    for index in range(2):
+        session.messages.extend([
+            AgentMessage(role=MessageRole.USER, content="research question " * 40),
+            AgentMessage(role=MessageRole.ASSISTANT, content="answer " * 30),
+            AgentMessage(role=MessageRole.USER, content="/status", metadata={"_is_command": True}),
+            AgentMessage(role=MessageRole.USER, content=f"latest-{index}"),
+        ])
+        assert await consolidator.consolidate_if_needed(session, force=True)
+        session = store.load("persisted")
+        assert len(session.messages) == (index + 1) * 4
+        projected = session.context_messages()
+        assert sum(bool(m.metadata.get("history_checkpoint")) for m in projected) == 1
+        assert projected[-1].content == f"latest-{index}"
+        assert all(m.content != "/status" for m in projected)

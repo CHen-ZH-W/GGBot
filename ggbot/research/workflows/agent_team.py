@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from ggbot.agent.runner import AgentHooks, AgentRunner, RunSpec, StopReason
 from ggbot.bus.events import AgentMessage, MessageRole, ToolCall
 from ggbot.research.workflows.scheduler import SchedulerContext, TaskResult
+from ggbot.research.workflows.workspace import ToolBudgetExhausted
 from ggbot.tools.base import ToolContext
 from ggbot.tools.registry import ToolRegistry
 
@@ -46,8 +49,7 @@ BLUE_REPAIR_TOOLS = (
 )
 WRITER_TOOLS = (
     "deepresearch_verified_claim_pool",
-    "deepresearch_draft_report",
-    "deepresearch_finish_run",
+    "deepresearch_report",
 )
 
 ROLE_TOOLS = {
@@ -113,9 +115,9 @@ class DeepResearchAgentTeam:
         self.base_registry = base_registry
         self.workspace_path = Path(workspace_path or getattr(workspace, "workspace", Path("/tmp")))
 
-    def make_registry(self, role: str) -> ToolRegistry:
-        """Build a role-specific registry by copying only allowed tools."""
-        registry = ToolRegistry(config=getattr(self.base_registry, "config", None))
+    def make_registry(self, role: str, *, bindings: dict[str, str] | None = None) -> ToolRegistry:
+        """Bound child calls use their own gate while the parent holds the outer write gate."""
+        registry = ToolRegistry(config=self.base_registry.config, bindings=bindings)
         for name in tool_names_for_role(role):
             tool = self.base_registry.get_tool(name)
             if tool is not None:
@@ -149,6 +151,8 @@ class DeepResearchAgentTeam:
             "worker",
             prompt,
             session_key=f"deepresearch:{context.run_id}:worker:{task_id}",
+            bindings={"run_id": context.run_id, "task_id": task_id},
+            charge_tools=getattr(context, "charge_tools", partial(self.workspace.charge_tool_calls, context.run_id)),
             max_iterations=8,
             temperature=0.2,
         )
@@ -179,6 +183,8 @@ class DeepResearchAgentTeam:
             "red_critic",
             prompt,
             session_key=f"deepresearch:{run.get('run_id', '')}:red:{claim_id}",
+            bindings={"run_id": run["run_id"], "claim_id": claim_id},
+            charge_tools=partial(self.workspace.charge_tool_calls, run["run_id"]),
             max_iterations=6,
             temperature=0.2,
         )
@@ -207,34 +213,13 @@ class DeepResearchAgentTeam:
             "blue_repair",
             prompt,
             session_key=f"deepresearch:{run.get('run_id', '')}:blue:{claim_id}",
+            bindings={"run_id": run["run_id"], "claim_id": claim_id},
+            charge_tools=partial(self.workspace.charge_tool_calls, run["run_id"]),
             max_iterations=6,
             temperature=0.2,
         )
         result.claim_id = claim_id
         return result
-
-    async def run_writer(
-        self,
-        run: dict[str, Any],
-        *,
-        finish: bool = False,
-    ) -> DeepResearchAgentResult:
-        prompt = (
-            "Write the final Deep Research report from the restricted verified claim pool only.\n\n"
-            f"Run ID: {run.get('run_id', '')}\n"
-            "Contract:\n"
-            "- First inspect deepresearch_verified_claim_pool.\n"
-            "- Draft through deepresearch_draft_report.\n"
-            "- Do not search or record new claims.\n"
-            f"- finish={str(finish).lower()} if you call the draft tool."
-        )
-        return await self.run_role(
-            "writer",
-            prompt,
-            session_key=f"deepresearch:{run.get('run_id', '')}:writer",
-            max_iterations=5,
-            temperature=0.1,
-        )
 
     async def run_role(
         self,
@@ -242,16 +227,20 @@ class DeepResearchAgentTeam:
         prompt: str,
         *,
         session_key: str,
+        bindings: dict[str, str],
         max_iterations: int,
         temperature: float,
+        charge_tools: Callable[[int], None] | None = None,
     ) -> DeepResearchAgentResult:
         calls: list[str] = []
 
         async def _track(tool_calls: list[ToolCall]) -> None:
+            if charge_tools is not None:
+                charge_tools(len(tool_calls))
             calls.extend(call.name for call in tool_calls)
 
-        registry = self.make_registry(role)
-        result = await AgentRunner().run(RunSpec(
+        registry = self.make_registry(role, bindings=bindings)
+        spec = RunSpec(
             messages=[
                 AgentMessage(role=MessageRole.SYSTEM, content=_system_prompt(role)),
                 AgentMessage(role=MessageRole.USER, content=prompt),
@@ -261,12 +250,18 @@ class DeepResearchAgentTeam:
             tool_context=ToolContext(
                 workspace=self.workspace_path,
                 channel="deepresearch-agent-team",
+                mutation_scope="write",
                 session_key=session_key,
             ),
             max_iterations=max_iterations,
             temperature=temperature,
             hooks=AgentHooks(before_execute_tools=_track),
-        ))
+        )
+        try:
+            result = await AgentRunner().run(spec)
+        except ToolBudgetExhausted as exc:
+            return DeepResearchAgentResult(role=role, status="blocked", tools_used=calls,
+                                           stop_reason="tool_budget_exhausted", error=str(exc))
         ok = result.stop_reason == StopReason.COMPLETED
         return DeepResearchAgentResult(
             role=role,

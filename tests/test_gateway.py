@@ -138,6 +138,25 @@ def mock_channel() -> MockChannel:
 
 class TestLifecycle:
     @pytest.mark.asyncio
+    async def test_paper_batches_resume_and_checkpoint_on_gateway_lifecycle(self, gateway, mock_channel):
+        calls = []
+
+        class Batches:
+            async def recover_pending(self):
+                assert mock_channel._started
+                calls.append("resume")
+
+            async def shutdown(self):
+                assert mock_channel._started
+                calls.append("checkpoint")
+
+        gateway._paper_batch_ingest_service = Batches()
+        gateway.register_channel(mock_channel)
+        await gateway.start()
+        await gateway.stop()
+        assert calls == ["resume", "checkpoint"]
+
+    @pytest.mark.asyncio
     async def test_start_registers_channels(self, gateway: Gateway, mock_channel: MockChannel):
         gateway.register_channel(mock_channel)
         await gateway.start()
@@ -223,6 +242,80 @@ class TestBackgroundNotifications:
 
 
 class TestAgentRunner:
+    @pytest.mark.asyncio
+    async def test_stop_bypasses_blocked_delta_delivery(self, gateway):
+        from ggbot.command.router import CommandRouter
+
+        entered, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class SlowChannel(MockChannel):
+            async def send_delta(self, message):
+                entered.set()
+                await release.wait()
+                await super().send_delta(message)
+
+        channel = SlowChannel()
+        async def run_once(inbound, reply):
+            assert inbound.text == "/stop"
+            stopped.set()
+            await reply(OutboundMessage(text="stopped"))
+
+        gateway.agent_loop.command_router = CommandRouter()
+        gateway.agent_loop.command_router.register_priority("stop", run_once)
+        gateway.agent_loop.run_once = run_once
+        gateway.register_channel(channel)
+        await gateway.start()
+        gateway._delta_buffers["mock:c1"] = "earlier stream"
+        flushing = asyncio.create_task(gateway._flush_delta("mock:c1"))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(gateway.publish(InboundMessage(
+                text="/stop", channel="mock", chat_id="c1",
+            )), 1)
+            assert stopped.is_set()
+            assert not flushing.done()
+            assert not release.is_set()
+            assert channel.sent[-1].text == "stopped"
+        finally:
+            release.set()
+            await flushing
+            await gateway.stop()
+
+    @pytest.mark.asyncio
+    async def test_stop_bypasses_blocked_session_queue(self, gateway, mock_channel):
+        from ggbot.command.router import CommandRouter
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def run_once(inbound, reply):
+            if inbound.text == "/stop":
+                stopped.set()
+                await reply(OutboundMessage(text="stopped"))
+            else:
+                started.set()
+                await release.wait()
+
+        gateway.agent_loop.command_router = CommandRouter()
+        gateway.agent_loop.command_router.register_priority("stop", run_once)
+        gateway.agent_loop.run_once = run_once
+        gateway.register_channel(mock_channel)
+        await gateway.start()
+        try:
+            await gateway.publish(InboundMessage(text="long work", channel="mock", chat_id="c1"))
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await asyncio.wait_for(gateway.publish(InboundMessage(
+                text="/stop", channel="mock", chat_id="c1",
+            )), timeout=1)
+            assert stopped.is_set()
+            assert not release.is_set()
+            assert mock_channel.sent[-1].text == "stopped"
+            assert mock_channel.sent[-1].session_key == "mock:c1"
+        finally:
+            release.set()
+            await gateway.stop()
+
     @pytest.mark.asyncio
     async def test_runs_agent_loop(self, gateway: Gateway, mock_channel: MockChannel):
         gateway.register_channel(mock_channel)

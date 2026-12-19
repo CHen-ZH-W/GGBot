@@ -10,14 +10,18 @@ Supports:
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
+
+from ggbot import deepseek
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -26,6 +30,7 @@ from pydantic.alias_generators import to_camel
 DEFAULT_CONFIG_DIR = Path.home() / ".ggbot"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "config.json"
 DEFAULT_WORKSPACE = DEFAULT_CONFIG_DIR / "workspace"
+DEFAULT_MODELS_DIR = DEFAULT_CONFIG_DIR / "models"
 
 ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
 
@@ -43,14 +48,6 @@ class AgentConfig(BaseModel):
     )
 
     name: str = "default"
-    system_prompt: str = Field(
-        default=(
-            "You are ggbot, a local research-oriented personal AI assistant. "
-            "Help with papers, notes, retrieval, monitoring, and careful analysis. "
-            "回答用中文。不要展示内部思考过程，只输出结论、依据和必要说明。"
-        ),
-        alias="systemPrompt",
-    )
     max_iterations: int = Field(default=10, alias="maxIterations")
     temperature: float = 0.7
     title_model: str | None = Field(default=None, alias="titleModel")
@@ -81,6 +78,56 @@ class ProviderConfig(BaseModel):
     base_url: str | None = Field(default=None, alias="baseUrl")
     model: str = "gpt-4o-mini"
     timeout: int = 60
+    thinking: Literal["enabled", "disabled"] | None = None
+    reasoning_effort: Literal["low", "high", "max"] | None = None
+
+    @field_validator("thinking", mode="before")
+    @classmethod
+    def read_thinking_mode(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "type" in value:
+            return value["type"]
+        return value
+
+    @model_validator(mode="after")
+    def resolve_deepseek(self) -> "ProviderConfig":
+        if self.name.lower() == "deepseek" and self.base_url is None:
+            self.base_url = deepseek.BASE_URL
+        official = deepseek.official(self.base_url)
+        if (official or self.name.lower() == "deepseek") and "api_key" not in self.model_fields_set:
+            # Never inherit a credential from an unrelated provider.
+            self.api_key = None
+        if not official:
+            return self
+        if "model" not in self.model_fields_set:
+            self.model = deepseek.FLASH
+        if self.thinking is None:
+            self.thinking = "disabled" if self.model == "deepseek-chat" else "enabled"
+        self.model = deepseek.canonical(self.model)
+        self.reasoning_effort = self.reasoning_effort or deepseek.DEFAULT_EFFORT
+        return self
+
+    def model_id(self, model: str) -> str:
+        return deepseek.canonical(model) if deepseek.official(self.base_url) else model
+
+    @property
+    def model_ids(self) -> list[str]:
+        ids = [self.model_id(self.model)]
+        if deepseek.official(self.base_url):
+            ids.extend(key for key in deepseek.MODELS if key not in ids)
+        return ids
+
+    def model_catalog(self) -> list[dict[str, Any]]:
+        return [
+            deepseek.describe(model)
+            if deepseek.official(self.base_url) and model in deepseek.MODELS
+            else {"id": model, "owned_by": self.name}
+            for model in self.model_ids
+        ]
+
+
+def default_chat_provider() -> ProviderConfig:
+    # Resolve the DeepSeek credential at request setup, never from another provider.
+    return ProviderConfig(name="deepseek", api_key=None)
 
 
 class ToolConfig(BaseModel):
@@ -91,7 +138,7 @@ class ToolConfig(BaseModel):
         alias_generator=to_camel,
     )
 
-    enabled: list[str] = Field(default_factory=lambda: ["file", "shell"])
+    enabled: list[str] = Field(default_factory=lambda: ["file", "shell", "web"])
     workspace: str | None = Field(default=None, alias="workspace")
     shell_allowlist: list[str] = Field(
         default_factory=list,
@@ -153,6 +200,7 @@ class ApiConfig(BaseModel):
         alias="corsOrigins",
     )
     auth_token: str | None = Field(default=None, alias="authToken")
+    allowed_hosts: list[str] = Field(default_factory=list, alias="allowedHosts")
 
 
 class ResearchConfig(BaseModel):
@@ -183,6 +231,18 @@ class ResearchConfig(BaseModel):
     vector_store_path: str | None = Field(default=None, alias="vectorStorePath")
     rerank_method: str = Field(default="none", alias="rerankMethod")
     rerank_top_k: int = Field(default=20, alias="rerankTopK")
+    pdf_parser: Literal["mineru", "legacy"] = "mineru"
+    structured_chunk_tokens: int = Field(default=512, ge=32)
+    structured_overlap_tokens: int = Field(default=128, ge=0)
+    document_processing_python: str | None = None
+    mineru_pipeline_path: str | None = None
+    mineru_device: Literal["auto", "gpu", "cpu"] = "auto"
+    mineru_vulkan_wrapper: str | None = None
+    structured_tokenizer_path: str | None = None
+    colpali_enabled: bool = True
+    colpali_model: str = "vidore/colpali-v1.3-hf"
+    colpali_revision: str = "133a9eb02947310513f52f8f0d39d622e0eab8dc"
+    colpali_device: str = "auto"
     multimodal_enabled: bool = Field(default=False, alias="multimodalEnabled")
     image_caption_model: str | None = Field(default=None, alias="imageCaptionModel")
     metadata_model_enabled: bool = Field(default=True, alias="metadataModelEnabled")
@@ -226,6 +286,16 @@ class ResearchConfig(BaseModel):
         default=300.0,
         alias="backgroundRetryMaxSeconds",
     )
+
+    @model_validator(mode="after")
+    def validate_structured_overlap(self) -> "ResearchConfig":
+        if self.structured_overlap_tokens >= self.structured_chunk_tokens:
+            # Older configurations could set a small chunk size and inherit 32.
+            if "structured_overlap_tokens" not in self.model_fields_set and self.structured_chunk_tokens > 32:
+                self.structured_overlap_tokens = 32
+            else:
+                raise ValueError("structuredOverlapTokens must be smaller than structuredChunkTokens")
+        return self
 
 
 class GatewayConfig(BaseModel):
@@ -271,13 +341,23 @@ class GGBotConfig(BaseModel):
 
     agents: AgentConfig = Field(default_factory=AgentConfig)
     providers: list[ProviderConfig] = Field(
-        default_factory=lambda: [ProviderConfig()],
+        default_factory=lambda: [default_chat_provider()],
     )
     tools: ToolConfig = Field(default_factory=ToolConfig)
     channels: ChannelConfig = Field(default_factory=ChannelConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     research: ResearchConfig = Field(default_factory=ResearchConfig)
+
+    @model_validator(mode="after")
+    def apply_model_window(self) -> "GGBotConfig":
+        if ("provider_context_tokens" not in self.gateway.model_fields_set
+                and self.providers and all(
+                    deepseek.official(p.base_url) and p.model in deepseek.MODELS
+                    for p in self.providers
+                )):
+            self.gateway.provider_context_tokens = deepseek.CONTEXT_WINDOW
+        return self
 
     # Computed property for workspace path
     @property
@@ -300,7 +380,7 @@ class GGBotConfig(BaseModel):
     def default_provider(self) -> ProviderConfig:
         """Return the first provider as the default."""
         if not self.providers:
-            return ProviderConfig()
+            return default_chat_provider()
         return self.providers[0]
 
     @property
@@ -339,10 +419,10 @@ def load_config(path: str | Path | None = None) -> GGBotConfig:
     If *path* is None, uses ~/.ggbot/config.json.
     If the file doesn't exist, returns default configuration.
     """
-    config_path = Path(path) if path else DEFAULT_CONFIG_PATH
+    config_path = Path(path).expanduser() if path else DEFAULT_CONFIG_PATH
 
     if not config_path.exists():
-        return GGBotConfig()
+        return generate_default_config()
 
     with open(config_path, encoding="utf-8") as f:
         raw = json.load(f)
@@ -352,22 +432,27 @@ def load_config(path: str | Path | None = None) -> GGBotConfig:
     return GGBotConfig.model_validate(substituted)
 
 
+def _write_config(path: Path, data: dict[str, Any], *, overwrite: bool) -> Path:
+    """Publish a complete, owner-only file. A concurrent first launch must not overwrite it."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".ggbot-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        if overwrite:
+            os.replace(name, path)
+        else:
+            os.link(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return path
+
+
 def save_config(config: GGBotConfig, path: str | Path | None = None) -> Path:
-    """Save configuration to a JSON file.
-
-    Creates parent directories if needed.
-    Returns the path written.
-    """
-    config_path = Path(path) if path else DEFAULT_CONFIG_PATH
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Dump with snake_case keys for consistency on disk
-    data = config.model_dump(by_alias=False, exclude_none=False)
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-
-    return config_path
+    """Save every setting, including custom options outside the starter file."""
+    target = Path(path).expanduser() if path else DEFAULT_CONFIG_PATH
+    return _write_config(target, config.model_dump(), overwrite=True)
 
 
 # ---------------------------------------------------------------------------
@@ -380,33 +465,40 @@ def generate_default_config() -> GGBotConfig:
     return GGBotConfig()
 
 
-def write_default_config(config_path: str | Path | None = None) -> Path:
-    """Write a default config file for the user.
+def _starter_settings(config: GGBotConfig) -> dict[str, Any]:
+    """Expose everyday controls without freezing every compatibility option on disk."""
+    return config.model_dump(include={
+        "providers": {"__all__": {
+            "name", "model", "base_url", "api_key", "thinking", "reasoning_effort",
+        }},
+        "agents": {"max_iterations", "temperature"},
+        "tools": {"workspace", "enabled"},
+        "api": {"host", "port"},
+        "research": {
+            "enabled", "pdf_parser", "document_processing_python",
+            "structured_chunk_tokens", "structured_overlap_tokens",
+            "colpali_enabled", "colpali_model",
+            "embedding_provider", "embedding_model", "embedding_dimensions",
+            "vector_store_provider", "retrieval_mode", "rerank_method",
+            "conversation_memory_enabled",
+        },
+    })
 
-    Creates ~/.ggbot/config.json (or the specified path) with defaults.
-    Prompts interactively for the provider API key if stdin is a tty.
-    Returns the path written.
-    """
-    target = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
 
+def write_default_config(
+    config_path: str | Path | None = None, *, overwrite: bool = False,
+) -> Path:
+    """Create the same portable research configuration for setup and first launch."""
+    target = Path(config_path).expanduser() if config_path else DEFAULT_CONFIG_PATH
+    if not overwrite and target.exists():
+        raise FileExistsError(target)
     config = generate_default_config()
-
-    # Interactive prompt for API key if terminal
-    if os.isatty(0):
-        api_key = os.environ.get("OPENROUTER_API_KEY", "")
-        if not api_key:
-            try:
-                api_key = input(
-                    "Enter your LLM API key (or set OPENROUTER_API_KEY env var): "
-                ).strip()
-            except EOFError:
-                api_key = ""
-        if api_key:
-            if config.providers:
-                config.providers[0].api_key = api_key
-            else:
-                config.providers.append(ProviderConfig(api_key=api_key))
-
-    written = save_config(config, target)
-    return written
+    if os.isatty(0) and not os.environ.get("DEEPSEEK_API_KEY"):
+        try:
+            key = getpass.getpass(
+                "DeepSeek API key (saved in the config, Enter to skip): "
+            ).strip()
+        except EOFError:
+            key = ""
+        config.default_provider.api_key = key or None
+    return _write_config(target, _starter_settings(config), overwrite=overwrite)

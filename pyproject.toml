@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.0",
     "httpx>=0.24",
+    "markdown-it-py>=3",
     "tenacity>=8.0",
     "jsonschema>=4.0",
     "fastapi>=0.100",
@@ -19,18 +20,20 @@ dependencies = [
     "PyYAML>=6.0",
     "feedparser>=6.0",
     "pypdf>=4.0",
+    "sentence-transformers>=2.7",
+    "chromadb>=0.5",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "build>=1.0",
+    "setuptools>=61.0",
+    "wheel",
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
     "respx>=0.20",
 ]
-rag = [
-    "sentence-transformers>=2.7",
-    "chromadb>=0.5",
-]
+rag = []
 pdf = [
     "markitdown>=0.1",
     "PyMuPDF>=1.24",

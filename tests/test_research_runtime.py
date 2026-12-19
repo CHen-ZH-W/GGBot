@@ -11,8 +11,40 @@ from ggbot.cron import CronManager
 from ggbot.research.runtime import (
     _notify_paper_batch_completion,
     _register_conversation_memory,
+    _register_paper_tools,
     _remove_default_watcher_cron,
 )
+
+
+def test_local_hash_runtime_ingests_and_searches_without_semantic_models(tmp_path: Path, monkeypatch):
+    import builtins
+    from ggbot.config import GGBotConfig
+    from ggbot.tools.registry import ToolRegistry
+
+    original_import = builtins.__import__
+
+    def no_optional_models(name, *args, **kwargs):
+        if name.split(".")[0] in {"sentence_transformers", "chromadb"}:
+            raise AssertionError("Local hash retrieval must not load a semantic model or Chroma")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_optional_models)
+    config = GGBotConfig.model_validate({"tools": {"workspace": str(tmp_path)}})
+    config.research.embedding_provider = "local_hash"
+    config.research.vector_store_provider = "local_jsonl"
+    config.research.metadata_model_enabled = False
+    gateway = SimpleNamespace(agent_loop=SimpleNamespace(
+        config=config, tool_registry=ToolRegistry(), provider=None,
+    ))
+    _register_paper_tools(gateway, tmp_path, config)
+
+    async def run():
+        await gateway._rag_client.ingest_text("Offline retrieval works.", document_id="offline")
+        return await gateway._rag_client.search("retrieval")
+
+    hits = asyncio.run(run())
+    assert [hit.document_id for hit in hits] == ["offline"]
+    assert gateway._paper_batch_ingest_service is not None
 
 
 class DummyGateway:

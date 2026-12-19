@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from ggbot.bus.events import ToolResult
-from ggbot.research.workflows.agent_team import AgentTeamResearchWorker, DeepResearchAgentTeam
-from ggbot.research.workflows.memory_writer import VerifiedMemoryWriter
-from ggbot.research.workflows.reporting import ReportWriter, writer_claim_pool
-from ggbot.research.workflows.scheduler import DAGScheduler
-from ggbot.research.workflows.verifier import ClaimEvidenceVerifier
-from ggbot.research.workflows.worker import PaperRAGResearchWorker
+from ggbot.research.workflows.agent_team import DeepResearchAgentTeam
+from ggbot.research.workflows.reporting import writer_claim_pool
+from ggbot.research.workflows.service import DeepResearchService
 from ggbot.research.workflows.workspace import DeepResearchWorkspace
 from ggbot.tools.base import Tool, ToolContext
 
@@ -63,37 +61,44 @@ class DeepResearchContextTool(Tool):
             return _result(self.name, str(exc), error=True)
 
 
-class DeepResearchPlanSaveTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
+class _RunWriteTool(Tool):
+    """One validated write to a specific workspace operation, fixed at registration."""
 
-    @property
-    def name(self) -> str:
-        return "deepresearch_plan_save"
+    exclusive = True
 
-    @property
-    def description(self) -> str:
-        return (
-            "Save the structured ResearchBrief and initial dynamic DAG for a Deep Research run. "
-            "Use this before running worker tasks."
-        )
+    def __init__(self, write: Callable[[str, dict[str, Any]], dict[str, Any]]) -> None:
+        self._write = write
+
+    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        data = dict(arguments)
+        run_id = data.pop("run_id", "")
+        try:
+            return _result(self.name, self._write(run_id, data))
+        except (TypeError, ValueError) as exc:
+            return _result(self.name, str(exc), error=True)
+
+
+def _task_fields() -> dict[str, Any]:
+    return {
+        "task_id": {"type": "string"},
+        "question": {"type": "string"},
+        "task_type": {"type": "string", "enum": sorted(DeepResearchWorkspace.TASK_TYPES)},
+        "dependencies": {"type": "array", "items": {"type": "string"}},
+        "required_evidence": {"type": "array", "items": {"type": "string"}},
+        "source_priority": {"type": "array", "items": {"type": "string"}},
+        "priority": {"type": "integer", "minimum": 1, "maximum": 5},
+    }
+
+
+class DeepResearchPlanSaveTool(_RunWriteTool):
+    name = "deepresearch_plan_save"
+    description = "Save the research brief and initial DAG before running workers."
 
     @property
     def parameters(self) -> dict[str, Any]:
         task_schema = {
             "type": "object",
-            "properties": {
-                "task_id": {"type": "string"},
-                "question": {"type": "string"},
-                "task_type": {
-                    "type": "string",
-                    "enum": sorted(DeepResearchWorkspace.TASK_TYPES),
-                },
-                "dependencies": {"type": "array", "items": {"type": "string"}},
-                "required_evidence": {"type": "array", "items": {"type": "string"}},
-                "source_priority": {"type": "array", "items": {"type": "string"}},
-                "priority": {"type": "integer", "minimum": 1, "maximum": 5},
-            },
+            "properties": _task_fields(),
             "required": ["question"],
         }
         return {
@@ -107,33 +112,10 @@ class DeepResearchPlanSaveTool(Tool):
             "required": ["run_id", "tasks"],
         }
 
-    @property
-    def exclusive(self) -> bool:
-        return True
 
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            run_id = str(arguments["run_id"])
-            data = dict(arguments)
-            data.pop("run_id", None)
-            return _result(self.name, self.store.save_plan(run_id, data))
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class DeepResearchTaskUpdateTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "deepresearch_task_update"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Update a Deep Research DAG task, including dynamic补检 tasks inserted during repair."
-        )
+class DeepResearchTaskUpdateTool(_RunWriteTool):
+    name = "deepresearch_task_update"
+    description = "Update one DAG task, including follow-up searches created during repair."
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -141,13 +123,7 @@ class DeepResearchTaskUpdateTool(Tool):
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
-                "task_id": {"type": "string"},
-                "question": {"type": "string"},
-                "task_type": {"type": "string", "enum": sorted(DeepResearchWorkspace.TASK_TYPES)},
-                "dependencies": {"type": "array", "items": {"type": "string"}},
-                "required_evidence": {"type": "array", "items": {"type": "string"}},
-                "source_priority": {"type": "array", "items": {"type": "string"}},
-                "priority": {"type": "integer", "minimum": 1, "maximum": 5},
+                **_task_fields(),
                 "status": {"type": "string", "enum": ["pending", "running", "completed", "failed", "blocked"]},
                 "summary": {"type": "string"},
                 "notes": {"type": "string"},
@@ -155,19 +131,6 @@ class DeepResearchTaskUpdateTool(Tool):
             },
             "required": ["run_id", "task_id"],
         }
-
-    @property
-    def exclusive(self) -> bool:
-        return True
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            run_id = str(arguments["run_id"])
-            data = dict(arguments)
-            data.pop("run_id", None)
-            return _result(self.name, self.store.update_task(run_id, data))
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
 
 
 class DeepResearchSchedulerStatusTool(Tool):
@@ -204,131 +167,55 @@ class DeepResearchSchedulerStatusTool(Tool):
             return _result(self.name, str(exc), error=True)
 
 
-class DeepResearchSchedulerRunReadyTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
+class _WorkflowTool(Tool):
+    exclusive = True
 
-    @property
-    def name(self) -> str:
-        return "deepresearch_scheduler_run_ready"
+    def __init__(self, service: DeepResearchService) -> None:
+        self.service = service
 
-    @property
-    def description(self) -> str:
-        return (
-            "Run the current Deep Research DAG ready frontier with the local paper-RAG Research Worker. "
-            "The worker only returns EvidencePackage data; it does not write the final report."
-        )
+
+class DeepResearchRunReadyTool(_WorkflowTool):
+    name = "deepresearch_run_ready"
+    description = (
+        "Run one ready DAG wave. local_rag retrieves paper evidence locally. "
+        "agent_team, when available, makes bounded worker LLM calls. Neither writes the report."
+    )
 
     @property
     def parameters(self) -> dict[str, Any]:
+        modes = ["local_rag"]
+        if self.service.agent_team is not None:
+            modes.append("agent_team")
         return {
-            "type": "object",
-            "properties": {"run_id": {"type": "string"}},
-            "required": ["run_id"],
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                "run_id": {"type": "string", "minLength": 1},
+                "mode": {"type": "string", "enum": modes},
+            },
+            "required": ["run_id", "mode"],
         }
-
-    @property
-    def exclusive(self) -> bool:
-        return True
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
-            run_id = str(arguments["run_id"])
-            run = self.store.get_run(run_id)
-            if run is None:
-                raise ValueError("deep research run not found")
-            budget = dict(run.get("budget", {}))
-            scheduler_state = dict(run.get("scheduler", {}))
-            scheduler = DAGScheduler(
-                self.store,
-                PaperRAGResearchWorker(self.store.rag_client),
-                max_concurrency=int(budget.get("max_workers", 4)),
-                node_timeout_seconds=float(scheduler_state.get("node_timeout_seconds", 180)),
-                max_retries=int(scheduler_state.get("max_retries", 1)),
+            run_id = arguments["run_id"]
+            mode = arguments.get("mode")
+            if mode not in {"local_rag", "agent_team"}:
+                raise ValueError("Specify mode=local_rag or mode=agent_team")
+            results = await self.service.run_research_tasks(
+                run_id, max_waves=1, use_agent_team=mode == "agent_team",
             )
-            results = await scheduler.run_ready_tasks(run_id)
             return _result(self.name, {
-                "run_id": run_id,
+                "run_id": run_id, "mode": mode,
                 "results": [result.to_dict() for result in results],
-                "scheduler": self.store.scheduler_snapshot(run_id),
+                "scheduler": self.service.workspace.scheduler_snapshot(run_id),
             })
         except (TypeError, ValueError) as exc:
             return _result(self.name, str(exc), error=True)
 
 
-class DeepResearchAgentTeamRunReadyTool(Tool):
-    def __init__(
-        self,
-        workspace: DeepResearchWorkspace,
-        agent_team: DeepResearchAgentTeam,
-    ) -> None:
-        self.store = workspace
-        self.agent_team = agent_team
-
-    @property
-    def name(self) -> str:
-        return "deepresearch_agent_team_run_ready"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Run the current ready Deep Research DAG frontier by spawning one bounded LLM "
-            "Worker Agent per ready task. Each Worker Agent receives only worker-safe tools "
-            "and must persist evidence/claims through structured Deep Research tools."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {"run_id": {"type": "string"}},
-            "required": ["run_id"],
-        }
-
-    @property
-    def exclusive(self) -> bool:
-        return True
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            run_id = str(arguments["run_id"])
-            run = self.store.get_run(run_id)
-            if run is None:
-                raise ValueError("deep research run not found")
-            budget = dict(run.get("budget", {}))
-            scheduler_state = dict(run.get("scheduler", {}))
-            scheduler = DAGScheduler(
-                self.store,
-                AgentTeamResearchWorker(self.agent_team),
-                max_concurrency=int(budget.get("max_workers", 4)),
-                node_timeout_seconds=float(scheduler_state.get("node_timeout_seconds", 180)),
-                max_retries=int(scheduler_state.get("max_retries", 1)),
-            )
-            results = await scheduler.run_ready_tasks(run_id)
-            return _result(self.name, {
-                "run_id": run_id,
-                "results": [result.to_dict() for result in results],
-                "scheduler": self.store.scheduler_snapshot(run_id),
-                "agent_team": True,
-            })
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class DeepResearchEvidenceRecordTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "deepresearch_evidence_record"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Record a traceable evidence snippet for a Deep Research task or claim. "
-            "Evidence must include the exact span used, source identity, and page/section when available."
-        )
+class DeepResearchEvidenceRecordTool(_RunWriteTool):
+    name = "deepresearch_evidence_record"
+    description = "Record an exact source span with its identity, citation and available page or section."
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -338,6 +225,7 @@ class DeepResearchEvidenceRecordTool(Tool):
                 "run_id": {"type": "string"},
                 "task_id": {"type": "string"},
                 "claim_id": {"type": "string"},
+                "evidence_id": {"type": "string", "minLength": 1},
                 "source_id": {"type": "string"},
                 "chunk_id": {"type": "string"},
                 "source_type": {"type": "string"},
@@ -359,34 +247,10 @@ class DeepResearchEvidenceRecordTool(Tool):
             "required": ["run_id", "evidence_span"],
         }
 
-    @property
-    def exclusive(self) -> bool:
-        return True
 
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            run_id = str(arguments["run_id"])
-            data = dict(arguments)
-            data.pop("run_id", None)
-            return _result(self.name, self.store.record_evidence(run_id, data))
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class DeepResearchClaimRecordTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "deepresearch_claim_record"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Record an atomic Deep Research claim linked to evidence. Claims must be one of "
-            "reported_fact, comparative_synthesis, research_hypothesis, or experiment_recommendation."
-        )
+class DeepResearchClaimRecordTool(_RunWriteTool):
+    name = "deepresearch_claim_record"
+    description = "Link one atomic claim to evidence. Label untested hypotheses explicitly."
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -407,33 +271,10 @@ class DeepResearchClaimRecordTool(Tool):
             "required": ["run_id", "statement", "claim_type"],
         }
 
-    @property
-    def exclusive(self) -> bool:
-        return True
 
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            run_id = str(arguments["run_id"])
-            data = dict(arguments)
-            data.pop("run_id", None)
-            return _result(self.name, self.store.record_claim(run_id, data))
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class DeepResearchVerificationRecordTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "deepresearch_verification_record"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Record deterministic, semantic, and optional Red-Blue verification for a Deep Research claim."
-        )
+class DeepResearchVerificationRecordTool(_RunWriteTool):
+    name = "deepresearch_verification_record"
+    description = "Record a review decision and optional Red-Blue findings for one claim."
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -454,25 +295,8 @@ class DeepResearchVerificationRecordTool(Tool):
             "required": ["run_id", "claim_id", "status"],
         }
 
-    @property
-    def exclusive(self) -> bool:
-        return True
 
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            run_id = str(arguments["run_id"])
-            data = dict(arguments)
-            data.pop("run_id", None)
-            return _result(self.name, self.store.record_verification(run_id, data))
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class DeepResearchVerifyClaimsTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
-        self.verifier = ClaimEvidenceVerifier()
-
+class DeepResearchVerifyClaimsTool(_WorkflowTool):
     @property
     def name(self) -> str:
         return "deepresearch_verify_claims"
@@ -480,9 +304,8 @@ class DeepResearchVerifyClaimsTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Run deterministic Claim-Evidence verification for open Deep Research claims. "
-            "Checks evidence links, primary paper sources, traceable citations, comparison context, "
-            "conflicts, risk score, and optional Red-Blue repair decisions."
+            "Verify claims against source text and citations, with optional Red-Blue review "
+            "and repair tasks. Interpretations need independent model review."
         )
 
     @property
@@ -498,62 +321,9 @@ class DeepResearchVerifyClaimsTool(Tool):
             "required": ["run_id"],
         }
 
-    @property
-    def exclusive(self) -> bool:
-        return True
-
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
-            run_id = str(arguments["run_id"])
-            run = self.store.get_run(run_id)
-            if run is None:
-                raise ValueError("deep research run not found")
-            claim_ids = _str_list(arguments.get("claim_ids"))
-            results = self.verifier.verify_run(
-                run,
-                claim_ids=claim_ids or None,
-                include_red_blue=bool(arguments.get("include_red_blue", True)),
-            )
-            claims_by_id = {
-                str(claim.get("claim_id", "")): claim
-                for claim in run.get("claims", [])
-            }
-            records = [
-                self.store.record_verification(run_id, result.as_record())
-                for result in results
-            ]
-            inserted_repair_tasks = []
-            repair_insert_error = ""
-            if bool(arguments.get("create_repair_tasks", False)):
-                repair_tasks = []
-                for result in results:
-                    claim = claims_by_id.get(result.claim_id, {})
-                    for query in result.repair_queries[:2]:
-                        task: dict[str, Any] = {
-                            "question": f"补检 claim {result.claim_id}: {query}",
-                            "task_type": "counter_evidence",
-                            "repair_for_claim_id": result.claim_id,
-                            "source_priority": ["paper_library_rag", "academic_search", "web_search"],
-                        }
-                        task_id = str(claim.get("task_id", "")).strip()
-                        if task_id:
-                            task["dependencies"] = [task_id]
-                        repair_tasks.append(task)
-                if repair_tasks:
-                    try:
-                        inserted_repair_tasks = self.store.insert_repair_tasks(
-                            run_id,
-                            repair_tasks,
-                            default_dependency="",
-                        )
-                    except ValueError as exc:
-                        repair_insert_error = str(exc)
-            return _result(self.name, {
-                "run_id": run_id,
-                "verified": records,
-                "inserted_repair_tasks": inserted_repair_tasks,
-                "repair_insert_error": repair_insert_error,
-            })
+            return _result(self.name, await self.service.verify_claims(**arguments))
         except (TypeError, ValueError) as exc:
             return _result(self.name, str(exc), error=True)
 
@@ -569,9 +339,7 @@ class DeepResearchVerifiedClaimPoolTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Return the restricted writer-facing claim pool: supported claims, revised partially "
-            "supported claims, explicitly tentative hypotheses, unresolved dispute summaries, and "
-            "their accepted traceable evidence."
+            "Get supported or revised claims, tentative hypotheses, disputes and accepted evidence for writing."
         )
 
     @property
@@ -596,62 +364,45 @@ class DeepResearchVerifiedClaimPoolTool(Tool):
             return _result(self.name, str(exc), error=True)
 
 
-class DeepResearchDraftReportTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
-        self.writer = ReportWriter()
-
-    @property
-    def name(self) -> str:
-        return "deepresearch_draft_report"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Draft the final Chinese Markdown report from the restricted verified claim pool. "
-            "The report includes traceable claim/evidence markers and excludes rejected claim text."
-        )
+class DeepResearchReportTool(_WorkflowTool):
+    name = "deepresearch_report"
+    description = (
+        "Preview or finish a verified Chinese Markdown report. A supplied final_report "
+        "is kept separately as an unverified draft."
+    )
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {
-            "type": "object",
+            "type": "object", "additionalProperties": False,
             "properties": {
-                "run_id": {"type": "string"},
-                "finish": {"type": "boolean"},
+                "run_id": {"type": "string", "minLength": 1},
+                "action": {"type": "string", "enum": ["preview", "finish"]},
                 "status": {"type": "string", "enum": ["completed", "failed", "needs_repair"]},
+                "final_report": {"type": "string"},
+                "unresolved_questions": {"type": "array", "items": {"type": "string"}},
+                "next_actions": {"type": "array", "items": {"type": "string"}},
             },
-            "required": ["run_id"],
+            "required": ["run_id", "action"],
+            "if": {"properties": {"action": {"const": "finish"}}},
+            "then": {"required": ["status"]},
+            "else": {"maxProperties": 2},
         }
-
-    @property
-    def exclusive(self) -> bool:
-        return True
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
-            run_id = str(arguments["run_id"])
-            run = self.store.get_run(run_id)
-            if run is None:
-                raise ValueError("deep research run not found")
-            draft = self.writer.draft(run)
-            if bool(arguments.get("finish", False)):
-                draft["finished_run"] = self.store.finish_run(run_id, {
-                    "status": str(arguments.get("status", "completed")),
-                    "summary": draft["summary"],
-                    "final_report": draft["final_report"],
-                    "unresolved_questions": draft["unresolved_questions"],
-                    "next_actions": draft["next_actions"],
-                })
-            return _result(self.name, draft)
+            data = dict(arguments)
+            action = data.pop("action", None)
+            if action == "preview" and set(data) == {"run_id"}:
+                return _result(self.name, self.service.draft_report(**data))
+            if action == "finish" and "status" in data:
+                return _result(self.name, self.service.draft_report(finish=True, **data))
+            raise ValueError("Use preview with only run_id or finish with an explicit status")
         except (TypeError, ValueError) as exc:
             return _result(self.name, str(exc), error=True)
 
 
-class DeepResearchMemoryWritebackTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
-
+class DeepResearchMemoryWritebackTool(_WorkflowTool):
     @property
     def name(self) -> str:
         return "deepresearch_memory_writeback"
@@ -659,9 +410,8 @@ class DeepResearchMemoryWritebackTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Write verified Deep Research outputs into research memory. Only supported factual claims "
-            "become verified_knowledge; hypotheses are tentative; unresolved disputes become open questions "
-            "or conflict evidence."
+            "Write supported facts, tentative hypotheses and unresolved questions to memory. "
+            "Use dry_run to preview."
         )
 
     @property
@@ -677,65 +427,9 @@ class DeepResearchMemoryWritebackTool(Tool):
             "required": ["run_id"],
         }
 
-    @property
-    def exclusive(self) -> bool:
-        return True
-
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
-            if self.store.memory_store is None:
-                raise ValueError("research memory store is not configured")
-            run = self.store.get_run(str(arguments["run_id"]))
-            if run is None:
-                raise ValueError("deep research run not found")
-            writer = VerifiedMemoryWriter(self.store.memory_store)
-            return _result(self.name, writer.write_from_run(
-                run,
-                include_hypotheses=bool(arguments.get("include_hypotheses", True)),
-                include_open_questions=bool(arguments.get("include_open_questions", True)),
-                dry_run=bool(arguments.get("dry_run", False)),
-            ))
-        except (TypeError, ValueError) as exc:
-            return _result(self.name, str(exc), error=True)
-
-
-class DeepResearchFinishRunTool(Tool):
-    def __init__(self, workspace: DeepResearchWorkspace) -> None:
-        self.store = workspace
-
-    @property
-    def name(self) -> str:
-        return "deepresearch_finish_run"
-
-    @property
-    def description(self) -> str:
-        return "Finish a Deep Research run and save its final Chinese Markdown report."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "run_id": {"type": "string"},
-                "status": {"type": "string", "enum": ["completed", "failed", "needs_repair"]},
-                "summary": {"type": "string"},
-                "final_report": {"type": "string"},
-                "unresolved_questions": {"type": "array", "items": {"type": "string"}},
-                "next_actions": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["run_id", "status"],
-        }
-
-    @property
-    def exclusive(self) -> bool:
-        return True
-
-    async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        try:
-            run_id = str(arguments["run_id"])
-            data = dict(arguments)
-            data.pop("run_id", None)
-            return _result(self.name, self.store.finish_run(run_id, data))
+            return _result(self.name, self.service.write_memory(**arguments))
         except (TypeError, ValueError) as exc:
             return _result(self.name, str(exc), error=True)
 
@@ -771,31 +465,21 @@ def create_deepresearch_tools(
     workspace: DeepResearchWorkspace,
     *,
     agent_team: DeepResearchAgentTeam | None = None,
+    service: DeepResearchService | None = None,
 ) -> list[Tool]:
-    tools: list[Tool] = [
+    service = service or DeepResearchService(workspace, agent_team=agent_team)
+    return [
         DeepResearchContextTool(workspace),
-        DeepResearchPlanSaveTool(workspace),
-        DeepResearchTaskUpdateTool(workspace),
+        DeepResearchPlanSaveTool(workspace.save_plan),
+        DeepResearchTaskUpdateTool(workspace.update_task),
         DeepResearchSchedulerStatusTool(workspace),
-        DeepResearchSchedulerRunReadyTool(workspace),
-        DeepResearchEvidenceRecordTool(workspace),
-        DeepResearchClaimRecordTool(workspace),
-        DeepResearchVerificationRecordTool(workspace),
-        DeepResearchVerifyClaimsTool(workspace),
+        DeepResearchRunReadyTool(service),
+        DeepResearchEvidenceRecordTool(workspace.record_evidence),
+        DeepResearchClaimRecordTool(workspace.record_claim),
+        DeepResearchVerificationRecordTool(workspace.record_verification),
+        DeepResearchVerifyClaimsTool(service),
         DeepResearchVerifiedClaimPoolTool(workspace),
-        DeepResearchDraftReportTool(workspace),
-        DeepResearchMemoryWritebackTool(workspace),
-        DeepResearchFinishRunTool(workspace),
+        DeepResearchReportTool(service),
+        DeepResearchMemoryWritebackTool(service),
         DeepResearchRunListTool(workspace),
     ]
-    if agent_team is not None:
-        tools.insert(5, DeepResearchAgentTeamRunReadyTool(workspace, agent_team))
-    return tools
-
-
-def _str_list(value: Any) -> list[str]:
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    return []

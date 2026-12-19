@@ -5,16 +5,38 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import httpx
 
+from ggbot import config as app_config
 from ggbot.research.rag.local import LocalRAGStore
 
 DEFAULT_BGE_M3_MODEL = "BAAI/bge-m3"
 SUPPORTED_BGE_M3_PROVIDERS = {"bge_m3", "bge-m3", "sentence_transformers"}
 SUPPORTED_LOCAL_HASH_PROVIDERS = {"local", "local_hash", "local-hash", "hash"}
 DEFAULT_OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
+DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+
+def model_source(model: str, cache_folder: str | None = None) -> str:
+    """Prefer complete local model files unless a model or cache was explicitly selected."""
+    if cache_folder:
+        return model
+    if model == DEFAULT_BGE_M3_MODEL:
+        directory = app_config.DEFAULT_MODELS_DIR / "bge-m3"
+        required = ("config.json", "tokenizer.json", "modules.json", "1_Pooling/config.json")
+    elif model == DEFAULT_RERANKER_MODEL:
+        directory = app_config.DEFAULT_MODELS_DIR / "reranker"
+        required = ("config.json", "tokenizer.json", "tokenizer_config.json")
+    else:
+        return model
+    if all((directory / name).is_file() for name in required) and any(
+        (directory / name).is_file() for name in ("model.safetensors", "pytorch_model.bin")
+    ):
+        return str(directory)
+    return model
 
 
 class EmbeddingProvider(ABC):
@@ -94,11 +116,17 @@ class SentenceTransformersEmbeddingProvider(EmbeddingProvider):
         self.batch_size = batch_size
         self.normalize_embeddings = normalize_embeddings
         self._model: Any = None
+        self._model_lock = Lock()
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         return await asyncio.to_thread(self._embed_sync, texts)
 
     def _embed_sync(self, texts: list[str]) -> list[list[float]]:
+        # Index jobs and queries share a model and its tokenizer on this device.
+        with self._model_lock:
+            return self._encode(texts)
+
+    def _encode(self, texts: list[str]) -> list[list[float]]:
         if self._model is None:
             try:
                 from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
@@ -110,7 +138,7 @@ class SentenceTransformersEmbeddingProvider(EmbeddingProvider):
             kwargs: dict[str, Any] = {}
             if self.cache_folder:
                 kwargs["cache_folder"] = self.cache_folder
-            self._model = SentenceTransformer(self.model_name, **kwargs)
+            self._model = SentenceTransformer(model_source(self.model_name, self.cache_folder), **kwargs)
         vectors = self._model.encode(
             texts,
             batch_size=self.batch_size,
@@ -123,8 +151,8 @@ class SentenceTransformersEmbeddingProvider(EmbeddingProvider):
 
 def create_embedding_provider(config: Any) -> EmbeddingProvider:
     research = getattr(config, "research", None)
-    provider = getattr(research, "embedding_provider", "bge_m3") if research else "bge_m3"
-    provider = (provider or "bge_m3").lower()
+    provider = getattr(research, "embedding_provider", "local_hash") if research else "local_hash"
+    provider = (provider or "local_hash").lower()
     if provider in SUPPORTED_LOCAL_HASH_PROVIDERS:
         dimensions = getattr(research, "embedding_dimensions", 384) if research else 384
         return LocalHashEmbeddingProvider(dimensions=dimensions)

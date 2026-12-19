@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import Any
 
 from ggbot.research.watcher.sources import WatchItem
@@ -22,10 +23,18 @@ class RelevanceScorer:
     def __init__(self, profile: Any) -> None:
         """*profile* is a :class:`~ggbot.research.profile.ResearchProfile`."""
         self._profile = profile
-        # Pre-tokenize profile terms for fast matching
-        self._interest_tokens = self._tokenize_all(profile.interests)
-        self._keyword_tokens = self._tokenize_all(profile.keywords)
-        self._dislike_tokens = self._tokenize_all(profile.dislikes)
+        self._terms = None
+        self._refresh_terms()
+
+    def _refresh_terms(self) -> None:
+        terms = tuple(tuple(values) for values in (
+            self._profile.interests, self._profile.keywords, self._profile.dislikes
+        ))
+        if self._terms != terms:
+            self._interest_tokens, self._keyword_tokens, self._dislike_tokens = (
+                self._tokenize_all(list(values)) for values in terms
+            )
+            self._terms = terms
 
     # ------------------------------------------------------------------
     # Public API
@@ -37,42 +46,40 @@ class RelevanceScorer:
         *score* is clamped to [0.0, 1.0].  *reason* is a short
         human-readable explanation.
         """
-        title_tokens = self._tokenize(item.title)
-        abstract_tokens = self._tokenize(item.abstract)
-
+        self._refresh_terms()
         score = 0.0
         reasons: list[str] = []
 
         # Interest matches (title)
-        matched = title_tokens & self._interest_tokens
+        matched = self._matches(item.title, self._interest_tokens)
         if matched:
             inc = min(len(matched) * 0.3, 0.6)
             score += inc
             reasons.append(f"interest(title):{','.join(sorted(matched))}")
 
         # Keyword matches (title)
-        matched = title_tokens & self._keyword_tokens
+        matched = self._matches(item.title, self._keyword_tokens)
         if matched:
             inc = len(matched) * 0.2
             score += inc
             reasons.append(f"keyword(title):{','.join(sorted(matched))}")
 
         # Interest matches (abstract)
-        matched = abstract_tokens & self._interest_tokens
+        matched = self._matches(item.abstract, self._interest_tokens)
         if matched:
             inc = len(matched) * 0.15
             score += inc
             reasons.append(f"interest(abstract):{','.join(sorted(matched))}")
 
         # Keyword matches (abstract)
-        matched = abstract_tokens & self._keyword_tokens
+        matched = self._matches(item.abstract, self._keyword_tokens)
         if matched:
             inc = len(matched) * 0.1
             score += inc
             reasons.append(f"keyword(abstract):{','.join(sorted(matched))}")
 
         # Dislike penalty
-        disliked = title_tokens & self._dislike_tokens
+        disliked = self._matches(item.title, self._dislike_tokens)
         if disliked:
             score -= len(disliked) * 0.3
             reasons.append(f"dislike:{','.join(sorted(disliked))}")
@@ -96,12 +103,19 @@ class RelevanceScorer:
 
     @staticmethod
     def _tokenize(text: str) -> set[str]:
-        """Lowercase, strip punctuation, split on whitespace."""
+        """Keep Unicode words, including research terms without word spaces."""
         if not text:
             return set()
-        text = text.lower()
-        text = re.sub(r"[^a-z0-9\s]", "", text)
-        return set(text.split())
+        text = unicodedata.normalize("NFKC", text).casefold()
+        return set(re.findall(r"[^\W_]+", text))
+
+    @classmethod
+    def _matches(cls, text: str, terms: set[str]) -> set[str]:
+        normalized = unicodedata.normalize("NFKC", text).casefold()
+        words = cls._tokenize(normalized)
+        return {term for term in terms if term in words or (
+            re.search(r"[\u3400-\u9fff]", term) and term in normalized
+        )}
 
     @staticmethod
     def _tokenize_all(strings: list[str]) -> set[str]:

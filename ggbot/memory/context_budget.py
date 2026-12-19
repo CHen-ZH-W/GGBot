@@ -126,6 +126,7 @@ def sanitize_tool_protocol(messages: list[AgentMessage]) -> list[AgentMessage]:
                     content=f"Error: tool result for {tool_call.name} was lost.",
                     tool_call_id=tool_call.id,
                     name=tool_call.name,
+                    metadata={"is_error": True, "missing": True},
                 )
             )
 

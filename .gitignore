@@ -70,3 +70,6 @@ Thumbs.db
 
 # Local interview notes
 /GGbot-面试详解.md
+
+# Frontend dependencies
+node_modules/

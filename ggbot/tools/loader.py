@@ -1,29 +1,16 @@
-"""ToolLoader — discovers built-in and plugin tools.
-
-Built-in tools are imported directly from this package.
-Plugin tools are discovered via ``importlib.metadata.entry_points``
-under the group ``"ggbot.tools"``.
-"""
+"""Load configured built-in tools and construct the MCP client."""
 
 from __future__ import annotations
 
 import logging
-from importlib.metadata import entry_points
 from typing import Any
 
+from ggbot.config import ResearchConfig, ToolConfig
 from ggbot.tools.base import Tool
 from ggbot.tools.exec_tool import ExecTool
-from ggbot.tools.file_tool import (
-    ApplyPatchTool,
-    EditFileTool,
-    FindFilesTool,
-    GrepTool,
-    ListDirTool,
-    ReadFileTool,
-    WriteFileTool,
-)
+from ggbot.tools.file_tool import ApplyPatchTool, GrepTool, ListFilesTool, ReadFileTool
 from ggbot.tools.mcp_client import MCPClient, MCPServerSpec
-from ggbot.tools.web_tool import WebFetchTool, WebSearchTool
+from ggbot.tools.web_tool import WebDownloadTool, WebFetchTool, WebSearchTool
 
 logger = logging.getLogger(__name__)
 
@@ -33,79 +20,48 @@ logger = logging.getLogger(__name__)
 
 _BUILTIN_TOOLS: list[type[Tool]] = [
     ReadFileTool,
-    WriteFileTool,
-    EditFileTool,
     ApplyPatchTool,
-    ListDirTool,
-    FindFilesTool,
+    ListFilesTool,
     GrepTool,
     ExecTool,
     WebSearchTool,
     WebFetchTool,
+    WebDownloadTool,
 ]
 
 
-def load_builtin_tools() -> list[Tool]:
-    """Instantiate all built-in tools."""
+def load_builtin_tools(
+    config: ToolConfig | None = None, *, research: ResearchConfig | None = None,
+) -> list[Tool]:
+    """Instantiate only enabled tools. Named grants never expand to an entire group."""
+    config = config or ToolConfig()
     instances: list[Tool] = []
+    enabled = set(config.enabled)
+    retired = enabled & {"write_file", "edit_file", "list_dir", "find_files"}
+    if retired:
+        logger.warning("Retired tools ignored: %s. Review apply_patch and list_files grants.", sorted(retired))
     for cls in _BUILTIN_TOOLS:
         try:
-            instances.append(cls())
+            if cls is ExecTool:
+                tool = ExecTool(config)
+            elif cls is WebDownloadTool:
+                tool = WebDownloadTool(research)
+            else:
+                tool = cls()
+            group = (
+                "shell" if cls is ExecTool else
+                "web" if cls in (WebSearchTool, WebFetchTool, WebDownloadTool) else "file"
+            )
+            if group in enabled or tool.name in enabled:
+                instances.append(tool)
         except Exception:
             logger.exception("Failed to instantiate built-in tool %s", cls.__name__)
+    # Keep read-only browsing when the shell is unavailable or restricted.
+    # An explicit list_files grant always takes precedence over this default.
+    if ("list_files" not in enabled and not config.shell_allowlist
+            and any(tool.name == "exec" for tool in instances)):
+        instances = [tool for tool in instances if tool.name != "list_files"]
     return instances
-
-
-def load_plugin_tools() -> list[Tool]:
-    """Discover and instantiate tools from ``ggbot.tools`` entry points.
-
-    Each entry point should be a callable that returns either a single
-    ``Tool`` instance or a list / tuple of ``Tool`` instances.
-    """
-    instances: list[Tool] = []
-    try:
-        eps = entry_points(group="ggbot.tools")
-    except Exception:
-        # importlib.metadata.entry_points API changed across Python
-        # versions; fall back to the older style.
-        try:
-            all_eps = entry_points()
-            eps = all_eps.get("ggbot.tools", [])  # type: ignore[attr-defined]
-        except Exception:
-            logger.warning("Could not scan entry_points for ggbot.tools")
-            return instances
-
-    for ep in eps:
-        try:
-            factory = ep.load()
-            result = factory()
-            if isinstance(result, Tool):
-                instances.append(result)
-            elif isinstance(result, (list, tuple)):
-                for item in result:
-                    if isinstance(item, Tool):
-                        instances.append(item)
-                    else:
-                        logger.warning(
-                            "Entry point %s returned non-Tool item: %r", ep.name, item
-                        )
-            else:
-                logger.warning(
-                    "Entry point %s returned unexpected type: %r", ep.name, result
-                )
-        except Exception:
-            logger.exception("Failed to load tool plugin %s", ep.name)
-
-    return instances
-
-
-def load_all_tools() -> list[Tool]:
-    """Load built-in tools followed by plugin tools."""
-    builtins = load_builtin_tools()
-    plugins = load_plugin_tools()
-    # Plugins can override builtins by name if desired — here we keep both
-    # and let the caller (ToolRegistry) decide deduplication policy.
-    return builtins + plugins
 
 
 def build_mcp_client(config: Any) -> MCPClient | None:

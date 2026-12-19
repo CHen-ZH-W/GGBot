@@ -8,10 +8,12 @@ from pathlib import Path
 
 from ggbot.research.workflows import DeepResearchWorkspace, ReportWriter, create_deepresearch_tools
 from ggbot.tools.base import ToolContext
+from tests.research_helpers import seed_source
 
 
 def _workspace_with_verified_claims(tmp_path: Path) -> tuple[DeepResearchWorkspace, str, str]:
     workspace = DeepResearchWorkspace(tmp_path)
+    seed_source(workspace, "paper-1", "A report writer should preserve claim and evidence identifiers.")
     run = workspace.create_run({
         "objective": "Write a traceable Deep Research report.",
         "constraints": ["local paper RAG first"],
@@ -86,15 +88,30 @@ def test_report_writer_uses_verified_pool_and_traceable_citations(tmp_path: Path
     assert draft["unresolved_questions"]
 
 
-def test_draft_report_tool_can_finish_run(tmp_path: Path):
+def test_report_preview_is_read_only_and_finish_renders_once(tmp_path: Path, monkeypatch):
     workspace, run_id, evidence_id = _workspace_with_verified_claims(tmp_path)
     tool = next(
         item for item in create_deepresearch_tools(workspace)
-        if item.name == "deepresearch_draft_report"
+        if item.name == "deepresearch_report"
     )
 
+    renders = []
+    render = ReportWriter.draft
+
+    def observe(writer, run):
+        renders.append(run["run_id"])
+        return render(writer, run)
+
+    monkeypatch.setattr(ReportWriter, "draft", observe)
+    before = workspace.get_run(run_id)
+    preview = asyncio.run(tool.execute(
+        {"run_id": run_id, "action": "preview"}, ToolContext(tmp_path),
+    ))
+    assert not preview.is_error and workspace.get_run(run_id) == before
+    assert renders == [run_id]
+    renders.clear()
     result = asyncio.run(tool.execute(
-        {"run_id": run_id, "finish": True, "status": "completed"},
+        {"run_id": run_id, "action": "finish", "status": "completed"},
         ToolContext(workspace=tmp_path, channel="cli", session_key="cli:test"),
     ))
     payload = json.loads(result.output)
@@ -103,5 +120,7 @@ def test_draft_report_tool_can_finish_run(tmp_path: Path):
     assert result.is_error is False
     assert payload["used_evidence_ids"] == [evidence_id]
     assert payload["finished_run"]["status"] == "completed"
+    assert len(renders) == 1
+    assert payload["final_report"] == finished["final_report"]
     assert finished["final_report"].startswith("# Deep Research Report")
     assert "This rejected factual sentence must not appear in the report" not in finished["final_report"]

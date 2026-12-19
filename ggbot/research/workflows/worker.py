@@ -158,7 +158,7 @@ class PaperRAGResearchWorker:
                 source_priority=source_priority,
                 unresolved_questions=[question],
                 notes="No local paper RAG client is registered for this workflow run.",
-                search_calls=0,
+                tool_calls=0, search_calls=0,
             ).to_task_result(
                 status="blocked",
                 summary="Local paper RAG is unavailable; no evidence package was produced.",
@@ -171,6 +171,7 @@ class PaperRAGResearchWorker:
             maximum=10,
         )
         collection = str(run.get("collection", "")).strip() or None
+        context.charge_tools(1)
         results = await self.rag_client.search(
             question,
             top_k=top_k,

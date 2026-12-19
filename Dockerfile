@@ -1,6 +1,6 @@
 # GGBot Docker image
 # Build: docker build -t ggbot .
-# Run:   docker run -p 8080:8080 -v ~/.ggbot:/home/ggbot/.ggbot ggbot
+# Run:   docker run -p 127.0.0.1:8080:8080 -v ~/.ggbot:/home/ggbot/.ggbot ggbot
 
 FROM python:3.11-slim
 

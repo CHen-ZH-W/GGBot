@@ -34,6 +34,20 @@ from ggbot.research.rag.embeddings import (
 
 
 class TestDefaultConfig:
+    def test_explicit_semantic_rag_configuration_is_preserved(self):
+        cfg = GGBotConfig.model_validate({"research": {
+            "embeddingProvider": "bge_m3",
+            "embeddingModel": "custom/model",
+            "embeddingDimensions": 1024,
+            "vectorStoreProvider": "chroma",
+            "vectorStorePath": "indexes/custom",
+        }})
+        assert cfg.research.embedding_provider == "bge_m3"
+        assert cfg.research.embedding_model == "custom/model"
+        assert cfg.research.embedding_dimensions == 1024
+        assert cfg.research.vector_store_provider == "chroma"
+        assert cfg.research.vector_store_path == "indexes/custom"
+
     def test_default_config_values(self):
         cfg = generate_default_config()
         assert cfg.agents.name == "default"
@@ -44,16 +58,18 @@ class TestDefaultConfig:
         assert cfg.agents.title_timeout_seconds is None
         assert cfg.agents.title_retry_timeout_seconds is None
         assert len(cfg.providers) == 1
-        assert cfg.providers[0].name == "openai"
-        assert cfg.providers[0].model == "gpt-4o-mini"
-        assert cfg.tools.enabled == ["file", "shell"]
+        assert cfg.providers[0].name == "deepseek"
+        assert cfg.providers[0].model == "deepseek-flash"
+        assert cfg.providers[0].thinking == "enabled"
+        assert cfg.providers[0].reasoning_effort == "high"
+        assert cfg.tools.enabled == ["file", "shell", "web"]
         assert cfg.channels.enabled == ["webui"]
         assert cfg.channels.websocket_send_timeout_seconds == 1.0
         assert cfg.api.host == "127.0.0.1"
         assert cfg.gateway.ssrf_protection is True
         assert cfg.gateway.context_budget == 200000
-        assert cfg.gateway.provider_context_tokens == 65536
-        assert cfg.gateway.effective_context_budget == 65536
+        assert cfg.gateway.provider_context_tokens == 1_048_576
+        assert cfg.gateway.effective_context_budget == 200_000
         assert cfg.gateway.keep_recent_tokens == 20000
         assert cfg.gateway.buffer_ratio == 0.85
         assert cfg.research.timezone == "local"
@@ -62,6 +78,9 @@ class TestDefaultConfig:
         assert cfg.research.embedding_cache_path is None
         assert cfg.research.embedding_dimensions == 1024
         assert cfg.research.vector_store_provider == "chroma"
+        assert cfg.research.pdf_parser == "mineru"
+        assert cfg.research.colpali_enabled
+        assert (cfg.research.structured_chunk_tokens, cfg.research.structured_overlap_tokens) == (512, 128)
         assert cfg.research.vector_store_path is None
         assert cfg.research.chunk_size == 1000
         assert cfg.research.chunk_overlap == 200
@@ -83,6 +102,7 @@ class TestDefaultConfig:
 
     def test_bge_m3_embedding_provider_config(self):
         cfg = generate_default_config()
+        cfg.research.embedding_provider = "bge_m3"
 
         provider = create_embedding_provider(cfg)
 
@@ -92,6 +112,7 @@ class TestDefaultConfig:
 
     def test_bge_m3_embedding_provider_uses_cache_path(self, tmp_path):
         cfg = generate_default_config()
+        cfg.research.embedding_provider = "bge_m3"
         cache_path = tmp_path / "models" / "huggingface"
         cfg.research.embedding_cache_path = str(cache_path)
 
@@ -143,7 +164,7 @@ class TestDefaultConfig:
     def test_default_provider_accessor(self):
         cfg = generate_default_config()
         dp = cfg.default_provider
-        assert dp.name == "openai"
+        assert dp.name == "deepseek"
 
     def test_default_agent_accessor(self):
         cfg = generate_default_config()
@@ -154,7 +175,7 @@ class TestDefaultConfig:
         cfg = generate_default_config()
         cfg.providers[0].model = "deepseek-reasoner"
 
-        assert _resolve_title_model(cfg) == "deepseek-chat"
+        assert _resolve_title_model(cfg) == "deepseek-flash"
 
         cfg.agents.title_model = "my-fast-title-model"
         assert _resolve_title_model(cfg) == "my-fast-title-model"
@@ -220,19 +241,19 @@ class TestEnvSubstitution:
 class TestCaseSupport:
     def test_snake_case_input(self):
         raw = {
-            "agents": {"name": "test", "system_prompt": "hi", "max_iterations": 5}
+            "agents": {"name": "test", "title_model": "title-model", "max_iterations": 5}
         }
         cfg = GGBotConfig.model_validate(raw)
         assert cfg.agents.max_iterations == 5
-        assert cfg.agents.system_prompt == "hi"
+        assert cfg.agents.title_model == "title-model"
 
     def test_camel_case_input(self):
         raw = {
-            "agents": {"name": "test", "systemPrompt": "hi", "maxIterations": 5}
+            "agents": {"name": "test", "titleModel": "title-model", "maxIterations": 5}
         }
         cfg = GGBotConfig.model_validate(raw)
         assert cfg.agents.max_iterations == 5
-        assert cfg.agents.system_prompt == "hi"
+        assert cfg.agents.title_model == "title-model"
 
     def test_mixed_case_input(self):
         raw = {
@@ -245,6 +266,12 @@ class TestCaseSupport:
         cfg = GGBotConfig.model_validate(raw)
         assert cfg.tools.shell_allowlist == ["ls"]
         assert cfg.tools.shell_blocklist == ["rm"]
+
+    def test_small_explicit_chunk_size_retains_compatible_implicit_overlap(self):
+        research = GGBotConfig.model_validate({"research": {"structuredChunkTokens": 64}}).research
+        assert (research.structured_chunk_tokens, research.structured_overlap_tokens) == (64, 32)
+        with pytest.raises(ValueError, match="structuredOverlapTokens"):
+            GGBotConfig.model_validate({"research": {"structuredChunkTokens": 64, "structuredOverlapTokens": 128}})
 
     def test_provider_context_cap_bounds_legacy_context_budget(self):
         cfg = GGBotConfig.model_validate(
@@ -326,7 +353,6 @@ class TestLoadSave:
             raw = json.load(f)
 
         # Keys should be snake_case on disk
-        assert "system_prompt" in raw["agents"]
         assert "max_iterations" in raw["agents"]
         assert "api_key" in raw["providers"][0]
 
@@ -337,6 +363,41 @@ class TestLoadSave:
 
 
 class TestWriteDefaultConfig:
+    def test_starter_is_portable_and_matches_effective_defaults(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("ggbot.config.os.isatty", lambda fd: False)
+        target = write_default_config(tmp_path / "config.json")
+        data = json.loads(target.read_text())
+        assert load_config(target) == generate_default_config()
+        assert data["tools"]["enabled"] == ["file", "shell", "web"]
+        research = data["research"]
+        assert research["pdf_parser"] == "mineru"
+        assert research["colpali_enabled"] is True
+        assert research["embedding_provider"] == "bge_m3"
+        assert research["embedding_model"] == "BAAI/bge-m3"
+        assert research["vector_store_provider"] == "chroma"
+        assert research["retrieval_mode"] == "hybrid"
+        assert research["structured_chunk_tokens"] == 512
+        assert research["structured_overlap_tokens"] == 128
+        assert research["conversation_memory_enabled"] is True
+        assert {"chunk_size", "chunk_overlap", "multimodal_enabled"}.isdisjoint(research)
+        assert "workspace/multimodal" not in target.read_text()
+        assert "snapshots/" not in target.read_text()
+
+    def test_concurrent_initialization_does_not_replace_a_new_config(self, tmp_path, monkeypatch):
+        target = tmp_path / "config.json"
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+        monkeypatch.setattr("ggbot.config.os.isatty", lambda fd: True)
+
+        def concurrent_writer(prompt):
+            target.write_text('{"api":{"port":9010}}')
+            return "discard-me"
+
+        monkeypatch.setattr("ggbot.config.getpass.getpass", concurrent_writer)
+        with pytest.raises(FileExistsError):
+            write_default_config(target)
+        assert load_config(target).api.port == 9010
+        assert list(tmp_path.iterdir()) == [target]
+
     def test_write_default_config_creates_config_file(self, tmp_path):
         target = tmp_path / "ggbot" / "config.json"
         path = write_default_config(target)
@@ -350,14 +411,70 @@ class TestWriteDefaultConfig:
         assert cfg.workspace_path.exists()
 
     def test_write_default_config_uses_env_var_api_key(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("OPENROUTER_API_KEY", "env-key-123")
-        # Simulate tty for interactive path – we bypass by pre-setting env var
+        from ggbot.providers.factory import create_provider
+
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "env-key-123")
+        monkeypatch.setattr("ggbot.config.os.isatty", lambda fd: True)
+        monkeypatch.setattr("ggbot.config.getpass.getpass", lambda _: pytest.fail("unexpected prompt"))
         target = tmp_path / "ggbot" / "config.json"
         write_default_config(target)
-        _ = load_config(target)
-        # The helper reads env var if tty; but if not tty, key remains empty.
-        # We test the env substitution separately; here we just verify file created.
-        assert target.exists()
+        assert "env-key-123" not in target.read_text()
+        assert create_provider(load_config(target).default_provider).api_key == "env-key-123"
+
+
+def test_local_models_are_independent_of_workspace(tmp_path, monkeypatch):
+    from ggbot.research.rag import embeddings, structured
+
+    models = tmp_path / "models"
+    monkeypatch.setattr("ggbot.config.DEFAULT_MODELS_DIR", models)
+    cfg = generate_default_config()
+    cfg.tools.workspace = str(tmp_path / "empty-workspace")
+    model = cfg.research.embedding_model
+    assert embeddings.model_source(model) == model
+    assert structured._tokenizer_source(cfg.research) == (None, None)
+
+    bge = models / "bge-m3"
+    (bge / "1_Pooling").mkdir(parents=True)
+    for part in ("config.json", "tokenizer.json", "modules.json", "1_Pooling/config.json"):
+        (bge / part).write_text("{}")
+    assert embeddings.model_source(model) == model
+    (bge / "pytorch_model.bin").write_bytes(b"fake")
+    assert embeddings.model_source(model) == str(bge)
+    assert structured._tokenizer_source(cfg.research) == (str(bge / "tokenizer.json"), None)
+    assert embeddings.model_source(model, "/custom/cache") == model
+    assert embeddings.model_source("user/model") == "user/model"
+    assert not (tmp_path / "empty-workspace").exists()
+
+
+def test_configured_tokenizer_precedes_user_models(tmp_path, monkeypatch):
+    from ggbot.research.rag import structured
+
+    monkeypatch.setattr("ggbot.config.DEFAULT_MODELS_DIR", tmp_path)
+    (tmp_path / "bge-m3").mkdir()
+    (tmp_path / "bge-m3/tokenizer.json").write_text("{}")
+    research = generate_default_config().research
+    research.embedding_cache_path = str(tmp_path / "cache")
+    repo = tmp_path / "cache/models--BAAI--bge-m3"
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs/main").write_text("a" * 40)
+    cached = repo / "snapshots" / ("a" * 40) / "tokenizer.json"
+    cached.parent.mkdir(parents=True)
+    cached.write_text("{}")
+    assert structured._tokenizer_source(research) == (str(cached), None)
+    research.structured_tokenizer_path = str(tmp_path / "explicit.json")
+    assert structured._tokenizer_source(research) == (research.structured_tokenizer_path, None)
+
+
+def test_reranker_needs_complete_local_files(tmp_path, monkeypatch):
+    from ggbot.research.rag.embeddings import DEFAULT_RERANKER_MODEL, model_source
+
+    monkeypatch.setattr("ggbot.config.DEFAULT_MODELS_DIR", tmp_path)
+    folder = tmp_path / "reranker"
+    folder.mkdir()
+    assert model_source(DEFAULT_RERANKER_MODEL) == DEFAULT_RERANKER_MODEL
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors"):
+        (folder / name).write_bytes(b"fake")
+    assert model_source(DEFAULT_RERANKER_MODEL) == str(folder)
 
 
 # ---------------------------------------------------------------------------

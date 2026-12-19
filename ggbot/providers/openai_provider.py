@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from ggbot import deepseek
 from ggbot.bus.events import AgentMessage, MessageRole, ToolCall
 from ggbot.providers.base import LLMProvider, LLMResponse
 
@@ -33,11 +34,15 @@ class OpenAIProvider(LLMProvider):
         model: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
         timeout: int = 120,
+        thinking: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.api_key = api_key
         self.default_model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.thinking = thinking or "enabled"
+        self.reasoning_effort = reasoning_effort or deepseek.DEFAULT_EFFORT
         self._client: httpx.AsyncClient | None = None
 
     @property
@@ -122,7 +127,7 @@ class OpenAIProvider(LLMProvider):
                     await asyncio.sleep(delay)
                     continue
                 self._raise_for_status_with_detail(response)
-                return self._parse_response(response.json())
+                return self._parse_response(response.json(), replay=self._requires_replay(payload))
             except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as exc:
                 last_exc = exc
                 if self._is_retryable_exception(exc) and attempt < _MAX_RETRIES:
@@ -205,22 +210,23 @@ class OpenAIProvider(LLMProvider):
                     reasoning_parts.append(reasoning_delta)
 
                 # Tool call deltas (accumulate)
-                for tc_delta in delta.get("tool_calls", []):
+                for tc_delta in delta.get("tool_calls") or []:
                     idx = tc_delta.get("index", 0)
                     if idx not in tool_call_buf:
                         tool_call_buf[idx] = {"id": "", "name": "", "arguments": ""}
                     buf = tool_call_buf[idx]
-                    if "id" in tc_delta:
+                    if tc_delta.get("id"):
                         buf["id"] = tc_delta["id"]
-                    fn = tc_delta.get("function", {})
-                    if "name" in fn:
+                    fn = tc_delta.get("function") or {}
+                    if fn.get("name"):
                         buf["name"] = fn["name"]
-                    if "arguments" in fn:
+                    if fn.get("arguments"):
                         buf["arguments"] += fn["arguments"]
 
         # Parse accumulated tool calls
         tool_calls: list[ToolCall] = []
-        for buf in sorted(tool_call_buf.values(), key=lambda b: b.get("index", 0) if isinstance(b, dict) else 0):
+        for index in sorted(tool_call_buf):
+            buf = tool_call_buf[index]
             if buf["name"]:
                 args: dict[str, Any] = {}
                 try:
@@ -235,6 +241,7 @@ class OpenAIProvider(LLMProvider):
         return LLMResponse(
             content=content,
             reasoning="".join(reasoning_parts) or None,
+            replay_reasoning=self._requires_replay(payload),
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             usage=usage,
@@ -254,21 +261,38 @@ class OpenAIProvider(LLMProvider):
         *,
         stream: bool = False,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "model": model or self.default_model,
-            "messages": self._convert_messages(messages),
-            "temperature": temperature,
-            "stream": stream,
-        }
+        selected = model or self.default_model
+        payload: dict[str, Any] = {"model": selected, "stream": stream}
+        if deepseek.official(self.base_url):
+            payload["model"] = deepseek.canonical(selected)
+            mode = "disabled" if selected == "deepseek-chat" else self.thinking
+            payload["thinking"] = {"type": mode}
+            if mode == "enabled":
+                payload["reasoning_effort"] = self.reasoning_effort
+            else:
+                payload["temperature"] = temperature
+            if payload["model"] == deepseek.PRO and any(m.attachments for m in messages):
+                raise ValueError("deepseek-v4-pro 仅支持文本输入，请切换到 deepseek-flash 处理图片。")
+            if max_tokens is not None and max_tokens > deepseek.MAX_OUTPUT_TOKENS:
+                raise ValueError(f"DeepSeek max_tokens cannot exceed {deepseek.MAX_OUTPUT_TOKENS}.")
+        else:
+            payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         if tools:
             payload["tools"] = [{"type": "function", "function": t} for t in tools]
+        payload["messages"] = self._convert_messages(messages, replay=self._requires_replay(payload))
         if stream:
             payload["stream_options"] = {"include_usage": True}
         return payload
 
-    def _convert_messages(self, messages: list[AgentMessage]) -> list[dict[str, Any]]:
+    @staticmethod
+    def _requires_replay(payload: dict[str, Any]) -> bool:
+        return bool(payload.get("tools") and payload.get("thinking", {}).get("type") == "enabled")
+
+    def _convert_messages(
+        self, messages: list[AgentMessage], *, replay: bool = False,
+    ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         for m in messages:
             msg: dict[str, Any] = {"role": m.role.value}
@@ -284,13 +308,12 @@ class OpenAIProvider(LLMProvider):
             else:
                 msg["content"] = m.content
 
-            if m.role == MessageRole.ASSISTANT and m.tool_calls:
-                # DeepSeek thinking mode requires the reasoning generated for
-                # an assistant tool call to be replayed on later requests.
-                # Do not send reasoning for ordinary assistant messages: some
-                # older reasoning-model APIs reject it outside tool turns.
-                if m.reasoning:
+            if m.role == MessageRole.ASSISTANT and m.reasoning:
+                # With tools enabled, DeepSeek needs every prior assistant turn,
+                # including final answers which did not call a tool.
+                if replay or (m.tool_calls and not deepseek.official(self.base_url)):
                     msg["reasoning_content"] = m.reasoning
+            if m.role == MessageRole.ASSISTANT and m.tool_calls:
                 msg["tool_calls"] = [
                     {
                         "id": tc.id,
@@ -349,14 +372,14 @@ class OpenAIProvider(LLMProvider):
         detail = str(exc).strip()
         return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
-    def _parse_response(self, data: dict[str, Any]) -> LLMResponse:
+    def _parse_response(self, data: dict[str, Any], *, replay: bool = False) -> LLMResponse:
         choice = data["choices"][0]
         message = choice["message"]
 
         content = message.get("content")
         reasoning = message.get("reasoning_content") or message.get("reasoning")
         tool_calls: list[ToolCall] = []
-        for tc in message.get("tool_calls", []):
+        for tc in message.get("tool_calls") or []:
             if tc.get("type") == "function":
                 func = tc["function"]
                 arguments: dict[str, Any] = {}
@@ -374,6 +397,7 @@ class OpenAIProvider(LLMProvider):
         return LLMResponse(
             content=content,
             reasoning=reasoning,
+            replay_reasoning=replay,
             tool_calls=tool_calls,
             finish_reason=choice.get("finish_reason", "stop"),
             usage=usage,

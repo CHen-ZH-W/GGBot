@@ -10,15 +10,15 @@ from __future__ import annotations
 import json
 import logging
 import re
-import threading
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from ggbot.research.papers import Paper
+from ggbot.research.papers import Paper, ReadingStatus
+from ggbot.research.storage import AtomicFileSet, StoreLock, synchronized as _synchronized
 
 logger = logging.getLogger(__name__)
 
@@ -68,11 +68,14 @@ class PaperStore:
         self._collections_path = self._dir / _COLLECTIONS_FILE
         self._papers: dict[str, Paper] = {}
         self._collections: dict[str, PaperCollection] = {}
-        self._lock = threading.RLock()
+        self._files = AtomicFileSet(self._dir, (_PAPERS_FILE, _COLLECTIONS_FILE))
         self._papers_signature: tuple[int, int] | None = None
-        self._load()
-        self._load_collections()
-        self._migrate_collections()
+        self._collections_signature: tuple[int, int] | None = None
+        self._lock = StoreLock(self._dir / ".store.lock", self._refresh_locked)
+        with self._lock:
+            self._load()
+            self._load_collections()
+            self._migrate_collections()
 
     # ------------------------------------------------------------------
     # CRUD
@@ -98,10 +101,63 @@ class PaperStore:
             self._save()
             return paper
 
+    @_synchronized
+    def admit_import(
+        self, paper: Paper, *, matched_title: str = "", previous_match: PaperDuplicateMatch | None = None
+    ) -> tuple[Paper, str]:
+        """Admit an import, attaching its first source to an existing catalogue entry."""
+        match = self.find_duplicate_match(
+            arxiv_id=paper.arxiv_id, doi=paper.doi, source_url=paper.source_url,
+            title=matched_title or paper.title,
+        )
+        if match is None and previous_match is not None and previous_match.matched_by != "title":
+            current = self.get(previous_match.paper.paper_id)
+            if current is not None:
+                match = PaperDuplicateMatch(current, previous_match.matched_by)
+        if paper.pdf_path and (match is None or (match.matched_by == "title" and not match.paper.pdf_path)):
+            title = self._normalise_title(matched_title or paper.title)
+            candidates = [entry for entry in self._papers.values()
+                          if not entry.pdf_path and self._normalise_title(entry.title) == title]
+            match = None
+            if len(candidates) == 1:
+                candidate = candidates[0]
+                identifiers = ((self._normalise_doi, candidate.doi, paper.doi),
+                               (self._normalise_arxiv_id, candidate.arxiv_id, paper.arxiv_id),
+                               (self._normalise_url, candidate.source_url, paper.source_url))
+                if all(not (old and new) or normalise(old) == normalise(new)
+                       for normalise, old, new in identifiers):
+                    match = PaperDuplicateMatch(candidate, "title")
+        if match is None:
+            return self.add(paper), ""
+        existing = match.paper
+        if existing.pdf_path or not paper.pdf_path:
+            return existing, match.matched_by
+        source_fields = {"source_kind", "rag_status", "source_filename", "parsed_text_path", "original_pdf_path",
+                         "pdf_index_parser", "text_parse_method", "text_parse_model_error"}
+        extra = {**paper.extra, **{key: value for key, value in existing.extra.items()
+                                  if key not in source_fields and value not in (None, "", [])}}
+        upgraded = replace(
+            existing, pdf_path=paper.pdf_path, authors=existing.authors or paper.authors,
+            venue=existing.venue or paper.venue, year=existing.year or paper.year,
+            arxiv_id=existing.arxiv_id or paper.arxiv_id, doi=existing.doi or paper.doi,
+            source_url=existing.source_url or paper.source_url,
+            collection_id=existing.collection_id or paper.collection_id,
+            collection=existing.collection or paper.collection,
+            tags=list(dict.fromkeys([*existing.tags, *paper.tags])),
+            extra=extra, updated_at=datetime.now(UTC).isoformat(),
+        )
+        return self.add(upgraded), ""
+
     def get(self, paper_id: str) -> Paper | None:
         with self._lock:
             self._reload_papers_if_changed_locked()
             return self._papers.get(paper_id)
+
+    @_synchronized
+    def uses_source(self, path: Path) -> bool:
+        target = path.resolve()
+        return any(Path(source).resolve() == target for paper in self._papers.values()
+                   for source in (paper.pdf_path, paper.extra.get("parsed_text_path")) if source)
 
     def find_duplicate(
         self,
@@ -233,9 +289,11 @@ class PaperStore:
                 node = existing
             return self.collection_dict(node.collection_id)
 
+    @_synchronized
     def get_collection(self, collection_id: str) -> PaperCollection | None:
         return self._collections.get(collection_id)
 
+    @_synchronized
     def find_collection(self, value: str) -> PaperCollection | None:
         """Resolve a collection by stable id, full path, or unique root name."""
         if value in self._collections:
@@ -270,6 +328,7 @@ class PaperStore:
             )
         return node
 
+    @_synchronized
     def collection_dict(self, collection_id: str) -> dict[str, Any]:
         node = self._collections.get(collection_id)
         if node is None:
@@ -286,6 +345,7 @@ class PaperStore:
             "total_paper_count": total,
         }
 
+    @_synchronized
     def collection_path(self, collection_id: str) -> str:
         node = self._collections.get(collection_id)
         if node is None:
@@ -298,6 +358,7 @@ class PaperStore:
             node = self._collections.get(node.parent_id) if node.parent_id else None
         return "/".join(reversed(names))
 
+    @_synchronized
     def descendant_ids(self, collection_id: str, *, include_self: bool = False) -> set[str]:
         result = {collection_id} if include_self else set()
         pending = [collection_id]
@@ -494,6 +555,13 @@ class PaperStore:
             self._papers = snapshot
         self._papers_signature = self._file_signature(self._path)
 
+    def _refresh_locked(self) -> None:
+        self._files.recover()
+        self._reload_papers_if_changed_locked()
+        signature = self._file_signature(self._collections_path)
+        if signature != self._collections_signature:
+            self._load_collections()
+
     def refresh(self) -> bool:
         """Reload externally modified paper metadata without restarting ggbot."""
         with self._lock:
@@ -545,7 +613,9 @@ class PaperStore:
         return stat.st_mtime_ns, stat.st_size
 
     def _load_collections(self) -> None:
+        self._collections = {}
         if not self._collections_path.exists():
+            self._collections_signature = None
             return
         try:
             with open(self._collections_path, encoding="utf-8") as f:
@@ -561,6 +631,8 @@ class PaperStore:
                         logger.warning("Skipping invalid collection line: %s", line[:80])
         except OSError:
             logger.exception("Failed to load paper collections")
+            raise
+        self._collections_signature = self._file_signature(self._collections_path)
 
     def _migrate_collections(self) -> None:
         changed = False
@@ -690,12 +762,23 @@ class PaperStore:
     def _save(self) -> None:
         with self._lock:
             try:
-                with open(self._path, "w", encoding="utf-8") as f:
-                    for paper in self._papers.values():
-                        f.write(json.dumps(paper.to_dict(), ensure_ascii=False) + "\n")
+                self._files.write({
+                    _PAPERS_FILE: "".join(
+                        json.dumps(paper.to_dict(), ensure_ascii=False) + "\n"
+                        for paper in self._papers.values()
+                    ),
+                    _COLLECTIONS_FILE: "".join(
+                        json.dumps(node.to_dict(), ensure_ascii=False) + "\n"
+                        for node in self._collections.values()
+                    ),
+                })
                 self._papers_signature = self._file_signature(self._path)
-                with open(self._collections_path, "w", encoding="utf-8") as f:
-                    for node in self._collections.values():
-                        f.write(json.dumps(node.to_dict(), ensure_ascii=False) + "\n")
-            except OSError:
-                logger.exception("Failed to save paper store")
+                self._collections_signature = self._file_signature(self._collections_path)
+            except BaseException:
+                # The next transaction reloads either the previous snapshot or
+                # the durable committed journal; never serve an uncommitted edit.
+                self._papers_signature = None
+                self._collections_signature = None
+                self._papers = {}
+                self._collections = {}
+                raise

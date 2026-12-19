@@ -79,7 +79,7 @@ def test_conversation_reflection_updates_all_research_layers(tmp_path: Path):
     messages = [
         AgentMessage(
             role=MessageRole.USER,
-            content="我们讨论一下 MemGPT，并设计会话科研记忆与消融实验。",
+            content="我的研究方向是 agent memory。我们讨论一下 MemGPT，并设计会话科研记忆与消融实验。",
         ),
         AgentMessage(
             role=MessageRole.ASSISTANT,
@@ -133,3 +133,24 @@ def test_non_research_chitchat_skips_reflection_model(tmp_path: Path):
     assert result.processed is False
     assert result.reason == "not_research_relevant"
     assert provider.calls == []
+
+
+def test_assistant_suggestion_cannot_set_profile_or_verify_a_claim(tmp_path):
+    profile = ResearchProfile(tmp_path / "research/profile/profile.yaml")
+    memory = ResearchMemoryStore(tmp_path)
+    provider = ReflectionProvider({
+        "research_relevant": True,
+        "profile_updates": {"interests": ["spectroscopy"]},
+        "memories": [{"kind": "verified_knowledge", "status": "verified", "content": "Suggested."}],
+        "shared_evidence": [{"kind": "claim", "status": "verified", "content": "Suggested."}],
+    })
+    worker = ConversationResearchMemorySedimenter(provider=provider, profile=profile,
+                                                 memory_store=memory, min_source_chars=1)
+    asyncio.run(worker.sediment(
+        session_key="cli:demo", turn_ref="session:cli:demo:turn:1", messages=[
+            AgentMessage(role=MessageRole.USER, content="Propose an experiment."),
+            AgentMessage(role=MessageRole.ASSISTANT, content="Consider spectroscopy."),
+        ],
+    ))
+    assert not profile.interests and not memory.list_memory()
+    assert all(item["status"] != "verified" for item in memory.list_evidence())

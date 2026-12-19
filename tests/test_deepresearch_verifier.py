@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ggbot.research.workflows import ClaimEvidenceVerifier, DeepResearchWorkspace, create_deepresearch_tools
 from ggbot.tools.base import ToolContext
+from tests.research_helpers import seed_source
 
 
 def _workspace_with_task(tmp_path: Path) -> tuple[DeepResearchWorkspace, str]:
@@ -26,6 +27,7 @@ def _tool(workspace: DeepResearchWorkspace, name: str):
 
 def test_verifier_supports_reported_fact_with_traceable_paper_evidence(tmp_path: Path):
     workspace, run_id = _workspace_with_task(tmp_path)
+    seed_source(workspace, "paper-1", "The verifier links every reported fact to a cited source span.")
     evidence = workspace.record_evidence(run_id, {
         "task_id": "T1",
         "source_id": "paper-1",
@@ -37,7 +39,7 @@ def test_verifier_supports_reported_fact_with_traceable_paper_evidence(tmp_path:
     })
     claim = workspace.record_claim(run_id, {
         "task_id": "T1",
-        "statement": "The verifier links reported facts to cited source spans.",
+        "statement": "The verifier links every reported fact to a cited source span.",
         "claim_type": "reported_fact",
         "evidence_ids": [evidence["evidence_id"]],
     })
@@ -86,6 +88,7 @@ def test_verify_claims_tool_flags_missing_evidence_and_creates_repair_task(tmp_p
 
 def test_verifier_rejects_under_contextualized_comparative_claim(tmp_path: Path):
     workspace, run_id = _workspace_with_task(tmp_path)
+    seed_source(workspace, "paper-a", "Method A is evaluated on one internal setting.")
     evidence = workspace.record_evidence(run_id, {
         "task_id": "T1",
         "source_id": "paper-a",
@@ -112,6 +115,7 @@ def test_verifier_rejects_under_contextualized_comparative_claim(tmp_path: Path)
 
 def test_verified_claim_pool_filters_writer_context(tmp_path: Path):
     workspace, run_id = _workspace_with_task(tmp_path)
+    seed_source(workspace, "paper-1", "Structured research memory may reduce repeated search.")
     evidence = workspace.record_evidence(run_id, {
         "task_id": "T1",
         "source_id": "paper-1",

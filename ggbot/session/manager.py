@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ggbot.bus.events import AgentMessage, MessageRole
+from ggbot.bus.events import AgentMessage
 from ggbot.session.session import Session
 from ggbot.session.store import MemoryStore
 
@@ -40,7 +40,7 @@ class SessionManager:
             return loaded
 
         session = Session(session_key=session_key, channel=channel)
-        # Inject default metadata (e.g., skills_summary)
+        # Inject defaults on creation only.
         if self.default_metadata:
             for k, v in self.default_metadata.items():
                 session.metadata.setdefault(k, v)
@@ -87,21 +87,7 @@ class SessionManager:
         - Command interactions (messages tagged ``_is_command=True``).
         - Orphaned tool results (``role=tool`` before any assistant).
         """
-        msgs = session.messages
-
-        # 1. Strip leading orphaned tool results
-        start = 0
-        for i, msg in enumerate(msgs):
-            if msg.role != MessageRole.TOOL:
-                start = i
-                break
-
-        # 2. Filter out command-tagged messages
-        filtered = [
-            m for m in msgs[start:]
-            if not m.metadata.get("_is_command", False)
-        ]
-        return filtered
+        return session.context_messages()
 
     def list_active_sessions(self) -> list[dict[str, Any]]:
         """Return metadata for all sessions on disk."""

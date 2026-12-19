@@ -230,3 +230,34 @@ class TestNoCallback:
         # No crash, but nothing collected
         assert len(collected) == 0
         await bus.stop()
+
+
+@pytest.mark.asyncio
+async def test_capacity_only_evicts_idle_session_and_reuses_slot():
+    bus = MessageBus(max_concurrent_sessions=1)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    completed = asyncio.Event()
+    calls = []
+
+    async def run(message, reply):
+        calls.append(message.text)
+        entered.set()
+        await release.wait()
+        completed.set()
+
+    bus.agent_runner = run
+    first = InboundMessage(text="first", channel="cli", chat_id="1")
+    second = InboundMessage(text="second", channel="cli", chat_id="2")
+    try:
+        assert await bus.publish(first)
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert not await bus.publish(second)
+        release.set()
+        await asyncio.wait_for(completed.wait(), timeout=1)
+        completed.clear()
+        assert await bus.publish(second)
+        await asyncio.wait_for(completed.wait(), timeout=1)
+        assert calls == ["first", "second"]
+    finally:
+        await bus.stop()

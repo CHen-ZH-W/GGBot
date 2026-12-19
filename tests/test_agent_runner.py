@@ -22,9 +22,9 @@ from ggbot.bus.events import (
 )
 from ggbot.providers.base import LLMProvider
 from ggbot.tools.base import Tool, ToolContext
-from ggbot.tools.file_tool import ReadFileTool, WriteFileTool
+from ggbot.tools.exec_tool import ExecTool
+from ggbot.tools.file_tool import ApplyPatchTool, ReadFileTool
 from ggbot.tools.registry import ToolRegistry
-from ggbot.tools.shell_tool import ShellTool
 
 # ---------------------------------------------------------------------------
 # Mocks
@@ -131,10 +131,10 @@ def tool_registry(tmp_path: Path) -> ToolRegistry:
     reg = ToolRegistry()
     reg.register(EchoTool())
     reg.register(ReadFileTool())
-    reg.register(WriteFileTool())
+    reg.register(ApplyPatchTool())
     reg.register(FailTool())
     reg.register(ExclusiveTool())
-    reg.register(ShellTool())
+    reg.register(ExecTool())
     return reg
 
 
@@ -380,14 +380,14 @@ class TestContextGovernance:
             ])
             spec = RunSpec(
                 messages=[
-                    AgentMessage(role=MessageRole.USER, content="old context " * 40),
+                    AgentMessage(role=MessageRole.USER, content="old context " * 400),
                     AgentMessage(role=MessageRole.USER, content="do the work"),
                 ],
                 provider=provider,
                 tool_registry=tool_registry,
                 tool_context=tool_context,
                 max_iterations=5,
-                token_budget=30,
+                token_budget=512,
             )
 
             result = await runner.run(spec)
@@ -696,19 +696,19 @@ class TestHooks:
 
 
 # ---------------------------------------------------------------------------
-# ShellTool integration
+# ExecTool integration
 # ---------------------------------------------------------------------------
 
-class TestShellTool:
+class TestExecTool:
     @pytest.mark.asyncio
-    async def test_shell_reads_file(self, runner, tool_registry, tool_context, tmp_path: Path):
+    async def test_exec_reads_file(self, runner, tool_registry, tool_context, tmp_path: Path):
         (tmp_path / "test.txt").write_text("hello shell")
         provider = MockProvider([
             ChatResponse(
                 content=None,
                 tool_calls=[ToolCall(
                     id="c1",
-                    name="shell",
+                    name="exec",
                     arguments={"command": "cat test.txt"},
                 )],
                 finish_reason="tool_calls",
@@ -728,13 +728,13 @@ class TestShellTool:
         assert "hello shell" in tool_msgs[0].content
 
     @pytest.mark.asyncio
-    async def test_shell_blocks_dangerous(self, runner, tool_registry, tool_context):
+    async def test_exec_blocks_dangerous(self, runner, tool_registry, tool_context):
         provider = MockProvider([
             ChatResponse(
                 content=None,
                 tool_calls=[ToolCall(
                     id="c1",
-                    name="shell",
+                    name="exec",
                     arguments={"command": "rm -rf /"},
                 )],
                 finish_reason="tool_calls",
@@ -754,13 +754,13 @@ class TestShellTool:
         assert "blocked" in lowered or "dangerous" in lowered
 
     @pytest.mark.asyncio
-    async def test_shell_blocks_fork_bomb(self, runner, tool_registry, tool_context):
+    async def test_exec_blocks_fork_bomb(self, runner, tool_registry, tool_context):
         provider = MockProvider([
             ChatResponse(
                 content=None,
                 tool_calls=[ToolCall(
                     id="c1",
-                    name="shell",
+                    name="exec",
                     arguments={"command": ":(){ :|:& };:"},
                 )],
                 finish_reason="tool_calls",
@@ -792,7 +792,7 @@ class TestFileTool:
                 content=None,
                 tool_calls=[ToolCall(
                     id="c1",
-                    name="write_file",
+                    name="apply_patch",
                     arguments={"path": "note.txt", "content": "hello world"},
                 )],
                 finish_reason="tool_calls",

@@ -14,11 +14,7 @@ from ggbot.bus.events import ChatResponse as LLMResponse
 
 
 class LLMProvider(ABC):
-    """Abstract LLM provider.
-
-    All concrete implementations (OpenAI, Anthropic, Ollama, etc.) must
-    honour this contract so that the agent core stays vendor-agnostic.
-    """
+    """Provider contract used by the agent runner."""
 
     @property
     @abstractmethod

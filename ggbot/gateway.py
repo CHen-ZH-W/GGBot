@@ -99,6 +99,12 @@ class Gateway:
             except Exception:
                 logger.exception("Failed to start MCP client; continuing without MCP tools")
 
+        # Resume interrupted paper imports only after channels and tools are ready.
+        batch_service = getattr(self, "_paper_batch_ingest_service", None)
+        recover_batches = getattr(batch_service, "recover_pending", None)
+        if callable(recover_batches):
+            await recover_batches()
+
         # Start heartbeat
         self.heartbeat.start(
             self,
@@ -122,6 +128,11 @@ class Gateway:
 
         await self.heartbeat.stop()
 
+        batch_service = getattr(self, "_paper_batch_ingest_service", None)
+        shutdown_batches = getattr(batch_service, "shutdown", None)
+        if callable(shutdown_batches):
+            await shutdown_batches()
+
         for channel in self.channels.values():
             await channel.stop()
 
@@ -131,13 +142,16 @@ class Gateway:
             logger.info("MCP client stopped")
 
         await self.message_bus.stop()
+        reflections = getattr(self.agent_loop, "reflections", None)
+        if reflections is not None:
+            await reflections.drain(cancel=True)
         logger.info("Gateway stopped")
 
     # ------------------------------------------------------------------
     # MessageBus integration
     # ------------------------------------------------------------------
 
-    async def publish(self, inbound: InboundMessage) -> None:
+    async def publish(self, inbound: InboundMessage) -> bool:
         """Publish an inbound message to the bus."""
         background_runs = getattr(self, "_background_run_manager", None)
         prepare = getattr(background_runs, "prepare_message", None)
@@ -145,8 +159,16 @@ class Gateway:
             inbound = prepare(inbound)
             if inbound is None:
                 logger.info("Suppressed duplicate durable background delivery")
-                return
-        await self.message_bus.publish(inbound)
+                return False
+        command_router = getattr(self.agent_loop, "command_router", None)
+        if command_router is not None and command_router.is_priority(inbound.text):
+            await self.message_bus.dispatch_priority(inbound)
+            return True
+        admitted = await self.message_bus.publish(inbound)
+        if (admitted is False and inbound.metadata.get("background_execution_id")
+                and callable(getattr(background_runs, "delivery_rejected", None))):
+            background_runs.delivery_rejected(inbound, "Message bus is busy or stopped")
+        return admitted is not False
 
     async def notify_session(
         self,
@@ -213,6 +235,12 @@ class Gateway:
         reply: ChannelCallback,
     ) -> None:
         """Adapter between MessageBus and AgentLoop."""
+        command_router = getattr(self.agent_loop, "command_router", None)
+        if command_router is not None and command_router.is_priority(inbound.text):
+            # Control requests must reach the loop even when an earlier stream
+            # delivery is blocked. Existing flush tasks own their own cleanup.
+            await self.agent_loop.run_once(inbound, reply)
+            return
         session_key = inbound.derive_session_key()
         # Flush any stale delta for this session before starting
         await self._flush_delta(session_key)
