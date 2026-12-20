@@ -12,22 +12,6 @@ from ggbot.research.papers.store import PaperStore
 from ggbot.tools.base import Tool, ToolContext
 
 
-def source_fields(*, importing: bool = False) -> dict[str, Any]:
-    """Use the same supported evidence metadata for ingestion and retrieval."""
-    types = ["paper", "tech_report", "company_blog", "personal_blog"]
-    return {
-        "source_type": {"type": "string", "enum": ["auto", *types], "default": "auto"}
-                       if importing else {"type": "string", "enum": types},
-        "evidence_type": {"type": "string", "description": "Theory, benchmark, production or practice."},
-        "authority_level": {"type": "string", "description": "peer_reviewed, official or practitioner."},
-        "organization": {"type": "string"},
-        "version": {"type": "string"},
-        "implementation_status": {"type": "string"},
-        "topic_tags": {"type": "array", "items": {"type": "string"}},
-        "tech_stack": {"type": "array", "items": {"type": "string"}},
-    }
-
-
 class PaperSearchTool(Tool):
     """Search the knowledge base for papers matching a query."""
 
@@ -126,12 +110,11 @@ class PaperSearchTool(Tool):
             *(str(value) for value in (getattr(paper, "authors", []) or [])),
             *(str(value) for value in (getattr(paper, "tags", []) or [])),
         ]
-        for key in ("topic_tags", "tech_stack", "keywords"):
-            raw = extra.get(key, [])
-            if isinstance(raw, list):
-                values.extend(str(value) for value in raw)
-            elif raw:
-                values.append(str(raw))
+        keywords = extra.get("keywords")
+        if isinstance(keywords, list):
+            values.extend(str(value) for value in keywords)
+        elif keywords:
+            values.append(str(keywords))
 
         for value in values:
             candidate = cls._normalise_match_text(value)
@@ -170,7 +153,6 @@ class PaperSearchTool(Tool):
                     "maximum": self._MAX_TOP_K,
                 },
                 "collection": {"type": "string"},
-                **source_fields(),
             },
             "required": ["query"],
         }
@@ -193,7 +175,6 @@ class PaperSearchTool(Tool):
                 is_error=True,
             )
         collection = arguments.get("collection") or None
-        evidence_filters = _evidence_filters_from_args(arguments)
         if self._rag is None:
             return ToolResult(
                 tool_call_id="",
@@ -206,7 +187,6 @@ class PaperSearchTool(Tool):
                 query=query,
                 top_k=min(top_k * 3, self._MAX_TOP_K * 3),
                 collection=collection,
-                filters=evidence_filters,
             )
         except Exception as exc:
             return ToolResult(
@@ -257,22 +237,6 @@ class PaperSearchTool(Tool):
             citation = r.metadata.get("citation")
             if citation:
                 lines.append(f"**Citation**: {citation}")
-            evidence = _format_evidence_summary(r.metadata)
-            if evidence:
-                lines.append(f"**Evidence**: {evidence}")
-            topics = _format_list_field(r.metadata.get("topic_tags"))
-            tech = _format_list_field(r.metadata.get("tech_stack"))
-            if topics or tech:
-                lines.append(
-                    "**Technical Layer**: "
-                    + " | ".join(
-                        item for item in (
-                            f"topics={topics}" if topics else "",
-                            f"tech={tech}" if tech else "",
-                        )
-                        if item
-                    )
-                )
             if r.page is not None:
                 lines.append(f"**Page**: {r.page}")
             lines.append(f"```\n{r.text[:500]}\n```")
@@ -456,45 +420,3 @@ class PaperCiteTool(Tool):
             name=self.name,
             output=bibtex,
         )
-
-
-def _evidence_filters_from_args(arguments: dict[str, Any]) -> dict[str, Any]:
-    filters: dict[str, Any] = {}
-    for key, field in source_fields().items():
-        if key not in arguments:
-            continue
-        value = arguments[key]
-        if field["type"] == "array":
-            if isinstance(value, str):
-                value = value.split(",")
-            if not isinstance(value, list):
-                continue
-            value = [str(item).strip() for item in value if str(item).strip()]
-        else:
-            value = str(value).strip()
-        if value:
-            filters[key] = value
-    return filters
-
-
-def _format_evidence_summary(metadata: dict[str, Any]) -> str:
-    parts = []
-    for label, key in (
-        ("source", "source_type"),
-        ("role", "evidence_type"),
-        ("authority", "authority_level"),
-        ("org", "organization"),
-        ("status", "implementation_status"),
-    ):
-        value = str(metadata.get(key, "") or "").strip()
-        if value:
-            parts.append(f"{label}={value}")
-    return "; ".join(parts)
-
-
-def _format_list_field(value: Any) -> str:
-    if isinstance(value, list):
-        return ", ".join(str(item) for item in value if str(item).strip())
-    if isinstance(value, str):
-        return value
-    return ""

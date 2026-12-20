@@ -36,9 +36,18 @@ def test_all_paper_tool_schemas_build_with_paper_read_pagination(tmp_path: Path)
         schema for schema in schemas if schema["name"] == "paper_replace_source"
     )
     assert len(schemas) == 9
-    fields = {"organization": "lab", "version": "v1", "implementation_status": "prototype"}
-    assert registry.validate(ToolCall("search", "paper_search", {"query": "topic", **fields}))[0]
-    assert registry.validate(ToolCall("import", "paper_ingest", {"title": "topic", **fields}))[0]
+    retired = {
+        "organization": "lab", "version": "v1", "implementation_status": "prototype",
+        "topic_tags": ["agents"], "tech_stack": ["Python"], "source_type": "paper",
+        "evidence_type": "theory", "authority_level": "official",
+    }
+    managed = registry.scoped({"paper_ingest"}, managed=True)
+    for key, value in retired.items():
+        assert not registry.validate(ToolCall("search", "paper_search", {"query": "topic", key: value}))[0]
+        call = ToolCall("import", "paper_ingest", {"title": "topic", key: value})
+        assert not registry.validate(call)[0]
+        assert not managed.validate(call)[0]
+    assert registry.validate(ToolCall("import", "paper_ingest", {"title": "topic", "tags": ["rag"]}))[0]
     maintenance = next(schema for schema in schemas if schema["name"] == "paper_rag_maintain")
     assert maintenance["parameters"]["properties"]["action"]["enum"] == ["cleanup", "reindex"]
     search_top_k = paper_search["parameters"]["properties"]["top_k"]
@@ -570,12 +579,13 @@ def test_paper_search_auto_routes_explicit_and_library_matching_questions(tmp_pa
         paper_id="memory-paper",
         title="Memory Layers for Autonomous Agents",
         tags=["Agent Memory", "long-term memory"],
-        extra={"topic_tags": ["memory architecture"]},
+        extra={"keywords": ["context engineering"]},
     ))
     search_tool = PaperSearchTool(paper_store)
 
     assert search_tool.should_auto_search("论文库中这个方向有哪些代表工作？") is True
     assert search_tool.should_auto_search("Agent Memory 最近有哪些研究进展？") is True
+    assert search_tool.should_auto_search("context engineering 有哪些进展？") is True
     assert search_tool.should_auto_search("Memory Layers 这篇论文的方法是什么？") is True
     assert search_tool.should_auto_search("帮我写一个 Python 排序函数") is False
     assert search_tool.should_auto_search("把这篇论文移动到另一个分类") is False

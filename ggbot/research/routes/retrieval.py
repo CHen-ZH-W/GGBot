@@ -8,8 +8,6 @@ from fastapi import FastAPI, HTTPException
 
 from ggbot.research.papers.evidence import PaperEvidence, has_retrieval_evidence
 
-from .paper_support import _body_list, _paper_extra_matches_filters
-
 
 def register_retrieval(app: FastAPI, gateway: Any) -> None:
     paper_store = getattr(gateway, "_paper_store", None)
@@ -24,24 +22,9 @@ def register_retrieval(app: FastAPI, gateway: Any) -> None:
         top_k: int = 10,
         collection: str | None = None,
         debug: bool = False,
-        source_type: str | None = None,
-        evidence_type: str | None = None,
-        authority_level: str | None = None,
-        organization: str | None = None,
-        topic_tags: str | None = None,
-        tech_stack: str | None = None,
     ):
         if paper_store is None:
             return {"results": [], "count": 0}
-        filters = {
-            "source_type": source_type,
-            "evidence_type": evidence_type,
-            "authority_level": authority_level,
-            "organization": organization,
-            "topic_tags": _body_list(topic_tags or ""),
-            "tech_stack": _body_list(tech_stack or ""),
-        }
-        filters = {key: value for key, value in filters.items() if value not in (None, "", [])}
         if rag_client is not None and query.strip():
             catalogs = {}
             def with_evidence(row):
@@ -61,7 +44,6 @@ def register_retrieval(app: FastAPI, gateway: Any) -> None:
                     query=query,
                     top_k=top_k,
                     collection=collection,
-                    filters=filters,
                 )
                 return {
                     "results": [with_evidence(row) for row in explained["results"]],
@@ -76,7 +58,6 @@ def register_retrieval(app: FastAPI, gateway: Any) -> None:
                 query=query,
                 top_k=top_k,
                 collection=collection,
-                filters=filters,
             )
             if rag_results:
                 return {
@@ -98,11 +79,6 @@ def register_retrieval(app: FastAPI, gateway: Any) -> None:
                 }
         # Local search via tag/title matching
         papers = paper_store.list(collection=collection)
-        if filters:
-            papers = [
-                paper for paper in papers
-                if _paper_extra_matches_filters(paper.extra, filters)
-            ]
         results = []
         query_lower = query.lower()
         for p in papers:

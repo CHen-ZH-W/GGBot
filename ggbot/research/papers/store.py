@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from ggbot.research.papers import Paper, ReadingStatus
+from ggbot.research.papers import Paper, ReadingStatus, without_legacy_paper_fields
 from ggbot.research.storage import AtomicFileSet, StoreLock, synchronized as _synchronized
 
 logger = logging.getLogger(__name__)
@@ -483,7 +483,7 @@ class PaperStore:
             for key in extra_remove or set():
                 paper.extra.pop(key, None)
             if extra:
-                paper.extra.update(extra)
+                paper.extra.update(without_legacy_paper_fields(extra))
             paper.updated_at = datetime.now(UTC).isoformat()
             self._save()
             return paper
@@ -509,7 +509,7 @@ class PaperStore:
             for key in extra_remove or set():
                 paper.extra.pop(key, None)
             if extra:
-                paper.extra.update(extra)
+                paper.extra.update(without_legacy_paper_fields(extra))
             paper.updated_at = datetime.now(UTC).isoformat()
             self._save()
             return paper

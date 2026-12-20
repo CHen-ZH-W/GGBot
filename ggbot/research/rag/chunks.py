@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ggbot.research.papers import without_legacy_paper_fields
+
 
 @dataclass
 class LocalDocument:
@@ -18,6 +20,9 @@ class LocalDocument:
     content_hash: str = ""
     source_hash: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.metadata = without_legacy_paper_fields(self.metadata)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -43,6 +48,9 @@ class LocalChunk:
     collection: str = "default"
     metadata: dict[str, Any] = field(default_factory=dict)
     embedding: list[float] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.metadata = without_legacy_paper_fields(self.metadata)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

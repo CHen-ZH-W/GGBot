@@ -26,10 +26,6 @@ __all__ = [
 ]
 
 
-def _metadata_equals(actual: Any, expected: Any) -> bool:
-    return str(actual or "").casefold() == str(expected or "").casefold()
-
-
 def _metadata_list_intersects(actual: Any, expected: Any) -> bool:
     if isinstance(expected, str):
         expected_values = [item.strip() for item in expected.split(",") if item.strip()]
@@ -78,9 +74,7 @@ class RAGClient(DocumentIndex):
         filters: dict[str, Any] | None = None,
         document_id: str | None = None,
     ) -> list[SearchResult]:
-        processed = self.query_processor.process(query)
-        if filters:
-            processed.filters.update({k: v for k, v in filters.items() if v not in (None, "", [])})
+        processed = self.query_processor.process(query, filters=filters)
         effective_collection = (
             collection
             if collection is not None
@@ -234,9 +228,7 @@ class RAGClient(DocumentIndex):
         mode: str | None = None,
         filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        processed = self.query_processor.process(query)
-        if filters:
-            processed.filters.update({k: v for k, v in filters.items() if v not in (None, "", [])})
+        processed = self.query_processor.process(query, filters=filters)
         results = await self.search(
             query,
             top_k=top_k,
@@ -529,56 +521,16 @@ class RAGClient(DocumentIndex):
         tags = processed.filters.get("tags") or []
         doc_type = processed.filters.get("doc_type")
         source_path = processed.filters.get("source_path")
-        source_type = processed.filters.get("source_type")
-        evidence_type = processed.filters.get("evidence_type")
-        authority_level = processed.filters.get("authority_level")
-        organization = processed.filters.get("organization")
-        topic_tags = processed.filters.get("topic_tags") or []
-        tech_stack = processed.filters.get("tech_stack") or []
-        implementation_status = processed.filters.get("implementation_status")
-        version = processed.filters.get("version")
-        if not any([
-            tags,
-            doc_type,
-            source_path,
-            source_type,
-            evidence_type,
-            authority_level,
-            organization,
-            topic_tags,
-            tech_stack,
-            implementation_status,
-            version,
-        ]):
+        if not (tags or doc_type or source_path):
             return hits
         filtered = []
         for hit in hits:
             metadata = hit.metadata or {}
-            if tags:
-                if not _metadata_list_intersects(metadata.get("tags", []), tags):
-                    continue
+            if tags and not _metadata_list_intersects(metadata.get("tags", []), tags):
+                continue
             if doc_type and metadata.get("doc_type") != doc_type:
                 continue
             if source_path and source_path not in str(metadata.get("source_path", "")):
-                continue
-            if source_type and not _metadata_equals(metadata.get("source_type"), source_type):
-                continue
-            if evidence_type and not _metadata_equals(metadata.get("evidence_type"), evidence_type):
-                continue
-            if authority_level and not _metadata_equals(metadata.get("authority_level"), authority_level):
-                continue
-            if organization and organization.casefold() not in str(metadata.get("organization", "")).casefold():
-                continue
-            if topic_tags and not _metadata_list_intersects(metadata.get("topic_tags", []), topic_tags):
-                continue
-            if tech_stack and not _metadata_list_intersects(metadata.get("tech_stack", []), tech_stack):
-                continue
-            if implementation_status and not _metadata_equals(
-                metadata.get("implementation_status"),
-                implementation_status,
-            ):
-                continue
-            if version and version.casefold() not in str(metadata.get("version", "")).casefold():
                 continue
             filtered.append(hit)
         return filtered

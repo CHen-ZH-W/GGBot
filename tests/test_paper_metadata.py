@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
+from ggbot.research.papers.batch import PaperBatchIngestStore
 from ggbot.research.papers.ingest import PaperMetadataEnricher, ingest_paper
 from ggbot.research.papers.store import PaperStore
 from ggbot.research.papers.tools import PaperIngestTool, PaperSearchTool
@@ -13,7 +15,53 @@ from ggbot.tools.base import ToolContext
 from tests.paper_provider_fakes import SequenceChatProvider, StaticChatProvider
 
 
-def test_paper_ingest_records_evidence_metadata_for_filtered_search(tmp_path: Path):
+_REMOVED_FIELDS = {
+    "topic_tags", "source_type", "evidence_type", "authority_level",
+    "organization", "version", "implementation_status", "tech_stack",
+}
+_BIBLIOGRAPHIC_FIELDS = {"title", "authors", "venue", "year", "arxiv_id", "doi", "tags", "published_at"}
+
+
+def test_legacy_catalogue_index_and_batch_drop_removed_fields_on_load_and_save(tmp_path: Path):
+    papers = tmp_path / "research" / "papers"
+    rag = tmp_path / "research" / "rag"
+    papers.mkdir(parents=True)
+    rag.mkdir()
+    legacy = {key: "obsolete" for key in _REMOVED_FIELDS}
+    legacy.update(tags_source="topic_tags", published_at="2025-04-28")
+    indexed = {**legacy, "paper_id": "p1", "tags": ["kept"], "source_revision": "abc"}
+    records = {
+        papers / "papers.jsonl": {"paper_id": "p1", "title": "Test", "tags": ["kept"], "extra": legacy},
+        papers / "import_batches.jsonl": {
+            "batch_id": "b1", "options": legacy, "items": [{"item_id": "i1", **legacy}],
+        },
+        rag / "documents.jsonl": {"doc_id": "p1", "title": "Test", "metadata": indexed},
+        rag / "chunks.jsonl": {"document_id": "p1", "chunk_id": "c1", "text": "orchard", "metadata": indexed},
+    }
+    for path, record in records.items():
+        path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    store = PaperStore(tmp_path)
+    batches = PaperBatchIngestStore(tmp_path)
+    client = RAGClient(workspace=tmp_path)
+    paper = store.get("p1")
+    batch = batches.get("b1")
+    document = client.store.get_document_summary("p1")
+    chunk = client.store.get_document_chunks("p1")[0]
+    for metadata in (paper.extra, batch["options"], batch["items"][0], document.metadata, chunk.metadata):
+        assert _REMOVED_FIELDS.isdisjoint(metadata)
+        assert "tags_source" not in metadata
+        assert metadata["published_at"] == "2025-04-28"
+    assert paper.tags == document.metadata["tags"] == chunk.metadata["tags"] == ["kept"]
+    assert document.metadata["source_revision"] == "abc"
+    store.update_metadata("p1", extra=legacy)
+    batches.update_item("b1", "i1", status="queued", **legacy)
+    client.store.update_document_metadata("p1", metadata=legacy)
+    for path in records:
+        assert "obsolete" not in path.read_text(encoding="utf-8")
+
+
+def test_paper_ingest_preserves_tags_and_citations_for_filtered_search(tmp_path: Path):
     source = tmp_path / "company-blog.md"
     source.write_text(
         "# Production RAG\n\nOfficial deployment notes mention reranking latency budgets.",
@@ -32,22 +80,15 @@ def test_paper_ingest_records_evidence_metadata_for_filtered_search(tmp_path: Pa
                 "title": "Production RAG Notes",
                 "pdf_path": str(source),
                 "collection": "reports",
-                "source_type": "company_blog",
-                "evidence_type": "production",
-                "authority_level": "official",
-                "organization": "Example AI",
-                "topic_tags": ["latency"],
-                "tech_stack": ["vllm"],
+                "tags": ["latency"],
+                "published_at": "2024-05-01",
             },
             ctx,
         )
         search_result = await search_tool.execute(
             {
-                "query": "reranking latency",
+                "query": "tag:latency reranking latency",
                 "collection": "reports",
-                "source_type": "company_blog",
-                "evidence_type": "production",
-                "topic_tags": ["latency"],
             },
             ctx,
         )
@@ -58,21 +99,19 @@ def test_paper_ingest_records_evidence_metadata_for_filtered_search(tmp_path: Pa
     chunks = rag_client.store.get_document_chunks(paper.paper_id, collection=paper.collection)
 
     assert not ingest_result.is_error
-    assert paper.extra["source_type"] == "company_blog"
-    assert paper.extra["evidence_type"] == "production"
-    assert paper.extra["authority_level"] == "official"
-    assert chunks[0].metadata["source_type"] == "company_blog"
+    assert paper.tags == ["latency"]
+    assert chunks[0].metadata["tags"] == paper.tags
+    assert chunks[0].metadata["published_at"] == "2024-05-01"
+    assert _REMOVED_FIELDS.isdisjoint(paper.extra)
+    assert _REMOVED_FIELDS.isdisjoint(chunks[0].metadata)
     assert not search_result.is_error
     assert "Paper Search Results" in search_result.output
     assert "**Citation**:" in search_result.output
-    assert "source=company_blog" in search_result.output
-    assert "role=production" in search_result.output
-    assert "**Technical Layer**:" in search_result.output
-    assert "topics=latency" in search_result.output
-    assert "tech=vllm" in search_result.output
+    assert "**Evidence**" not in search_result.output
+    assert "**Technical Layer**" not in search_result.output
 
 
-def test_paper_ingest_uses_source_url_for_low_risk_metadata_without_rule_tags(tmp_path: Path):
+def test_paper_ingest_infers_date_from_url_without_classification(tmp_path: Path):
     source = tmp_path / "vllm-serving-report.md"
     source.write_text(
         "# vLLM Serving Report\n\n"
@@ -102,16 +141,10 @@ def test_paper_ingest_uses_source_url_for_low_risk_metadata_without_rule_tags(tm
     chunks = rag_client.store.get_document_chunks(paper.paper_id, collection=paper.collection)
 
     assert not result.is_error
-    assert paper.extra["source_type"] == "company_blog"
-    assert paper.extra["evidence_type"] == ""
-    assert paper.extra["authority_level"] == ""
-    assert paper.extra["organization"] == "Meta Engineering"
     assert paper.extra["published_at"] == "2024-05-01"
-    assert paper.extra["implementation_status"] == ""
-    assert paper.extra["tech_stack"] == []
-    assert paper.extra["topic_tags"] == []
     assert paper.tags == []
-    assert chunks[0].metadata["source_type"] == "company_blog"
+    assert _REMOVED_FIELDS.isdisjoint(paper.extra)
+    assert _REMOVED_FIELDS.isdisjoint(chunks[0].metadata)
     assert chunks[0].metadata["tags"] == paper.tags
 
 
@@ -128,11 +161,7 @@ def test_paper_ingest_uses_metadata_model_for_generated_fields(tmp_path: Path):
         '"venue":"ExampleConf",'
         '"year":2026,'
         '"tags":["citation-planning","scientific-qa","calibration"],'
-        '"source_type":"paper",'
-        '"evidence_type":"benchmark",'
-        '"authority_level":"peer_reviewed",'
-        '"topic_tags":["citation-planning","evaluation"],'
-        '"tech_stack":["DeltaGraph"]}'
+        '"published_at":"2026-02-12"}'
     )
     paper_store = PaperStore(tmp_path)
     paper_store.create_collection("papers")
@@ -158,12 +187,12 @@ def test_paper_ingest_uses_metadata_model_for_generated_fields(tmp_path: Path):
     assert paper.year == 2026
     assert paper.tags == ["citation-planning", "scientific-qa", "calibration"]
     assert paper.extra["metadata_parse_method"] == "model"
-    assert paper.extra["topic_tags"] == ["citation-planning", "evaluation"]
+    assert paper.extra["published_at"] == "2026-02-12"
     assert chunks[0].metadata["tags"] == paper.tags
     assert chunks[0].metadata["metadata_parse_method"] == "model"
 
 
-def test_paper_ingest_falls_back_to_topic_tags_when_primary_tags_are_empty(tmp_path: Path):
+def test_paper_ingest_ignores_legacy_model_fields_even_when_tags_are_empty(tmp_path: Path):
     source = tmp_path / "topic-only.md"
     source.write_text(
         "# Topic-only Metadata\n\nMCP code execution improves agent tool efficiency.",
@@ -190,9 +219,11 @@ def test_paper_ingest_falls_back_to_topic_tags_when_primary_tags_are_empty(tmp_p
     chunks = rag_client.store.get_document_chunks(paper.paper_id)
 
     assert not result.is_error
-    assert paper.tags == ["mcp", "code-execution", "tool-calling"]
-    assert paper.extra["topic_tags"] == paper.tags
-    assert paper.extra["tags_source"] == "topic_tags"
+    assert paper.tags == []
+    assert paper.extra["tags_source"] == "empty"
+    assert paper.extra["metadata_parse_method"] == "heuristic"
+    assert _REMOVED_FIELDS.isdisjoint(paper.extra)
+    assert _REMOVED_FIELDS.isdisjoint(chunks[0].metadata)
     assert chunks[0].metadata["tags"] == paper.tags
 
 
@@ -208,10 +239,7 @@ def test_remote_article_uses_parsed_title_over_conflicting_model_title(tmp_path:
     paper_store = PaperStore(tmp_path)
     provider = StaticChatProvider(
         '{"title":"Demystifying evals for AI agents","authors":[],"venue":"","year":null,'
-        '"arxiv_id":"","doi":"","tags":["tool-use"],"source_type":"company_blog",'
-        '"evidence_type":"practice","authority_level":"official","organization":"Anthropic",'
-        '"version":"","published_at":"","implementation_status":"","topic_tags":["reasoning"],'
-        '"tech_stack":[]}'
+        '"arxiv_id":"","doi":"","tags":["tool-use"],"published_at":""}'
     )
 
     async def _run():
@@ -300,9 +328,7 @@ def test_metadata_model_accepts_loose_field_text() -> None:
     assert metadata.authors == ["Mira Chen", "Noah Patel"]
     assert metadata.year == 2026
     assert metadata.tags == ["citation-planning", "scientific-qa"]
-    assert metadata.source_type == "paper"
-    assert metadata.evidence_type == "benchmark"
-    assert metadata.authority_level == "peer_reviewed"
+    assert _REMOVED_FIELDS.isdisjoint(vars(metadata))
 
 
 def test_metadata_model_requests_complete_json_without_tools() -> None:
@@ -314,15 +340,7 @@ def test_metadata_model_requests_complete_json_without_tools() -> None:
         '"arxiv_id":"",'
         '"doi":"",'
         '"tags":["structured-output"],'
-        '"source_type":"paper",'
-        '"evidence_type":"",'
-        '"authority_level":"",'
-        '"organization":"",'
-        '"version":"",'
-        '"published_at":"",'
-        '"implementation_status":"",'
-        '"topic_tags":[],'
-        '"tech_stack":[]}'
+        '"published_at":"2026-07-13"}'
     )
     enricher = PaperMetadataEnricher(provider)
 
@@ -331,12 +349,17 @@ def test_metadata_model_requests_complete_json_without_tools() -> None:
     assert provider.calls
     assert provider.calls[0][1]["tools"] is None
     assert provider.calls[0][1]["max_tokens"] is None
-    assert "Fill this exact JSON template" in provider.calls[0][0][1].content
+    system, user = provider.calls[0][0]
+    assert all(field not in system.content for field in _REMOVED_FIELDS)
+    template, payload = user.content.split("\n\nInput:\n")
+    assert set(json.loads(template.split("\n", 1)[1])) == _BIBLIOGRAPHIC_FIELDS
+    assert set(json.loads(payload)["deterministic_parse"]) == _BIBLIOGRAPHIC_FIELDS
+    assert set(vars(metadata)) == _BIBLIOGRAPHIC_FIELDS
     assert metadata.title == "Prompted JSON Import"
     assert metadata.authors == ["Ada Lovelace"]
     assert metadata.year == 2026
     assert metadata.tags == ["structured-output"]
-    assert metadata.source_type == "paper"
+    assert metadata.published_at == "2026-07-13"
 
 
 def test_metadata_model_repairs_incomplete_json_once() -> None:
@@ -346,9 +369,7 @@ def test_metadata_model_repairs_incomplete_json_once() -> None:
             (
                 '{"title":"Recovered Metadata","authors":["Mira Chen"],'
                 '"venue":"","year":null,"arxiv_id":"","doi":"","tags":[],'
-                '"source_type":"paper","evidence_type":"","authority_level":"",'
-                '"organization":"","version":"","published_at":"",'
-                '"implementation_status":"","topic_tags":[],"tech_stack":[]}'
+                '"published_at":""}'
             ),
         ]
     )
@@ -363,7 +384,7 @@ def test_metadata_model_repairs_incomplete_json_once() -> None:
     )
     assert metadata.title == "Recovered Metadata"
     assert metadata.authors == ["Mira Chen"]
-    assert metadata.source_type == "paper"
+    assert set(vars(metadata)) == _BIBLIOGRAPHIC_FIELDS
 
 
 def test_paper_ingest_extracts_markdown_metadata_without_manual_title(tmp_path: Path):
@@ -489,7 +510,7 @@ def test_paper_ingest_ignores_unknown_model_date_when_markdown_has_date(tmp_path
     assert paper.extra["year_source"] == "parsed"
 
 
-def test_paper_ingest_uses_frontmatter_evidence_metadata_for_tags(tmp_path: Path):
+def test_paper_ingest_keeps_tags_and_date_but_ignores_legacy_frontmatter(tmp_path: Path):
     source = tmp_path / "frontmatter-report.md"
     source.write_text(
         "---\n"
@@ -497,6 +518,8 @@ def test_paper_ingest_uses_frontmatter_evidence_metadata_for_tags(tmp_path: Path
         "evidence_type: benchmark\n"
         "authority_level: official\n"
         "organization: Example Lab\n"
+        "version: v2\n"
+        "implementation_status: available\n"
         "published_at: 2026-07-13\n"
         "tags: rag, chroma, bm25, retrieval, benchmark\n"
         "tech_stack: RAG, Chroma, BM25\n"
@@ -520,12 +543,8 @@ def test_paper_ingest_uses_frontmatter_evidence_metadata_for_tags(tmp_path: Path
     chunks = rag_client.store.get_document_chunks(paper.paper_id, collection=paper.collection)
 
     assert not result.is_error
-    assert paper.extra["source_type"] == "tech_report"
-    assert paper.extra["evidence_type"] == "benchmark"
-    assert paper.extra["authority_level"] == "official"
-    assert paper.extra["organization"] == "Example Lab"
+    assert _REMOVED_FIELDS.isdisjoint(paper.extra)
+    assert _REMOVED_FIELDS.isdisjoint(chunks[0].metadata)
     assert paper.extra["published_at"] == "2026-07-13"
-    assert paper.extra["tech_stack"] == ["RAG", "Chroma", "BM25"]
-    assert paper.extra["topic_tags"] == ["retrieval", "benchmark", "latency"]
     assert paper.tags == ["rag", "chroma", "bm25", "retrieval", "benchmark"]
     assert chunks[0].metadata["tags"] == paper.tags

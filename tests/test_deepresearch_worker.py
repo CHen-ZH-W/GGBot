@@ -26,7 +26,6 @@ async def _ingest_claim_evidence_paper(client: RAGClient) -> None:
         document_id="paper-claim-evidence",
         title="Trustworthy Harness",
         metadata={
-            "source_type": "paper",
             "source_url": "https://example.org/trustworthy-harness",
         },
     )
@@ -73,6 +72,7 @@ def test_paper_rag_worker_saves_evidence_package_metadata(tmp_path: Path):
     assert evidence["source_id"] == "paper-claim-evidence"
     assert evidence["chunk_id"].startswith("paper-claim-evidence")
     assert evidence["source_type"] == "paper"
+    assert "source_type" not in evidence["metadata"]
     assert evidence["title"] == "Trustworthy Harness"
     assert evidence["url"] == "https://example.org/trustworthy-harness"
     assert evidence["section"] == "Claim Evidence"

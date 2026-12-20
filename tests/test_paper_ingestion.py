@@ -225,12 +225,7 @@ def test_paper_ingest_model_corrects_pdf_year_and_improves_tags(tmp_path: Path, 
     source.write_bytes(b"%PDF-1.4\n% fake test pdf\n")
     provider = StaticChatProvider(
         '{"year":2024,'
-        '"tags":["paper","model","hybrid-retrieval"],'
-        '"source_type":"paper",'
-        '"evidence_type":"benchmark",'
-        '"authority_level":"peer_reviewed",'
-        '"topic_tags":["retrieval","reranking","model"],'
-        '"tech_stack":["RAG"]}'
+        '"tags":["paper","model","hybrid-retrieval"]}'
     )
     paper_store = PaperStore(tmp_path)
     paper_store.create_collection("papers")
@@ -413,7 +408,7 @@ def test_paper_ingest_skips_pdf_text_model_by_default(tmp_path: Path, monkeypatc
     source = tmp_path / "fast.pdf"
     source.write_bytes(b"%PDF-1.4\n% fake test pdf\n")
     provider = StaticChatProvider(
-        '{"tags":["hybrid-retrieval"],"topic_tags":["retrieval"],"tech_stack":["BM25"]}'
+        '{"tags":["hybrid-retrieval"]}'
     )
     paper_store = PaperStore(tmp_path)
     paper_store.create_collection("papers")
@@ -561,7 +556,7 @@ def test_full_text_upgrades_watcher_metadata_and_preserves_user_edits(tmp_path):
     assert watcher.get_status("arxiv:item") == "metadata_only"
     paper_id = store.list()[0].paper_id
     store.add_note(paper_id, "Keep this note")
-    store.update_metadata(paper_id, tags=["reading-group"], extra={"source_type": "tech_report"})
+    store.update_metadata(paper_id, tags=["reading-group"], extra={"published_at": "2025-02-24"})
     source = tmp_path / "attached.md"
     source.write_text("# Existing catalogue entry\n\nA searchable lemon orchard.", encoding="utf-8")
     rag = RAGClient(workspace=tmp_path)
@@ -574,7 +569,8 @@ def test_full_text_upgrades_watcher_metadata_and_preserves_user_edits(tmp_path):
     assert paper.notes_summary == "Keep this note" and paper.collection_id == collection["collection_id"]
     assert paper.authors == ["Original author"] and "reading-group" in paper.tags
     assert watcher.get_status("arxiv:item") == "ingested"
-    hits = asyncio.run(rag.search("orchard", mode="bm25", filters={"source_type": "tech_report"}))
+    hits = asyncio.run(rag.search("orchard", mode="bm25", filters={"tags": ["reading-group"]}))
     assert [hit.document_id for hit in hits] == [paper_id]
+    assert hits[0].metadata["published_at"] == "2025-02-24"
     retried = asyncio.run(tool.execute({"title": paper.title, "source_path": paper.pdf_path}, ctx))
     assert "Duplicate" in retried.output and Path(paper.pdf_path).is_file()

@@ -25,7 +25,6 @@ from .metadata import (
     _match_arxiv,
     _merge_metadata,
     _metadata_has_values,
-    _normalise_evidence_metadata,
     _normalise_tags,
     _parse_year,
     _year_from_arxiv_id,
@@ -190,15 +189,7 @@ async def ingest_paper(
     collection: str = "",
     collection_id: str = "",
     tags: list[str] | None = None,
-    source_type: str = "",
-    evidence_type: str = "",
-    authority_level: str = "",
-    organization: str = "",
-    version: str = "",
     published_at: str = "",
-    implementation_status: str = "",
-    topic_tags: list[str] | None = None,
-    tech_stack: list[str] | None = None,
     image_paths: list[str | Path] | None = None,
     workspace: Path | None = None,
     memory_store: Any = None,
@@ -242,10 +233,12 @@ async def ingest_paper(
     is_pdf_source = resolved_source is not None and resolved_source.suffix.lower() == ".pdf"
     structured_pdf = bool(is_pdf_source and getattr(rag_client, "uses_structured_pdf", lambda _: False)(resolved_source))
     extracted = extract_paper_metadata(resolved_source) if resolved_source is not None else ExtractedPaperMetadata()
-    text_preview = _text_preview(
-        resolved_source,
-        max_chars=int(getattr(metadata_enricher, "max_preview_chars", 8000) or 8000),
-    )
+    text_preview = ""
+    if metadata_enricher is not None:
+        text_preview = _text_preview(
+            resolved_source,
+            max_chars=int(getattr(metadata_enricher, "max_preview_chars", 8000) or 8000),
+        )
     corrected_pdf_text, corrected_pdf_error = await _correct_pdf_text_for_index(
         metadata_enricher=metadata_enricher,
         title=title or extracted.title,
@@ -267,7 +260,6 @@ async def ingest_paper(
         text_preview=text_preview,
     )
     bibliographic_metadata = _merge_metadata(model_metadata, extracted)
-    structured_metadata = _merge_metadata(model_metadata, extracted)
 
     clean_source_filename = Path(source_filename).name.strip() if source_filename else ""
     filename_title = Path(clean_source_filename).stem if clean_source_filename else ""
@@ -293,14 +285,12 @@ async def ingest_paper(
         raise ValueError("title is required when no paper file is available for metadata extraction")
     clean_authors = authors or bibliographic_metadata.authors or []
     clean_venue = venue or bibliographic_metadata.venue
-    clean_arxiv_id = arxiv_id or model_metadata.arxiv_id or extracted.arxiv_id or _match_arxiv(source_url)
-    clean_doi = doi or model_metadata.doi or extracted.doi
-    year_from_published_at = _parse_year(
-        published_at
-        or model_metadata.published_at
-        or extracted.published_at
-        or _infer_date(source_url)
+    clean_arxiv_id = arxiv_id or bibliographic_metadata.arxiv_id or _match_arxiv(source_url)
+    clean_doi = doi or bibliographic_metadata.doi
+    clean_published_at = (
+        published_at.strip() or bibliographic_metadata.published_at.strip() or _infer_date(source_url)
     )
+    year_from_published_at = _parse_year(clean_published_at)
     year_from_arxiv_id = _year_from_arxiv_id(clean_arxiv_id)
     context_year, context_year_source = _year_from_named_context(
         title=clean_title,
@@ -329,41 +319,23 @@ async def ingest_paper(
     elif context_year is not None:
         clean_year = context_year
         year_source = context_year_source
-    evidence_metadata = _normalise_evidence_metadata(
-        source_type=source_type,
-        evidence_type=evidence_type,
-        authority_level=authority_level,
-        organization=organization,
-        version=version,
-        published_at=published_at,
-        implementation_status=implementation_status,
-        topic_tags=topic_tags,
-        tech_stack=tech_stack,
-        extracted=structured_metadata,
-        source_url=source_url,
-        source_path=resolved_source,
-        title=clean_title,
-        venue=clean_venue,
-        arxiv_id=clean_arxiv_id,
-        doi=clean_doi,
-        text_preview=text_preview,
-    )
+    extra: dict[str, Any] = {"published_at": clean_published_at}
     if metadata_enricher is not None:
-        evidence_metadata["metadata_parse_method"] = "model" if _metadata_has_values(model_metadata) else "heuristic"
+        extra["metadata_parse_method"] = "model" if _metadata_has_values(model_metadata) else "heuristic"
         if model_error:
-            evidence_metadata["metadata_model_error"] = model_error[:300]
+            extra["metadata_model_error"] = model_error[:300]
     if clean_source_filename:
-        evidence_metadata["source_filename"] = clean_source_filename
+        extra["source_filename"] = clean_source_filename
     if title_source:
-        evidence_metadata["title_source"] = title_source
+        extra["title_source"] = title_source
     if year_source:
-        evidence_metadata["year_source"] = year_source
+        extra["year_source"] = year_source
     else:
-        evidence_metadata["year_status"] = "needs_review"
+        extra["year_status"] = "needs_review"
     clean_tags = _normalise_tags(
         explicit_tags=tags,
-        extracted_tags=structured_metadata.tags,
-        evidence_metadata=evidence_metadata,
+        extracted_tags=bibliographic_metadata.tags,
+        extra=extra,
     )
 
     dedup_title = explicit_title or extracted.title or clean_title
@@ -378,17 +350,17 @@ async def ingest_paper(
 
     parsed_text_path = ""
     if structured_pdf:
-        evidence_metadata["pdf_index_parser"] = "mineru"
-        evidence_metadata["text_parse_method"] = "mineru"
+        extra["pdf_index_parser"] = "mineru"
+        extra["text_parse_method"] = "mineru"
     elif corrected_pdf_text and resolved_source is not None and workspace is not None:
         parsed_text_path = _write_corrected_pdf_text(resolved_source, corrected_pdf_text)
-        evidence_metadata["text_parse_method"] = "model_corrected"
-        evidence_metadata["parsed_text_path"] = parsed_text_path
-        evidence_metadata["original_pdf_path"] = str(resolved_source)
+        extra["text_parse_method"] = "model_corrected"
+        extra["parsed_text_path"] = parsed_text_path
+        extra["original_pdf_path"] = str(resolved_source)
     elif is_pdf_source:
-        evidence_metadata["text_parse_method"] = "heuristic"
+        extra["text_parse_method"] = "heuristic"
         if corrected_pdf_error:
-            evidence_metadata["text_parse_model_error"] = corrected_pdf_error[:300]
+            extra["text_parse_model_error"] = corrected_pdf_error[:300]
 
     paper_id = str(uuid.uuid4())[:12]
     paper = Paper(
@@ -406,7 +378,7 @@ async def ingest_paper(
         tags=clean_tags,
         extra={
             "source_kind": "url" if source_url else "file" if resolved_source else "metadata",
-            **evidence_metadata,
+            **extra,
         },
     )
     if resolved_source is not None:
@@ -564,7 +536,6 @@ async def index_paper_for_rag(
     paper: Paper,
     source_path: str | Path | None,
     parsed_text_path: str = "",
-    evidence_metadata: dict[str, Any] | None = None,
     image_paths: list[str | Path] | None = None,
     memory_store: Any = None,
 ) -> dict[str, Any]:
@@ -574,15 +545,13 @@ async def index_paper_for_rag(
         try:
             use_pdf = getattr(rag_client, "uses_structured_pdf", lambda _: False)(resolved_source)
             rag_source = Path(parsed_text_path) if parsed_text_path and not use_pdf else resolved_source
-            if evidence_metadata is None:
-                evidence_metadata = {key: value for key, value in paper.extra.items()
-                                     if key not in {"rag_status", "source_kind"}}
+            extra = {key: value for key, value in paper.extra.items() if key not in {"rag_status", "source_kind"}}
             doc = await rag_client.ingest_path(
                 rag_source,
                 collection=paper.collection,
                 document_id=paper.paper_id,
                 title=paper.title,
-                metadata=paper_rag_metadata(paper, extra=evidence_metadata),
+                metadata=paper_rag_metadata(paper, extra=extra),
                 image_paths=image_paths or [],
             )
             summary = await rag_client.get_document_summary(doc.doc_id, collection=paper.collection)

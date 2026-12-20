@@ -179,16 +179,16 @@ def test_query_processor_extracts_filters_and_keywords():
     assert "RAG" in processed.keywords
 
 
-def test_query_processor_extracts_evidence_chain_filters():
-    processed = QueryProcessor().process(
-        "source_type:company_blog evidence:production topic:serving,latency tech:vllm rerank latency"
+def test_query_processor_treats_removed_filters_as_search_text():
+    query = (
+        "source_type:paper kind:report evidence:production authority:official org:lab "
+        "topic:serving,latency tech:vllm status:prototype version:v1 rerank latency"
     )
-
-    assert processed.search_query == "rerank latency"
-    assert processed.filters["source_type"] == "company_blog"
-    assert processed.filters["evidence_type"] == "production"
-    assert processed.filters["topic_tags"] == ["serving", "latency"]
-    assert processed.filters["tech_stack"] == ["vllm"]
+    processed = QueryProcessor().process(
+        f"tag:rag {query}", filters={"organization": "lab", "topic_tags": ["latency"]}
+    )
+    assert processed.search_query == query
+    assert processed.filters == {"tags": ["rag"]}
 
 
 def test_rag_client_applies_query_filters_and_explains_search(tmp_path: Path):
@@ -218,7 +218,7 @@ def test_rag_client_applies_query_filters_and_explains_search(tmp_path: Path):
     assert explanation["retrieval"]["mode"] == "hybrid"
 
 
-def test_rag_client_filters_evidence_metadata(tmp_path: Path):
+def test_rag_client_filters_tags_and_document_type(tmp_path: Path):
     client = RAGClient(workspace=tmp_path)
 
     async def _run():
@@ -226,33 +226,21 @@ def test_rag_client_filters_evidence_metadata(tmp_path: Path):
             "Production rollout notes discuss reranking latency and cache behavior.",
             document_id="company-note",
             collection="evidence",
-            metadata={
-                "source_type": "company_blog",
-                "evidence_type": "production",
-                "authority_level": "official",
-                "topic_tags": ["latency", "serving"],
-                "tech_stack": ["vllm"],
-            },
+            metadata={"tags": ["latency", "serving"], "doc_type": "md"},
         )
         await client.ingest_text(
             "A paper studies reranking quality with controlled benchmarks.",
             document_id="paper-note",
             collection="evidence",
-            metadata={
-                "source_type": "paper",
-                "evidence_type": "theory",
-                "authority_level": "peer_reviewed",
-                "topic_tags": ["rerank"],
-                "tech_stack": ["bert"],
-            },
+            metadata={"tags": ["rerank"], "doc_type": "pdf"},
         )
         hits = await client.search(
             "reranking latency",
             collection="evidence",
-            filters={"source_type": "company_blog", "topic_tags": ["latency"]},
+            filters={"doc_type": "md", "tags": ["latency"]},
         )
         inline_hits = await client.search(
-            "source_type:paper evidence:theory reranking",
+            "type:pdf tag:rerank reranking",
             collection="evidence",
         )
         return hits, inline_hits
@@ -417,15 +405,15 @@ def test_filter_applies_to_candidates_before_small_top_k_in_each_mode(tmp_path):
     async def run():
         for i in range(24):
             await client.ingest_text("orchard orchard orchard", document_id=f"blog-{i}",
-                                     metadata={"source_type": "blog"})
+                                     metadata={"tags": ["other"]})
         await client.ingest_text("Five trees grow in this orchard.", document_id="paper-only",
-                                 metadata={"source_type": "paper"})
+                                 metadata={"tags": ["target"]})
         for mode in ("bm25", "dense", "hybrid"):
             client.retrieval_mode = mode
             for k in (1, 2):
-                hits = await client.search("orchard", top_k=k, filters={"source_type": "paper"})
+                hits = await client.search("orchard", top_k=k, filters={"tags": ["target"]})
                 assert [h.document_id for h in hits] == ["paper-only"]
-            response = await tool.execute({"query": "orchard", "top_k": 1, "source_type": "paper"},
+            response = await tool.execute({"query": "tag:target orchard", "top_k": 1},
                                           ToolContext(workspace=tmp_path))
             assert "paper-only" in response.output and "blog-" not in response.output
 

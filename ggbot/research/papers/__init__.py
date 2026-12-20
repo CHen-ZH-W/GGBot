@@ -12,6 +12,20 @@ from enum import Enum
 from typing import Any
 
 
+_REMOVED_PAPER_FIELDS = {
+    "topic_tags", "source_type", "evidence_type", "authority_level",
+    "organization", "version", "implementation_status", "tech_stack",
+}
+
+
+def without_legacy_paper_fields(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Drop obsolete top-level fields from catalogue, import and index records."""
+    cleaned = {key: value for key, value in metadata.items() if key not in _REMOVED_PAPER_FIELDS}
+    if cleaned.get("tags_source") == "topic_tags":
+        del cleaned["tags_source"]
+    return cleaned
+
+
 class ReadingStatus(str, Enum):
     UNREAD = "unread"
     SKIMMING = "skimming"
@@ -74,6 +88,9 @@ class Paper:
     # Extra metadata the user or tools may attach
     extra: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        self.extra = without_legacy_paper_fields(self.extra)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "paper_id": self.paper_id,
@@ -117,5 +134,5 @@ class Paper:
             notes_summary=str(data.get("notes_summary", "")),
             created_at=str(data.get("created_at", "")),
             updated_at=str(data.get("updated_at", "")),
-            extra=data.get("extra", {}),
+            extra=data.get("extra") or {},
         )

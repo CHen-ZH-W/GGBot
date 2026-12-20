@@ -14,7 +14,6 @@ from .metadata import (
     ExtractedPaperMetadata,
     _clean_list,
     _clean_metadata_scalar,
-    _clean_source_type,
     _clean_tags,
     _match_arxiv,
     _match_doi,
@@ -87,15 +86,7 @@ class PaperMetadataEnricher:
             "arxiv_id": "",
             "doi": "",
             "tags": [],
-            "source_type": "",
-            "evidence_type": "",
-            "authority_level": "",
-            "organization": "",
-            "version": "",
             "published_at": "",
-            "implementation_status": "",
-            "topic_tags": [],
-            "tech_stack": [],
         }
         messages = [
             AgentMessage(
@@ -108,8 +99,8 @@ class PaperMetadataEnricher:
                     "Use JSON strings for scalar text, arrays of strings for list fields, "
                     "and an integer or null for year. Use empty strings, empty arrays, or null "
                     "when evidence is unavailable. Never leave JSON unfinished. "
-                    "Do not invent DOI, arXiv IDs, organizations, dates, versions, or authors; "
-                    "leave a field empty when it is not supported by the title, URL, metadata, or text. "
+                    "Do not invent DOI, arXiv IDs, dates, or authors. "
+                    "Leave a field empty when it is not supported by the title, URL, metadata, or text. "
                     "Treat deterministic_parse as fallible parser output, not as authoritative truth. "
                     "Fill title, authors, venue, year, arxiv_id, doi, and published_at only from "
                     "explicit bibliographic metadata, the title block, source URL, source filename, "
@@ -117,15 +108,8 @@ class PaperMetadataEnricher:
                     "publication year 20YY. If a parsed year is only an incidental year in the body, "
                     "references, copyright, or model names, leave year empty unless visible "
                     "publication metadata supports it. "
-                    "Use source_type only from: paper, tech_report, company_blog, personal_blog. "
-                    "Use evidence_type as a short role such as theory, benchmark, production, practice, or reference. "
-                    "Use authority_level as peer_reviewed, official, practitioner, or unknown. "
-                    "tags is the primary 3-5 item list shown and filtered in the paper library. "
-                    "topic_tags is a secondary list of narrower retrieval facets; it may overlap with tags "
-                    "but must not replace tags. When the text provides enough evidence, do not leave tags empty "
-                    "merely because topic_tags is populated. "
-                    "Tags must be concise lowercase topical labels. "
-                    "Prefer methods, tasks, datasets, systems, and technical themes; avoid generic "
+                    "When supported by the text, provide 3-5 concise lowercase tags for the paper library. "
+                    "Prefer methods, tasks, datasets, systems, and technical themes. Avoid generic "
                     "tags such as paper, research, ai, model, method, or study."
                 ),
             ),
@@ -362,9 +346,6 @@ def _valid_corrected_pdf_text(original: str, corrected: str) -> bool:
 
 
 def _metadata_from_dict(data: dict[str, Any]) -> ExtractedPaperMetadata:
-    raw_source_type = _clean_source_type(_model_str(data.get("source_type")))
-    if raw_source_type not in {"paper", "tech_report", "company_blog", "personal_blog"}:
-        raw_source_type = ""
     return ExtractedPaperMetadata(
         title=_model_str(data.get("title")),
         authors=_model_authors(data.get("authors")),
@@ -373,15 +354,7 @@ def _metadata_from_dict(data: dict[str, Any]) -> ExtractedPaperMetadata:
         arxiv_id=_model_arxiv_id(data.get("arxiv_id")),
         doi=_model_doi(data.get("doi")),
         tags=_clean_tags(data.get("tags"), filter_generic=True),
-        source_type=raw_source_type,
-        evidence_type=_model_str(data.get("evidence_type")),
-        authority_level=_model_str(data.get("authority_level")),
-        organization=_model_str(data.get("organization")),
-        version=_model_str(data.get("version")),
         published_at=_model_str(data.get("published_at")),
-        implementation_status=_model_str(data.get("implementation_status")),
-        topic_tags=_clean_tags(data.get("topic_tags"), filter_generic=True),
-        tech_stack=_clean_list(data.get("tech_stack")),
     )
 
 
@@ -422,11 +395,6 @@ _MODEL_FIELD_ALIASES = {
     "arxiv_id": "arxiv_id",
     "doi": "doi",
     "tags": "tags",
-    "source_type": "source_type",
-    "evidence_type": "evidence_type",
-    "authority_level": "authority_level",
-    "organization": "organization",
-    "version": "version",
     "published_at": "published_at",
     "published": "published_at",
     "published_on": "published_at",
@@ -434,9 +402,6 @@ _MODEL_FIELD_ALIASES = {
     "date": "published_at",
     "date_published": "published_at",
     "datepublished": "published_at",
-    "implementation_status": "implementation_status",
-    "topic_tags": "topic_tags",
-    "tech_stack": "tech_stack",
 }
 
 

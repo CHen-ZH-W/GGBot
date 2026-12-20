@@ -11,7 +11,6 @@ from ggbot.research.papers.article_assets import article_directory
 from ggbot.research.papers.article_download import download_result
 from ggbot.research.papers.batch import PaperBatchIngestService
 from ggbot.research.papers.ingest import ingest_paper, replace_paper_source
-from ggbot.research.papers.library_tools import source_fields
 from ggbot.research.papers.store import PaperStore
 from ggbot.tools.base import Tool, ToolContext
 
@@ -81,7 +80,6 @@ class PaperIngestTool(_PaperBatchTool):
             "collection_id": {"type": "string"},
             "tags": {"type": "array", "items": {"type": "string"}},
             "published_at": {"type": "string"},
-            **source_fields(importing=True),
         }
 
     @classmethod
@@ -163,15 +161,7 @@ class PaperIngestTool(_PaperBatchTool):
                 collection=str(arguments.get("collection", "")),
                 collection_id=str(arguments.get("collection_id", "")),
                 tags=arguments.get("tags"),
-                source_type=str(arguments.get("source_type", "")),
-                evidence_type=str(arguments.get("evidence_type", "")),
-                authority_level=str(arguments.get("authority_level", "")),
-                organization=str(arguments.get("organization", "")),
-                version=str(arguments.get("version", "")),
                 published_at=str(arguments.get("published_at", "")),
-                implementation_status=str(arguments.get("implementation_status", "")),
-                topic_tags=arguments.get("topic_tags"),
-                tech_stack=arguments.get("tech_stack"),
                 image_paths=arguments.get("image_paths", []),
                 workspace=ctx.workspace,
                 memory_store=self._memory,

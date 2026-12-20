@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ggbot.research.papers import without_legacy_paper_fields
 from ggbot.research.workflows.scheduler import SchedulerContext, TaskResult
 
 
@@ -16,7 +17,6 @@ class PaperEvidenceCandidate(BaseModel):
 
     source_id: str = ""
     chunk_id: str = ""
-    source_type: str = "paper"
     title: str = ""
     url: str = ""
     page: int | None = None
@@ -36,7 +36,6 @@ class PaperEvidenceCandidate(BaseModel):
             task_id=task_id,
             source_id=self.source_id,
             chunk_id=self.chunk_id,
-            source_type=self.source_type,
             title=self.title,
             url=self.url,
             page=self.page,
@@ -219,13 +218,12 @@ class PaperRAGResearchWorker:
 
 
 def _candidate_from_search_result(result: Any) -> PaperEvidenceCandidate:
-    metadata = dict(getattr(result, "metadata", {}) or {})
+    metadata = without_legacy_paper_fields(getattr(result, "metadata", {}) or {})
     section = str(metadata.get("section", "")).strip() or _section_path(metadata.get("section_path"))
     image = _first_image(metadata.get("images"))
     return PaperEvidenceCandidate(
         source_id=str(metadata.get("source_ref") or getattr(result, "document_id", "")).strip(),
         chunk_id=str(getattr(result, "chunk_id", "")).strip(),
-        source_type=str(metadata.get("source_type", "paper")).strip() or "paper",
         title=str(metadata.get("title", "")).strip(),
         url=str(metadata.get("source_url") or metadata.get("url") or "").strip(),
         page=_optional_int(getattr(result, "page", None) or metadata.get("page")),

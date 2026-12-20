@@ -433,15 +433,7 @@ def test_paper_batch_derives_tags_independently_from_each_item_content(tmp_path:
                         "arxiv_id": "",
                         "doi": "",
                         "tags": tags,
-                        "source_type": "paper",
-                        "evidence_type": "",
-                        "authority_level": "unknown",
-                        "organization": "",
-                        "version": "",
                         "published_at": "",
-                        "implementation_status": "",
-                        "topic_tags": [],
-                        "tech_stack": [],
                     }
                 )
             )

@@ -17,7 +17,6 @@ from ggbot.research.papers.evidence import PaperEvidence, TableMarkup, valid_id
 
 from .paper_support import (
     _delete_library_file,
-    _evidence_update_from_body,
     _http_source_path,
     _read_markdown_library_file,
     _research_workspace,
@@ -247,10 +246,11 @@ def register_papers(app: FastAPI, gateway: Any) -> None:
                     )
                 year = raw_year
 
-        extra = _evidence_update_from_body(body, current.extra)
+        extra = {}
+        if "published_at" in body:
+            extra["published_at"] = str(body["published_at"] or "").strip()
         extra_remove: set[str] = set()
         if update_year:
-            extra = dict(extra or {})
             if year is None:
                 extra["year_status"] = "needs_review"
                 extra_remove.add("year_source")
@@ -292,7 +292,7 @@ def register_papers(app: FastAPI, gateway: Any) -> None:
                             "year_status": paper.extra.get("year_status"),
                         } if update_year else {}),
                         **({"collection_id": paper.collection_id} if collection is not None or collection_id is not None else {}),
-                        **(extra or {}),
+                        **extra,
                     } or None,
                 )
             except Exception:

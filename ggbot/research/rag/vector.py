@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ggbot.research.papers import without_legacy_paper_fields
 from ggbot.research.rag.local import LocalChunk
 
 
@@ -617,7 +618,7 @@ class ChromaVectorIndex:
                 hits.append(VectorSearchHit(
                     chunk_id=str(chunk_id),
                     score=score,
-                    metadata=dict(metadata or {}),
+                    metadata=without_legacy_paper_fields(metadata or {}),
                 ))
         hits.sort(key=lambda item: (-item.score, item.chunk_id))
         return hits[:top_k]

@@ -61,16 +61,19 @@ class ProcessedQuery:
 class QueryProcessor:
     """Lightweight query processor inspired by the Modular RAG query layer."""
 
-    def process(self, query: str) -> ProcessedQuery:
+    def process(self, query: str, *, filters: dict[str, Any] | None = None) -> ProcessedQuery:
         original = query or ""
         normalized = " ".join(original.split())
-        filters, search_query = self._extract_filters(normalized)
+        active_filters, search_query = self._extract_filters(normalized)
+        for key, value in (filters or {}).items():
+            if key in {"collection", "tags", "doc_type", "source_path"} and value not in (None, "", []):
+                active_filters[key] = value
         keywords = self._keywords(search_query)
         return ProcessedQuery(
             original_query=original,
             search_query=search_query or normalized,
             keywords=keywords,
-            filters=filters,
+            filters=active_filters,
         )
 
     def _extract_filters(self, query: str) -> tuple[dict[str, Any], str]:
@@ -89,26 +92,6 @@ class QueryProcessor:
                 filters["doc_type"] = value
             elif key in {"source", "src"}:
                 filters["source_path"] = value
-            elif key in {"source_type", "kind"}:
-                filters["source_type"] = value
-            elif key in {"evidence", "evidence_type"}:
-                filters["evidence_type"] = value
-            elif key in {"authority", "authority_level"}:
-                filters["authority_level"] = value
-            elif key in {"org", "organization"}:
-                filters["organization"] = value
-            elif key in {"topic", "topics", "topic_tag", "topic_tags"}:
-                topic_tags = [item.strip() for item in value.split(",") if item.strip()]
-                if topic_tags:
-                    filters.setdefault("topic_tags", []).extend(topic_tags)
-            elif key in {"tech", "stack", "tech_stack"}:
-                tech_stack = [item.strip() for item in value.split(",") if item.strip()]
-                if tech_stack:
-                    filters.setdefault("tech_stack", []).extend(tech_stack)
-            elif key in {"status", "implementation_status"}:
-                filters["implementation_status"] = value
-            elif key == "version":
-                filters["version"] = value
             else:
                 return match.group(0)
             return ""

@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from ggbot.research.papers import without_legacy_paper_fields
 from ggbot.research.papers.ingest import (
     PaperIngestResult,
     PaperMetadataEnricher,
@@ -60,7 +61,7 @@ class PaperBatchIngestStore:
             batch_id = f"batch_{uuid.uuid4().hex[:12]}"
             job_items = []
             for index, item in enumerate(items, 1):
-                clean = dict(item)
+                clean = without_legacy_paper_fields(item)
                 clean["item_id"] = clean.get("item_id") or f"item_{index}"
                 clean["status"] = "queued"
                 clean["paper_id"] = ""
@@ -75,7 +76,7 @@ class PaperBatchIngestStore:
                 "status": "queued",
                 "created_at": now,
                 "updated_at": now,
-                "options": dict(options or {}),
+                "options": without_legacy_paper_fields(options or {}),
                 "origin": dict(origin or {}),
                 "items": job_items,
                 "summary": _summarise_items(job_items),
@@ -116,7 +117,7 @@ class PaperBatchIngestStore:
                 return None
             for item in job.get("items", []):
                 if item.get("item_id") == item_id:
-                    item.update(changes)
+                    item.update(without_legacy_paper_fields(changes))
                     break
             job["updated_at"] = _now()
             job["summary"] = _summarise_items(job.get("items", []))
@@ -170,7 +171,9 @@ class PaperBatchIngestStore:
                         continue
                     batch_id = str(job.get("batch_id", ""))
                     if batch_id:
-                        job["summary"] = _summarise_items(job.get("items", []))
+                        job["options"] = without_legacy_paper_fields(job.get("options") or {})
+                        job["items"] = [without_legacy_paper_fields(item) for item in job.get("items", [])]
+                        job["summary"] = _summarise_items(job["items"])
                         self._jobs[batch_id] = job
         except OSError:
             logger.exception("Failed to load paper batch import store")
@@ -358,7 +361,6 @@ class PaperBatchIngestService:
                 paper=paper,
                 source_path=paper.pdf_path,
                 parsed_text_path=str(paper.extra.get("parsed_text_path", "")),
-                evidence_metadata=_rag_metadata_from_extra(paper.extra),
                 memory_store=self.memory_store,
             )
 
@@ -462,15 +464,7 @@ class PaperBatchIngestService:
                 collection=_string_value(item, options, "collection"),
                 collection_id=_string_value(item, options, "collection_id"),
                 tags=_list_value(item, options, "tags"),
-                source_type=_string_value(item, options, "source_type"),
-                evidence_type=_string_value(item, options, "evidence_type"),
-                authority_level=_string_value(item, options, "authority_level"),
-                organization=_string_value(item, options, "organization"),
-                version=_string_value(item, options, "version"),
                 published_at=_string_value(item, options, "published_at"),
-                implementation_status=_string_value(item, options, "implementation_status"),
-                topic_tags=_list_value(item, options, "topic_tags"),
-                tech_stack=_list_value(item, options, "tech_stack"),
                 image_paths=_list_value(item, options, "image_paths"),
                 workspace=self.workspace,
                 memory_store=self.memory_store,
@@ -727,14 +721,6 @@ class _SemaphoreMetadataEnricher:
             result = self.status_callback(status)
             if inspect.isawaitable(result):
                 await result
-
-
-def _rag_metadata_from_extra(extra: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in extra.items()
-        if key not in {"rag_status", "source_kind"}
-    }
 
 
 def _string_value(item: dict[str, Any], options: dict[str, Any], key: str) -> str:

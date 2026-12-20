@@ -57,11 +57,8 @@ def test_rag_status_debug_search_reindex_and_evaluate(tmp_path: Path):
                 data={
                     "collection": "rag",
                     "title": "Hybrid Retrieval",
-                    "source_type": "tech_report",
-                    "evidence_type": "benchmark",
-                    "organization": "Example Lab",
-                    "topic_tags": "retrieval,latency",
-                    "tech_stack": "bm25,chroma",
+                    "tags": "retrieval,latency",
+                    "published_at": "2025-07-18",
                 },
                 files={
                     "file": (
@@ -76,10 +73,8 @@ def test_rag_status_debug_search_reindex_and_evaluate(tmp_path: Path):
             debug_search = await client.get(
                 "/api/research/search",
                 params={
-                    "query": "collection:rag semantic search",
+                    "query": "collection:rag tag:retrieval semantic search",
                     "debug": "true",
-                    "source_type": "tech_report",
-                    "topic_tags": "retrieval",
                 },
             )
             eval_resp = await client.post(
@@ -109,8 +104,8 @@ def test_rag_status_debug_search_reindex_and_evaluate(tmp_path: Path):
 
     assert imported.status_code == 200
     assert imported.json()["rag"]["indexed"] is True
-    assert imported.json()["extra"]["source_type"] == "tech_report"
-    assert imported.json()["extra"]["evidence_type"] == "benchmark"
+    assert imported.json()["tags"] == ["retrieval", "latency"]
+    assert imported.json()["extra"]["published_at"] == "2025-07-18"
     assert status.status_code == 200
     assert status.json()["document_count"] == 1
     assert status.json()["chunk_count"] >= 1
@@ -118,7 +113,7 @@ def test_rag_status_debug_search_reindex_and_evaluate(tmp_path: Path):
     assert status.json()["chunk_overlap"] == 200
     assert debug_search.status_code == 200
     assert debug_search.json()["debug"]["query"]["filters"]["collection"] == "rag"
-    assert debug_search.json()["debug"]["query"]["filters"]["source_type"] == "tech_report"
+    assert debug_search.json()["debug"]["query"]["filters"]["tags"] == ["retrieval"]
     assert debug_search.json()["source"] == "local_rag"
     assert eval_resp.status_code == 200
     assert eval_resp.json()["recall_at_k"] == 1.0

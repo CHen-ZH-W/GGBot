@@ -51,6 +51,9 @@ def test_chroma_search_applies_document_id_filter(tmp_path: Path):
         metadata={"ggbot_collection": "papers"},
     )
     index._upsert_collection(collection, chunks)
+    # Old Chroma rows can outlive the local catalogue revision.
+    for row in collection.rows.values():
+        row["metadata"].update(topic_tags='["old"]', source_type="tech_report", version="v1")
 
     hits = index.search(
         [1.0, 0.0],
@@ -61,6 +64,7 @@ def test_chroma_search_applies_document_id_filter(tmp_path: Path):
 
     assert hits
     assert {hit.metadata["document_id"] for hit in hits} == {"target"}
+    assert all({"topic_tags", "source_type", "version"}.isdisjoint(hit.metadata) for hit in hits)
 
 
 def test_chroma_health_reopens_stale_client_before_reporting_hnsw_damage(

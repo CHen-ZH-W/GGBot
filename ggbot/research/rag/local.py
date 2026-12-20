@@ -20,6 +20,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from ggbot.research.papers import without_legacy_paper_fields
 from ggbot.research.pdf import extract_pdf
 from ggbot.research.rag.chunks import DocumentChunker, LocalChunk, LocalDocument
 from ggbot.research.storage import AtomicFileSet, StoreLock
@@ -441,7 +442,7 @@ class LocalRAGStore:
                         )
                 metadata = update.get("metadata")
                 if isinstance(metadata, dict):
-                    chunk.metadata.update(metadata)
+                    chunk.metadata.update(without_legacy_paper_fields(metadata))
             self._save()
 
     @_synchronized
@@ -618,6 +619,7 @@ class LocalRAGStore:
             if collection is not None:
                 doc.collection = collection
             if metadata:
+                metadata = without_legacy_paper_fields(metadata)
                 for key, value in metadata.items():
                     if value is None:
                         doc.metadata.pop(key, None)

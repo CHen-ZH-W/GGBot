@@ -16,6 +16,13 @@ from ggbot.research.papers.ingest import PaperMetadataEnricher
 from tests.research_api_fixtures import DummyGateway, _app
 
 
+_RETIRED_METADATA = {
+    "source_type": "tech_report", "evidence_type": "benchmark", "authority_level": "official",
+    "organization": "Example Lab", "version": "v1", "implementation_status": "prototype",
+    "topic_tags": "sampling", "tech_stack": "Python",
+}
+
+
 class StaticChatProvider:
     def __init__(self, content: str) -> None:
         self.content = content
@@ -48,6 +55,48 @@ class BlockingRAGClient:
 
     async def get_document_summary(self, doc_id: str, *, collection: str = "") -> Any:
         return SimpleNamespace(chunk_count=2)
+
+
+def test_paper_import_and_search_schemas_omit_retired_fields(tmp_path: Path):
+    app, _ = _app(tmp_path)
+    api = app.openapi()
+    for path in ("/api/research/papers/import", "/api/research/papers/import/batch"):
+        content = api["paths"][path]["post"]["requestBody"]["content"]
+        schema = content["multipart/form-data"]["schema"]["$ref"].split("/")[-1]
+        fields = api["components"]["schemas"][schema]["properties"]
+        assert {"tags", "published_at"} <= fields.keys()
+        assert _RETIRED_METADATA.keys().isdisjoint(fields)
+    params = api["paths"]["/api/research/search"]["get"]["parameters"]
+    assert _RETIRED_METADATA.keys().isdisjoint(param["name"] for param in params)
+
+
+async def test_paper_api_ignores_retired_fields_on_ingest_update_and_search(tmp_path: Path):
+    app, gateway = _app(tmp_path)
+    retired = _RETIRED_METADATA
+    source = tmp_path / "new.md"
+    source.write_text("# New Paper\n\nStratified sampling estimates.", encoding="utf-8")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        result = await client.post("/api/research/papers/ingest", json={"source_path": "new.md", **retired})
+        assert result.status_code == 200
+        paper = result.json()
+        assert paper["rag"]["indexed"]
+        assert retired.keys().isdisjoint(paper["extra"])
+        assert paper["tags"] == []
+        updated = await client.patch(
+            f"/api/research/papers/{paper['paper_id']}",
+            json={**retired, "published_at": "2025-11-07", "tags": ["stats"]},
+        )
+        assert updated.status_code == 200
+        assert retired.keys().isdisjoint(updated.json()["extra"])
+        assert updated.json()["extra"]["published_at"] == "2025-11-07"
+        hits = await client.get("/api/research/search", params={**retired, "query": "sampling", "debug": True})
+        assert hits.status_code == 200
+        assert hits.json()["debug"]["query"]["filters"] == {}
+        metadata = hits.json()["results"][0]["metadata"]
+        assert retired.keys().isdisjoint(metadata)
+        assert metadata["published_at"] == "2025-11-07"
+        assert metadata["tags"] == ["stats"]
+    assert retired.keys().isdisjoint(gateway._paper_store.get(paper["paper_id"]).extra)
 
 
 def test_paper_file_import_accepts_markdown_only_path(tmp_path: Path):
@@ -150,7 +199,7 @@ def test_paper_batch_file_import_queues_multiple_files_with_compact_status(tmp_p
         ) as client:
             queued = await client.post(
                 "/api/research/papers/import/batch",
-                data={"collection": "batch", "tags": "rag,batch"},
+                data={"collection": "batch", "tags": "rag,batch", "tech_stack": "Python", "version": "v2"},
                 files=[
                     ("files", ("one.md", b"# First Batch Paper\n\nHybrid retrieval notes.", "text/markdown")),
                     ("files", ("two.md", b"# Second Batch Paper\n\nAgent memory notes.", "text/markdown")),
@@ -170,6 +219,8 @@ def test_paper_batch_file_import_queues_multiple_files_with_compact_status(tmp_p
 
     assert queued.status_code == 200
     assert queued.json()["summary"]["total"] == 2
+    assert queued.json()["options"]["tags"] == ["rag", "batch"]
+    assert {"tech_stack", "version"}.isdisjoint(queued.json()["options"])
     data = status.json()
     assert data["status"] == "completed"
     assert data["summary"]["imported"] == 2
@@ -179,7 +230,7 @@ def test_paper_batch_file_import_queues_multiple_files_with_compact_status(tmp_p
     assert gateway._paper_store.count() == 2
 
 
-def test_paper_file_import_uses_source_url_for_auto_evidence_metadata(tmp_path: Path):
+def test_paper_file_import_infers_date_from_url_only(tmp_path: Path):
     app, gateway = _app(tmp_path)
     gateway._paper_store.create_collection("reports")
 
@@ -209,8 +260,7 @@ def test_paper_file_import_uses_source_url_for_auto_evidence_metadata(tmp_path: 
     assert imported.status_code == 200
     data = imported.json()
     assert data["source_url"] == "https://engineering.fb.com/2024/05/01/ai-research/vllm-serving/"
-    assert data["extra"]["source_type"] == "company_blog"
-    assert data["extra"]["organization"] == "Meta Engineering"
+    assert {"source_type", "organization"}.isdisjoint(data["extra"])
     assert data["extra"]["published_at"] == "2024-05-01"
     assert data["tags"] == []
     assert gateway._paper_store.count() == 1
@@ -258,12 +308,7 @@ def test_paper_file_import_uses_metadata_model_for_generated_fields(tmp_path: Pa
         '"venue":"ModelConf",'
         '"year":2026,'
         '"tags":["model-tag","paper-import"],'
-        '"source_type":"tech_report",'
-        '"evidence_type":"benchmark",'
-        '"authority_level":"official",'
-        '"organization":"Model Lab",'
-        '"topic_tags":["metadata-extraction"],'
-        '"tech_stack":["ggbot"]}'
+        '"published_at":"2026-04-01"}'
     )
     gateway._paper_metadata_enricher = PaperMetadataEnricher(provider)
 
@@ -293,8 +338,7 @@ def test_paper_file_import_uses_metadata_model_for_generated_fields(tmp_path: Pa
     assert data["authors"] == ["Dana Scully"]
     assert data["tags"] == ["model-tag", "paper-import"]
     assert data["extra"]["metadata_parse_method"] == "model"
-    assert data["extra"]["source_type"] == "tech_report"
-    assert data["extra"]["organization"] == "Model Lab"
+    assert data["extra"]["published_at"] == "2026-04-01"
 
 
 def test_paper_file_import_extracts_markdown_metadata_and_delete(tmp_path: Path):

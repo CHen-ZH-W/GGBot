@@ -1,4 +1,4 @@
-"""Extract and normalize bibliographic and evidence metadata."""
+"""Extract and normalize bibliographic metadata and tags."""
 
 from __future__ import annotations
 
@@ -13,65 +13,6 @@ from ggbot.research.pdf import PDFDependencyError, extract_pdf
 from .sources import validate_paper_path
 
 MAX_AUTO_TAGS = 5
-
-
-_SOURCE_TYPE_ALIASES = {
-    "paper": "paper",
-    "academic_paper": "paper",
-    "tech_report": "tech_report",
-    "technical_report": "tech_report",
-    "report": "tech_report",
-    "company_blog": "company_blog",
-    "official_blog": "company_blog",
-    "personal_blog": "personal_blog",
-    "developer_blog": "personal_blog",
-    "dev_blog": "personal_blog",
-    "blog": "personal_blog",
-}
-
-
-_PAPER_HOSTS = {
-    "arxiv.org",
-    "openreview.net",
-    "doi.org",
-    "aclanthology.org",
-    "dl.acm.org",
-    "ieeexplore.ieee.org",
-    "proceedings.neurips.cc",
-    "papers.nips.cc",
-}
-
-
-_COMPANY_HOST_ORGS = {
-    "openai.com": "OpenAI",
-    "anthropic.com": "Anthropic",
-    "deepmind.google": "Google DeepMind",
-    "research.google": "Google Research",
-    "ai.googleblog.com": "Google AI",
-    "engineering.fb.com": "Meta Engineering",
-    "ai.meta.com": "Meta AI",
-    "microsoft.com": "Microsoft",
-    "netflixtechblog.com": "Netflix",
-    "blog.cloudflare.com": "Cloudflare",
-    "aws.amazon.com": "AWS",
-    "developer.nvidia.com": "NVIDIA",
-    "nvidia.com": "NVIDIA",
-    "huggingface.co": "Hugging Face",
-}
-
-
-_PERSONAL_HOST_SUFFIXES = (
-    ".github.io",
-    ".gitlab.io",
-    ".substack.com",
-    ".hashnode.dev",
-)
-
-
-_PERSONAL_HOSTS = {
-    "medium.com",
-    "dev.to",
-}
 
 
 _GENERIC_TAGS = {
@@ -130,15 +71,7 @@ class ExtractedPaperMetadata:
     arxiv_id: str | None = None
     doi: str | None = None
     tags: list[str] | None = None
-    source_type: str = ""
-    evidence_type: str = ""
-    authority_level: str = ""
-    organization: str = ""
-    version: str = ""
     published_at: str = ""
-    implementation_status: str = ""
-    topic_tags: list[str] | None = None
-    tech_stack: list[str] | None = None
 
 
 def extract_paper_metadata(path: str | Path) -> ExtractedPaperMetadata:
@@ -148,111 +81,21 @@ def extract_paper_metadata(path: str | Path) -> ExtractedPaperMetadata:
     return _extract_markdown_metadata(source)
 
 
-def _normalise_evidence_metadata(
-    *,
-    source_type: str = "",
-    evidence_type: str = "",
-    authority_level: str = "",
-    organization: str = "",
-    version: str = "",
-    published_at: str = "",
-    implementation_status: str = "",
-    topic_tags: list[str] | None = None,
-    tech_stack: list[str] | None = None,
-    extracted: ExtractedPaperMetadata | None = None,
-    source_url: str = "",
-    source_path: Path | None = None,
-    title: str = "",
-    venue: str = "",
-    arxiv_id: str | None = None,
-    doi: str | None = None,
-    text_preview: str = "",
-) -> dict[str, Any]:
-    extracted = extracted or ExtractedPaperMetadata()
-    seed = _metadata_seed(
-        title=title,
-        venue=venue,
-        source_url=source_url,
-        source_path=source_path,
-        text_preview=text_preview,
-    )
-    clean_source = (
-        _clean_source_type(source_type)
-        or _clean_source_type(extracted.source_type)
-        or _infer_source_type(
-            source_url=source_url,
-            source_path=source_path,
-            title=title,
-            venue=venue,
-            arxiv_id=arxiv_id,
-            doi=doi,
-            seed=seed,
-        )
-    )
-    clean_topic_tags = (
-        _clean_list(topic_tags)
-        or _clean_list(extracted.topic_tags)
-    )
-    clean_tech_stack = (
-        _clean_list(tech_stack)
-        or _clean_list(extracted.tech_stack)
-    )
-    clean_organization = (
-        organization.strip()
-        or extracted.organization.strip()
-        or _infer_organization(source_url)
-    )
-    clean_published_at = (
-        published_at.strip()
-        or extracted.published_at.strip()
-        or _infer_date(source_url)
-    )
-    clean_version = (
-        version.strip()
-        or extracted.version.strip()
-    )
-    clean_implementation_status = (
-        implementation_status.strip()
-        or extracted.implementation_status.strip()
-    )
-    return {
-        "source_type": clean_source,
-        "evidence_type": (
-            evidence_type
-            or extracted.evidence_type
-        ).strip(),
-        "authority_level": (
-            authority_level
-            or extracted.authority_level
-        ).strip(),
-        "organization": clean_organization,
-        "version": clean_version,
-        "published_at": clean_published_at,
-        "implementation_status": clean_implementation_status,
-        "topic_tags": clean_topic_tags,
-        "tech_stack": clean_tech_stack,
-    }
-
-
 def _normalise_tags(
     *,
     explicit_tags: list[str] | str | None,
     extracted_tags: list[str] | str | None,
-    evidence_metadata: dict[str, Any],
+    extra: dict[str, Any],
 ) -> list[str]:
     explicit = _clean_tags(explicit_tags, filter_generic=False)
     if explicit:
-        evidence_metadata["tags_source"] = "manual"
+        extra["tags_source"] = "manual"
         return explicit[:MAX_AUTO_TAGS]
     provided = _clean_tags(extracted_tags, filter_generic=True)
     if provided:
-        evidence_metadata["tags_source"] = "tags"
+        extra["tags_source"] = "tags"
         return provided[:MAX_AUTO_TAGS]
-    topic_tags = _clean_tags(evidence_metadata.get("topic_tags"), filter_generic=True)
-    if topic_tags:
-        evidence_metadata["tags_source"] = "topic_tags"
-        return topic_tags[:MAX_AUTO_TAGS]
-    evidence_metadata["tags_source"] = "empty"
+    extra["tags_source"] = "empty"
     return []
 
 
@@ -265,40 +108,12 @@ def _merge_metadata(primary: ExtractedPaperMetadata, fallback: ExtractedPaperMet
         arxiv_id=primary.arxiv_id or fallback.arxiv_id,
         doi=primary.doi or fallback.doi,
         tags=primary.tags or fallback.tags,
-        source_type=primary.source_type or fallback.source_type,
-        evidence_type=primary.evidence_type or fallback.evidence_type,
-        authority_level=primary.authority_level or fallback.authority_level,
-        organization=primary.organization or fallback.organization,
-        version=primary.version or fallback.version,
         published_at=primary.published_at or fallback.published_at,
-        implementation_status=primary.implementation_status or fallback.implementation_status,
-        topic_tags=primary.topic_tags or fallback.topic_tags,
-        tech_stack=primary.tech_stack or fallback.tech_stack,
     )
 
 
 def _metadata_has_values(metadata: ExtractedPaperMetadata) -> bool:
-    return any(
-        bool(value)
-        for value in (
-            metadata.title,
-            metadata.authors,
-            metadata.venue,
-            metadata.year,
-            metadata.arxiv_id,
-            metadata.doi,
-            metadata.tags,
-            metadata.source_type,
-            metadata.evidence_type,
-            metadata.authority_level,
-            metadata.organization,
-            metadata.version,
-            metadata.published_at,
-            metadata.implementation_status,
-            metadata.topic_tags,
-            metadata.tech_stack,
-        )
-    )
+    return any(_metadata_to_dict(metadata).values())
 
 
 def _metadata_to_dict(metadata: ExtractedPaperMetadata) -> dict[str, Any]:
@@ -310,15 +125,7 @@ def _metadata_to_dict(metadata: ExtractedPaperMetadata) -> dict[str, Any]:
         "arxiv_id": metadata.arxiv_id,
         "doi": metadata.doi,
         "tags": metadata.tags or [],
-        "source_type": metadata.source_type,
-        "evidence_type": metadata.evidence_type,
-        "authority_level": metadata.authority_level,
-        "organization": metadata.organization,
-        "version": metadata.version,
         "published_at": metadata.published_at,
-        "implementation_status": metadata.implementation_status,
-        "topic_tags": metadata.topic_tags or [],
-        "tech_stack": metadata.tech_stack or [],
     }
 
 
@@ -360,81 +167,6 @@ def _clean_list(values: list[str] | str | None) -> list[str]:
     if isinstance(values, str):
         return [item.strip() for item in values.split(",") if item.strip()]
     return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
-
-
-def _clean_source_type(value: str | None) -> str:
-    raw = (value or "").strip()
-    if not raw or raw.casefold() == "auto":
-        return ""
-    return _SOURCE_TYPE_ALIASES.get(raw.casefold(), raw)
-
-
-def _metadata_seed(
-    *,
-    title: str,
-    venue: str,
-    source_url: str,
-    source_path: Path | None,
-    text_preview: str,
-) -> str:
-    parts = [title, venue, source_url]
-    if source_path is not None:
-        parts.extend([source_path.name, str(source_path)])
-    parts.append(text_preview)
-    return "\n".join(part for part in parts if part)
-
-
-def _infer_source_type(
-    *,
-    source_url: str,
-    source_path: Path | None,
-    title: str,
-    venue: str,
-    arxiv_id: str | None,
-    doi: str | None,
-    seed: str,
-) -> str:
-    host = _url_host(source_url)
-    if arxiv_id or doi or _host_matches(host, _PAPER_HOSTS):
-        return "paper"
-    if _infer_organization(source_url):
-        return "company_blog"
-    if _host_matches(host, _PERSONAL_HOSTS) or any(host.endswith(suffix) for suffix in _PERSONAL_HOST_SUFFIXES):
-        return "personal_blog"
-    venue_text = venue.casefold()
-    if any(marker in venue_text for marker in ("journal", "conference", "proceedings", "arxiv", "neurips", "icml", "iclr", "acl")):
-        return "paper"
-    haystack = seed.casefold()
-    title_text = title.casefold()
-    path_name = source_path.name.casefold() if source_path is not None else ""
-    if any(marker in haystack for marker in ("technical report", "tech report", "whitepaper", "white paper")):
-        return "tech_report"
-    if "report" in title_text or "report" in path_name:
-        return "tech_report"
-    if any(marker in haystack for marker in ("/blog/", "/posts/", " blog ", "developer blog", "engineering blog")):
-        return "personal_blog"
-    return ""
-
-
-def _infer_organization(source_url: str) -> str:
-    host = _url_host(source_url)
-    for known_host, organization in _COMPANY_HOST_ORGS.items():
-        if host == known_host or host.endswith(f".{known_host}"):
-            return organization
-    return ""
-
-
-def _url_host(url: str) -> str:
-    if not url:
-        return ""
-    try:
-        return (urlparse(url).hostname or "").casefold()
-    except Exception:
-        return ""
-
-
-def _host_matches(host: str, known_hosts: set[str]) -> bool:
-    return any(host == known_host or host.endswith(f".{known_host}") for known_host in known_hosts)
 
 
 def _infer_date(seed: str) -> str:
@@ -528,15 +260,7 @@ def _extract_markdown_metadata(path: Path) -> ExtractedPaperMetadata:
         arxiv_id=frontmatter.get("arxiv_id", "") or _match_arxiv(body),
         doi=frontmatter.get("doi", "") or _match_doi(body),
         tags=_split_csv(frontmatter.get("tags", "")),
-        source_type=frontmatter.get("source_type", ""),
-        evidence_type=frontmatter.get("evidence_type", ""),
-        authority_level=frontmatter.get("authority_level", ""),
-        organization=frontmatter.get("organization", ""),
-        version=frontmatter.get("version", ""),
         published_at=published_at,
-        implementation_status=frontmatter.get("implementation_status", ""),
-        topic_tags=_split_csv(frontmatter.get("topic_tags", "")),
-        tech_stack=_split_csv(frontmatter.get("tech_stack", "")),
     )
 
 

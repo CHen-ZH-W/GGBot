@@ -15,14 +15,6 @@ from ggbot.channels.uploads import save_upload
 logger = logging.getLogger(__name__)
 
 
-def _rag_metadata_from_paper_extra(extra: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in extra.items()
-        if key not in {"rag_status", "source_kind"}
-    }
-
-
 def _paper_batch_service(
     *,
     gateway: Any,
@@ -70,7 +62,6 @@ async def _index_imported_paper_background(
                 paper=paper,
                 source_path=paper.pdf_path,
                 parsed_text_path=str(paper.extra.get("parsed_text_path", "")),
-                evidence_metadata=_rag_metadata_from_paper_extra(paper.extra),
                 memory_store=memory_store,
             )
     except Exception as exc:
@@ -216,60 +207,3 @@ def _collection_path_from_request(
             detail="collection not found; choose an existing collection_id or leave it empty",
         )
     return paper_store.collection_path(node.collection_id)
-
-
-def _body_list(value: Any) -> list[str]:
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    return []
-
-
-def _evidence_update_from_body(body: dict[str, Any], current_extra: dict[str, Any]) -> dict[str, Any] | None:
-    evidence_keys = {
-        "source_type",
-        "evidence_type",
-        "authority_level",
-        "organization",
-        "version",
-        "published_at",
-        "implementation_status",
-        "topic_tags",
-        "tech_stack",
-    }
-    if not evidence_keys.intersection(body):
-        return None
-    from ggbot.research.papers.metadata import _normalise_evidence_metadata
-
-    return _normalise_evidence_metadata(
-        source_type=str(body.get("source_type", current_extra.get("source_type", "paper"))),
-        evidence_type=str(body.get("evidence_type", current_extra.get("evidence_type", ""))),
-        authority_level=str(body.get("authority_level", current_extra.get("authority_level", ""))),
-        organization=str(body.get("organization", current_extra.get("organization", ""))),
-        version=str(body.get("version", current_extra.get("version", ""))),
-        published_at=str(body.get("published_at", current_extra.get("published_at", ""))),
-        implementation_status=str(body.get(
-            "implementation_status",
-            current_extra.get("implementation_status", ""),
-        )),
-        topic_tags=_body_list(body.get("topic_tags", current_extra.get("topic_tags", []))),
-        tech_stack=_body_list(body.get("tech_stack", current_extra.get("tech_stack", []))),
-    )
-
-
-def _paper_extra_matches_filters(extra: dict[str, Any], filters: dict[str, Any]) -> bool:
-    for key, expected in filters.items():
-        actual = extra.get(key)
-        if isinstance(expected, list):
-            actual_values = actual if isinstance(actual, list) else []
-            if not {str(item).casefold() for item in actual_values}.intersection(
-                str(item).casefold() for item in expected
-            ):
-                return False
-        elif key == "organization":
-            if str(expected).casefold() not in str(actual or "").casefold():
-                return False
-        elif str(actual or "").casefold() != str(expected).casefold():
-            return False
-    return True
